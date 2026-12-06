@@ -9,7 +9,7 @@ use afterhours::github::{self, GraphqlGithub};
 use afterhours::runner::ClaudeRunner;
 use afterhours::store::{self, Store};
 use afterhours::worktree::GitWorkspace;
-use afterhours::{api, pipeline, plugin};
+use afterhours::{api, notify, pipeline, plugin};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -121,6 +121,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         driver_config,
     )
     .await?;
+    if let Some(ntfy_url) = &config.notify.ntfy_url {
+        let ntfy = notify::Ntfy::new(ntfy_url)?;
+        notify::spawn(
+            driver.subscribe(),
+            Arc::new(ntfy),
+            config.notify.dashboard_url.clone(),
+        );
+        tracing::info!("phone pushes on");
+    }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
     let listener = tokio::net::TcpListener::bind(addr)

@@ -1,4 +1,518 @@
-//! Phone pushes through ntfy: one HTTP POST per "needs you" event or pause, linking to the
-//! dashboard.
+//! Phone pushes through ntfy: one HTTP POST per new "needs you" item and per pause, linking
+//! to the dashboard.
 //!
-//! Planned. Design doc: "Dashboard", "Stack and structure".
+//! [`pushes`] is the rule: it compares two dashboard states. [`spawn`] runs it on every state
+//! change the driver publishes and hands each push to a [`Notifier`]. A failed push is logged
+//! and dropped; the driver never waits for one.
+//!
+//! A read from GitHub that follows no read (the daemon's start, a new milestone) is the
+//! baseline: the items it lists are already known, so they push nothing.
+//!
+//! Design doc: "Stack and structure" (Phone push).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::model::{DashboardState, NeedsYouItem, RunState};
+use crate::pipeline::PAUSED_AFTER_FAILURES;
+
+/// One push to the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    pub title: String,
+    pub message: String,
+    /// Opened when the push is tapped.
+    pub click: Option<String>,
+}
+
+/// Sends pushes.
+pub trait Notifier: Send + Sync + 'static {
+    fn push(&self, push: &Push) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+/// The pushes for the change from `before` to `after`: one per new "needs you" item and one
+/// when the pipeline paused. Taps open `dashboard_url`, or the issue when it is unset.
+pub fn pushes(
+    before: &DashboardState,
+    after: &DashboardState,
+    dashboard_url: Option<&str>,
+) -> Vec<Push> {
+    let baseline = before.synced_at.is_none() && after.synced_at.is_some();
+    let paused = after.run_state == RunState::Paused && before.run_state != RunState::Paused;
+    let is_new = |item: &&NeedsYouItem| !before.needs_you.iter().any(|seen| same(seen, item));
+    let mut out = Vec::new();
+    if !baseline {
+        for item in after.needs_you.iter().filter(is_new) {
+            if item.reason == PAUSED_AFTER_FAILURES {
+                continue; // The pause push says it.
+            }
+            out.push(Push {
+                title: format!("#{} needs you", item.issue.number),
+                message: format!("{}\n{}", item.reason, item.issue.title),
+                click: Some(dashboard_url.map_or_else(|| item.issue.url.clone(), str::to_owned)),
+            });
+        }
+    }
+    if paused {
+        let after_failures = after
+            .needs_you
+            .iter()
+            .filter(is_new)
+            .any(|item| item.reason == PAUSED_AFTER_FAILURES);
+        let message = if after_failures {
+            PAUSED_AFTER_FAILURES.to_owned()
+        } else {
+            "paused as asked: start it again from the dashboard".to_owned()
+        };
+        let milestone = after.milestone.as_deref().unwrap_or("the pipeline");
+        out.push(Push {
+            title: format!("afterhours paused on {milestone}"),
+            message,
+            click: dashboard_url.map(str::to_owned),
+        });
+    }
+    out
+}
+
+/// The same item, even when the issue's title, PR or note changed since.
+fn same(a: &NeedsYouItem, b: &NeedsYouItem) -> bool {
+    a.issue.number == b.issue.number && a.reason == b.reason
+}
+
+/// Watches the driver's state and sends [`pushes`] through `notifier` until the driver
+/// is gone. Runs on its own task, so a slow or failing push never holds the driver up.
+pub fn spawn<N: Notifier>(
+    mut state: watch::Receiver<DashboardState>,
+    notifier: Arc<N>,
+    dashboard_url: Option<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last = state.borrow_and_update().clone();
+        while state.changed().await.is_ok() {
+            let next = state.borrow_and_update().clone();
+            for push in pushes(&last, &next, dashboard_url.as_deref()) {
+                if let Err(error) = notifier.push(&push).await {
+                    tracing::warn!(title = %push.title, "push failed: {error:#}");
+                }
+            }
+            last = next;
+        }
+    })
+}
+
+/// Publishes to an ntfy topic.
+pub struct Ntfy {
+    /// The server, e.g. `https://ntfy.sh`.
+    server: String,
+    topic: String,
+    http: reqwest::Client,
+}
+
+impl Ntfy {
+    /// `topic_url` is the topic's full URL, `https://ntfy.sh/<topic>`. It works like a
+    /// password, so no error message repeats it.
+    pub fn new(topic_url: &str) -> anyhow::Result<Self> {
+        let (server, topic) = split_topic_url(topic_url)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        Ok(Self {
+            server: server.to_owned(),
+            topic: topic.to_owned(),
+            http,
+        })
+    }
+}
+
+/// Splits `https://ntfy.sh/<topic>` into the server and the topic.
+fn split_topic_url(url: &str) -> anyhow::Result<(&str, &str)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let Some((server, topic)) = trimmed.rsplit_once('/') else {
+        bail!("ntfy_url must look like https://ntfy.sh/<topic>");
+    };
+    let has_scheme = server.starts_with("https://") || server.starts_with("http://");
+    let has_host = server
+        .split_once("://")
+        .is_some_and(|(_, host)| !host.is_empty());
+    if !has_scheme || !has_host || topic.is_empty() {
+        bail!("ntfy_url must look like https://ntfy.sh/<topic>");
+    }
+    Ok((server, topic))
+}
+
+/// The JSON body ntfy takes at its server root. JSON, not headers, so titles that are not
+/// ASCII arrive unchanged.
+fn ntfy_body(topic: &str, push: &Push) -> serde_json::Value {
+    let mut body = json!({
+        "topic": topic,
+        "title": push.title,
+        "message": push.message,
+    });
+    if let Some(click) = &push.click {
+        body["click"] = json!(click);
+    }
+    body
+}
+
+impl Notifier for Ntfy {
+    async fn push(&self, push: &Push) -> anyhow::Result<()> {
+        let response = self
+            .http
+            .post(&self.server)
+            .json(&ntfy_body(&self.topic, push))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("cannot reach ntfy")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("ntfy answered {status}");
+        }
+        Ok(())
+    }
+}
+
+pub mod fake {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Records every push; [`FakeNotifier::fail`] makes the next ones fail.
+    #[derive(Default)]
+    pub struct FakeNotifier {
+        sent: Mutex<Vec<Push>>,
+        failing: Mutex<bool>,
+    }
+
+    impl FakeNotifier {
+        /// The pushes tried, in order, failed ones included.
+        pub fn sent(&self) -> Vec<Push> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        pub fn fail(&self, failing: bool) {
+            *self.failing.lock().unwrap() = failing;
+        }
+    }
+
+    impl Notifier for FakeNotifier {
+        async fn push(&self, push: &Push) -> anyhow::Result<()> {
+            self.sent.lock().unwrap().push(push.clone());
+            if *self.failing.lock().unwrap() {
+                bail!("ntfy is down");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeNotifier;
+    use super::*;
+    use crate::model::{IssueRef, RunningIssue, Step};
+    use crate::pipeline::{
+        self, Command, Ending, Event, STOPPED_BY_OWNER, STOPPED_WITH_QUESTION, apply, apply_event,
+    };
+
+    const DASHBOARD: Option<&str> = Some("https://pc.tailnet.ts.net/");
+
+    fn issue(number: u64) -> IssueRef {
+        IssueRef::new(
+            number,
+            format!("Issue {number}"),
+            format!("https://github.com/o/r/issues/{number}"),
+        )
+    }
+
+    /// Running on M1, read from GitHub, working on #7.
+    fn running() -> DashboardState {
+        DashboardState {
+            milestone: Some("M1".to_owned()),
+            run_state: RunState::Running,
+            synced_at: Some(100),
+            running: Some(RunningIssue {
+                issue: issue(7),
+                step: Step::Implement,
+                step_started_at: 100,
+                transcript: None,
+                waiting_for_limit_until: None,
+            }),
+            ..DashboardState::default()
+        }
+    }
+
+    fn after_event(before: &DashboardState, failures: &mut u32, event: Event) -> Vec<Push> {
+        let mut after = before.clone();
+        apply_event(&mut after, failures, event);
+        pushes(before, &after, DASHBOARD)
+    }
+
+    #[test]
+    fn a_stop_with_a_question_pushes_once_and_links_the_dashboard() {
+        let before = running();
+        let sent = after_event(
+            &before,
+            &mut 0,
+            Event::IssueEnded {
+                issue: issue(7),
+                ending: Ending::Stopped,
+            },
+        );
+        assert_eq!(
+            sent,
+            [Push {
+                title: "#7 needs you".to_owned(),
+                message: format!("{STOPPED_WITH_QUESTION}\nIssue 7"),
+                click: DASHBOARD.map(str::to_owned),
+            }]
+        );
+    }
+
+    #[test]
+    fn every_driver_item_pushes() {
+        let failed = Event::IssueEnded {
+            issue: issue(7),
+            ending: Ending::Failed("CI still red".to_owned()),
+        };
+        let kept = Event::WorktreeKept {
+            issue: issue(3),
+            reason: "uncommitted changes".to_owned(),
+        };
+        let refused = Event::MergeRefused {
+            issue: issue(4),
+            reason: "GitHub refused the merge".to_owned(),
+        };
+        for event in [failed, kept, refused] {
+            let sent = after_event(&running(), &mut 0, event.clone());
+            assert_eq!(sent.len(), 1, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn the_owners_stop_pushes_the_killed_issue() {
+        let before = running();
+        let mut after = before.clone();
+        apply(&mut after, Command::Stop).unwrap();
+        let sent = pushes(&before, &after, DASHBOARD);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].message, format!("{STOPPED_BY_OWNER}\nIssue 7"));
+    }
+
+    #[test]
+    fn two_failures_push_one_pause_that_says_why() {
+        let mut failures = 1;
+        let before = running();
+        let sent = after_event(
+            &before,
+            &mut failures,
+            Event::IssueEnded {
+                issue: issue(7),
+                ending: Ending::Failed("no PR".to_owned()),
+            },
+        );
+        let titles: Vec<&str> = sent.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(titles, ["#7 needs you", "afterhours paused on M1"]);
+        assert_eq!(sent[1].message, PAUSED_AFTER_FAILURES);
+        assert_eq!(sent[1].click.as_deref(), DASHBOARD);
+    }
+
+    #[test]
+    fn a_pause_the_owner_asked_for_pushes_when_it_takes_effect() {
+        let mut before = running();
+        apply(&mut before, Command::Pause).unwrap();
+        assert_eq!(before.run_state, RunState::Pausing);
+        let sent = after_event(
+            &before,
+            &mut 0,
+            Event::IssueEnded {
+                issue: issue(7),
+                ending: Ending::Done,
+            },
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].title, "afterhours paused on M1");
+
+        // Asking to pause pushes nothing yet; staying paused pushes nothing again.
+        assert!(pushes(&running(), &before, DASHBOARD).is_empty());
+        let mut paused = before.clone();
+        paused.run_state = RunState::Paused;
+        assert!(pushes(&paused, &paused.clone(), DASHBOARD).is_empty());
+    }
+
+    #[test]
+    fn progress_and_known_items_push_nothing() {
+        let before = running();
+        let sent = after_event(
+            &before,
+            &mut 0,
+            Event::StepStarted {
+                issue: issue(7),
+                step: Step::Review,
+                at: 200,
+                transcript: None,
+            },
+        );
+        assert!(sent.is_empty());
+
+        let mut flagged = running();
+        flagged.needs_you.push(NeedsYouItem {
+            issue: issue(5),
+            reason: "a comment from someone else".to_owned(),
+        });
+        let mut renamed = flagged.clone();
+        renamed.needs_you[0].issue.title = "Renamed".to_owned();
+        renamed.synced_at = Some(200);
+        assert!(pushes(&flagged, &renamed, DASHBOARD).is_empty());
+    }
+
+    #[test]
+    fn the_first_read_is_the_baseline_and_later_reads_push() {
+        let mut started = running();
+        started.synced_at = None;
+        let mut first = started.clone();
+        first.synced_at = Some(100);
+        first.needs_you.push(NeedsYouItem {
+            issue: issue(5),
+            reason: "labelled needs-design".to_owned(),
+        });
+        assert!(pushes(&started, &first, DASHBOARD).is_empty());
+
+        let mut second = first.clone();
+        second.synced_at = Some(200);
+        second.needs_you.push(NeedsYouItem {
+            issue: issue(6),
+            reason: "labelled needs-design".to_owned(),
+        });
+        let sent = pushes(&first, &second, DASHBOARD);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].title, "#6 needs you");
+    }
+
+    #[test]
+    fn without_a_dashboard_url_an_item_links_its_issue() {
+        let before = running();
+        let mut after = before.clone();
+        apply(&mut after, Command::Stop).unwrap();
+        let sent = pushes(&before, &after, None);
+        assert_eq!(
+            sent[0].click.as_deref(),
+            Some("https://github.com/o/r/issues/7")
+        );
+    }
+
+    #[test]
+    fn the_topic_url_splits_into_server_and_topic() {
+        assert_eq!(
+            split_topic_url("https://ntfy.sh/abc-123").unwrap(),
+            ("https://ntfy.sh", "abc-123")
+        );
+        assert_eq!(
+            split_topic_url(" http://pc:8080/sub/topic/ ").unwrap(),
+            ("http://pc:8080/sub", "topic")
+        );
+        for bad in ["ntfy.sh/topic", "https://ntfy.sh/", "https://topic", ""] {
+            assert!(split_topic_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_body_carries_title_message_and_click() {
+        let push = Push {
+            title: "#7 needs you — ünïcode".to_owned(),
+            message: "why".to_owned(),
+            click: Some("https://pc/".to_owned()),
+        };
+        assert_eq!(
+            ntfy_body("t", &push),
+            json!({"topic": "t", "title": "#7 needs you — ünïcode", "message": "why", "click": "https://pc/"})
+        );
+        let no_click = Push {
+            click: None,
+            ..push
+        };
+        assert!(ntfy_body("t", &no_click).get("click").is_none());
+    }
+
+    fn driver(github: Arc<crate::github::fake::FakeGithub>) -> pipeline::Handle {
+        use crate::runner::fake::FakeRunner;
+        use crate::store::Store;
+        use crate::worktree::fake::FakeWorkspace;
+        let config = pipeline::DriverConfig {
+            owner: "owner".to_owned(),
+            interval: Duration::from_millis(20),
+            step_timeout: Duration::from_secs(60),
+            plugin_dir: "plugin".into(),
+            data_dir: "data".into(),
+            no_checks_grace: Duration::from_secs(60),
+            no_auto_merge_labels: Vec::new(),
+            merge_method: crate::github::MergeMethod::Merge,
+        };
+        pipeline::spawn(
+            DashboardState::default(),
+            Store::open_in_memory().unwrap(),
+            github,
+            Arc::new(FakeRunner::default()),
+            Arc::new(FakeWorkspace::default()),
+            config,
+        )
+    }
+
+    async fn wait_for_pushes(notifier: &FakeNotifier, count: usize) -> Vec<Push> {
+        for _ in 0..500 {
+            let sent = notifier.sent();
+            if sent.len() >= count {
+                return sent;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected {count} pushes, got {:?}", notifier.sent());
+    }
+
+    /// Not ready (`needs-design`), with a comment from someone else: in "needs you".
+    fn flagged(number: u64) -> crate::github::Issue {
+        let mut issue = crate::github::fake::issue(number, "owner");
+        issue.labels.push("needs-design".to_owned());
+        issue.comment_authors.push("alice".to_owned());
+        issue
+    }
+
+    #[tokio::test]
+    async fn the_driver_pushes_new_items_and_a_pause_even_after_a_failed_push() {
+        let github = Arc::new(crate::github::fake::FakeGithub::with(
+            "M1",
+            vec![flagged(1)],
+        ));
+        let driver = driver(Arc::clone(&github));
+        let notifier = Arc::new(FakeNotifier::default());
+        spawn(driver.subscribe(), Arc::clone(&notifier), None);
+        notifier.fail(true);
+
+        driver
+            .send(Command::Start {
+                milestone: "M1".to_owned(),
+            })
+            .await
+            .unwrap();
+        let mut synced = driver.subscribe();
+        synced
+            .wait_for(|state| state.synced_at.is_some())
+            .await
+            .unwrap();
+
+        // #1 was there at the first read; #2 shows up later. Its push fails.
+        github.set("M1", vec![flagged(1), flagged(2)]);
+        let sent = wait_for_pushes(&notifier, 1).await;
+        assert_eq!(sent[0].title, "#2 needs you");
+
+        notifier.fail(false);
+        driver.send(Command::Pause).await.unwrap();
+        let sent = wait_for_pushes(&notifier, 2).await;
+        assert_eq!(sent[1].title, "afterhours paused on M1");
+        assert_eq!(sent.len(), 2);
+    }
+}

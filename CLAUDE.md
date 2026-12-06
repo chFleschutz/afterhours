@@ -37,7 +37,7 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 | `src/worktree.rs` | Branch names, `<checkout>.worktrees/` paths, `git worktree add` and the setup command, and removal after the merge (refused on uncommitted or unpushed work) behind the `Workspace` trait (fake for tests) |
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait (fake for tests): transcripts, Job Object timeouts and kills, resume; recorded streams in `tests/fixtures/stream-json/` |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
-| `src/notify.rs` | ntfy pushes (planned) |
+| `src/notify.rs` | ntfy pushes: the pure `pushes` rule (one per new Needs you item and per pause; the first read after a start is the baseline) and the task that sends them behind the `Notifier` trait (fake for tests) |
 | `src/plugin.rs` | Embeds `plugin/` in release builds and writes it to `<data_dir>/plugin/<version>/`; debug builds use the source folder |
 | `plugin/` | The Claude Code plugin every session loads with `--plugin-dir`: the `implement`, `review` and `fix-ci` skills (`/afterhours:<skill>`) and `skills/implement/ISSUE-FORMAT.md`, the issue body they expect |
 | `.claude/skills/` | Skills for working on afterhours itself, not shipped: `/implement <issue>` takes an issue to a PR for the owner to review |
