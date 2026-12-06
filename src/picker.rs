@@ -1,7 +1,7 @@
-//! Picks the next issue and sorts the milestone into the dashboard groups that GitHub alone
-//! decides. Pure functions with no I/O, so every rule is a unit test.
+//! Picks the next issue, stacking on a PR that waits for the owner when nothing else is
+//! ready, and sorts the milestone into the dashboard groups that GitHub alone decides. Pure
+//! functions with no I/O, so every rule is a unit test.
 //!
-//! Stacking on a branch that waits for the owner comes with the per-issue steps.
 //! Design doc: "Picking issues", "Dashboard", "Safety and failures" (prompt injection).
 
 use std::cmp::Reverse;
@@ -15,6 +15,113 @@ pub const NEEDS_DESIGN: &str = "needs-design";
 pub const IDEA: &str = "idea";
 /// Label with which the owner approves merging without them.
 pub const AUTO_MERGE: &str = "auto-merge";
+/// The branch PRs merge into when they are not stacked.
+pub const MAIN: &str = "main";
+/// The most PRs a stack holds: the waiting PR at its bottom and the one stacked on it.
+pub const MAX_STACK: usize = 2;
+
+/// Where an issue's branch starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base {
+    /// `origin/main`.
+    Main,
+    /// The branch of the PR that waits for the owner on the issue's only open blocker.
+    Stacked { branch: String },
+}
+
+impl Base {
+    /// The branch the issue's PR merges into.
+    pub fn branch(&self) -> &str {
+        match self {
+            Self::Main => MAIN,
+            Self::Stacked { branch } => branch,
+        }
+    }
+}
+
+/// The issue to take next and where its branch starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick<'a> {
+    pub issue: &'a Issue,
+    pub base: Base,
+}
+
+/// The issue to take next: the first ready issue without an open PR, from `origin/main`.
+/// With none, the first issue in pick order that would be ready but for one open blocker
+/// whose PR waits for the owner, stacked on that PR's branch while the stack stays within
+/// [`MAX_STACK`] PRs. `None` means idle.
+pub fn next<'a>(issues: &'a [Issue], milestone: &str, owner: &str) -> Option<Pick<'a>> {
+    if let Some(issue) = ready(issues, milestone, owner)
+        .into_iter()
+        .find(|issue| !has_open_pr(issue))
+    {
+        return Some(Pick {
+            issue,
+            base: Base::Main,
+        });
+    }
+    let mut stackable: Vec<(&Issue, &PullRequest)> = issues
+        .iter()
+        .filter(|issue| {
+            issue.open
+                && in_milestone(issue, milestone)
+                && pickable(issue, owner)
+                && !has_open_pr(issue)
+        })
+        .filter_map(|issue| {
+            let [blocker] = open_blockers(issue)[..] else {
+                return None;
+            };
+            let blocker = issues.iter().find(|other| other.number == blocker)?;
+            let pr = blocker
+                .pull_requests
+                .iter()
+                .find(|pr| waits_for_owner(pr))?;
+            (prs_in_stack(issues, pr) < MAX_STACK).then_some((issue, pr))
+        })
+        .collect();
+    stackable.sort_by_key(|(issue, _)| (Reverse(open_blocked_count(issue)), issue.number));
+    stackable.into_iter().next().map(|(issue, pr)| Pick {
+        issue,
+        base: Base::Stacked {
+            branch: pr.head_branch.clone(),
+        },
+    })
+}
+
+/// A PR that waits for the owner: open, not a draft, green and with every review thread
+/// resolved. The `auto-merge` label does not matter here: until the driver merges, such a
+/// PR waits too.
+fn waits_for_owner(pr: &PullRequest) -> bool {
+    pr.state == PrState::Open
+        && !pr.draft
+        && pr.ci == CiStatus::Success
+        && pr.unresolved_threads == 0
+}
+
+fn has_open_pr(issue: &Issue) -> bool {
+    issue
+        .pull_requests
+        .iter()
+        .any(|pr| pr.state == PrState::Open)
+}
+
+/// How many open PRs a stack holds from `pr` down to `main`, following each PR's base
+/// branch to the open PR whose head it is. Stops at [`MAX_STACK`] + 1, so a cycle ends.
+fn prs_in_stack(issues: &[Issue], pr: &PullRequest) -> usize {
+    let mut count = 1;
+    let mut base = pr.base_branch.as_str();
+    while base != MAIN && count <= MAX_STACK {
+        let below = issues
+            .iter()
+            .flat_map(|issue| &issue.pull_requests)
+            .find(|other| other.state == PrState::Open && other.head_branch == base);
+        let Some(below) = below else { break };
+        count += 1;
+        base = &below.base_branch;
+    }
+    count
+}
 
 /// The ready issues of `milestone` in pick order: the one that blocks the most open issues
 /// first, then the lowest number.
@@ -34,13 +141,28 @@ fn is_ready(issue: &Issue, milestone: &str, owner: &str) -> bool {
     issue.open
         && in_milestone(issue, milestone)
         && !has_open_blocker(issue)
-        && issue.assignees.is_empty()
+        && pickable(issue, owner)
+}
+
+/// The ready rule's conditions that do not look at blockers.
+fn pickable(issue: &Issue, owner: &str) -> bool {
+    issue.assignees.is_empty()
         && !issue.has_label(NEEDS_DESIGN)
         && !issue.has_label(IDEA)
         && issue
             .author
             .as_deref()
             .is_some_and(|author| same_login(author, owner))
+}
+
+/// The numbers of the issue's open blockers.
+fn open_blockers(issue: &Issue) -> Vec<u64> {
+    issue
+        .blocked_by
+        .iter()
+        .filter(|blocker| blocker.open)
+        .map(|blocker| blocker.number)
+        .collect()
 }
 
 fn in_milestone(issue: &Issue, milestone: &str) -> bool {
@@ -315,6 +437,147 @@ mod tests {
         let mut low = issue(4, OWNER);
         low.blocking = vec![open(11)];
         assert_eq!(ready_numbers(&[high, low, issue(9, OWNER)]), [4, 7, 9]);
+    }
+
+    // Next pick and stacking.
+
+    fn waiting_pr_on(number: u64, head: &str, base: &str) -> Issue {
+        let mut blocker = issue(number, OWNER);
+        blocker.assignees = vec![OWNER.to_owned()];
+        let mut pr = green_pr(number + 100);
+        pr.head_branch = head.to_owned();
+        pr.base_branch = base.to_owned();
+        blocker.pull_requests = vec![pr];
+        blocker
+    }
+
+    fn blocked_by(number: u64, blockers: &[u64]) -> Issue {
+        let mut blocked = issue(number, OWNER);
+        blocked.blocked_by = blockers.iter().map(|&n| open(n)).collect();
+        blocked
+    }
+
+    fn pick(issues: &[Issue]) -> Option<(u64, Base)> {
+        next(issues, "M1", OWNER).map(|pick| (pick.issue.number, pick.base))
+    }
+
+    fn stacked(branch: &str) -> Base {
+        Base::Stacked {
+            branch: branch.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_next_pick_is_the_first_ready_issue_from_main() {
+        let mut key = issue(3, OWNER);
+        key.blocking = vec![open(9)];
+        assert_eq!(pick(&[issue(1, OWNER), key]), Some((3, Base::Main)));
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn a_ready_issue_with_an_open_pr_is_not_picked() {
+        let mut red = green_pr(9);
+        red.ci = CiStatus::Failure;
+        let mut with_pr = issue(1, OWNER);
+        with_pr.pull_requests = vec![red];
+        assert_eq!(pick(&[with_pr, issue(2, OWNER)]), Some((2, Base::Main)));
+    }
+
+    #[test]
+    fn another_ready_issue_comes_before_stacking() {
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            blocked_by(2, &[1]),
+            issue(3, OWNER),
+        ];
+        assert_eq!(pick(&issues), Some((3, Base::Main)));
+    }
+
+    #[test]
+    fn with_nothing_else_ready_the_issue_stacks_on_the_waiting_branch() {
+        let issues = [waiting_pr_on(1, "feat/one", MAIN), blocked_by(2, &[1])];
+        assert_eq!(pick(&issues), Some((2, stacked("feat/one"))));
+    }
+
+    #[test]
+    fn no_stack_on_a_pr_that_does_not_wait_for_the_owner() {
+        for change in [
+            (|pr: &mut PullRequest| pr.ci = CiStatus::Pending) as fn(&mut PullRequest),
+            |pr| pr.ci = CiStatus::Failure,
+            |pr| pr.unresolved_threads = 1,
+            |pr| pr.draft = true,
+        ] {
+            let mut blocker = waiting_pr_on(1, "feat/one", MAIN);
+            change(&mut blocker.pull_requests[0]);
+            assert_eq!(pick(&[blocker, blocked_by(2, &[1])]), None);
+        }
+    }
+
+    #[test]
+    fn no_stack_when_more_than_one_blocker_is_open() {
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            waiting_pr_on(3, "feat/three", MAIN),
+            blocked_by(2, &[1, 3]),
+        ];
+        assert_eq!(pick(&issues), None);
+    }
+
+    #[test]
+    fn a_stacked_issue_still_follows_the_ready_rule() {
+        let mut assigned = blocked_by(2, &[1]);
+        assigned.assignees = vec![OWNER.to_owned()];
+        let mut labelled = blocked_by(3, &[1]);
+        labelled.labels = vec![NEEDS_DESIGN.to_owned()];
+        let by_someone = {
+            let mut issue = blocked_by(4, &[1]);
+            issue.author = Some("alice".to_owned());
+            issue
+        };
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            assigned,
+            labelled,
+            by_someone,
+        ];
+        assert_eq!(pick(&issues), None);
+    }
+
+    #[test]
+    fn a_stack_holds_at_most_two_prs() {
+        // #1's PR is on main, #2's PR is stacked on it: #3 would make three.
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            {
+                let mut second = waiting_pr_on(2, "feat/two", "feat/one");
+                second.blocked_by = vec![open(1)];
+                second
+            },
+            blocked_by(3, &[2]),
+        ];
+        assert_eq!(pick(&issues), None);
+        // On the bottom PR there is room.
+        let issues = [issues[0].clone(), issues[1].clone(), blocked_by(4, &[1])];
+        assert_eq!(pick(&issues), Some((4, stacked("feat/one"))));
+    }
+
+    #[test]
+    fn a_cycle_of_base_branches_ends() {
+        let issues = [
+            waiting_pr_on(1, "feat/one", "feat/two"),
+            waiting_pr_on(2, "feat/two", "feat/one"),
+            blocked_by(3, &[1]),
+        ];
+        assert_eq!(pick(&issues), None);
+    }
+
+    #[test]
+    fn stack_candidates_go_in_pick_order() {
+        let mut key = blocked_by(5, &[1]);
+        key.blocking = vec![open(9)];
+        let issues = [waiting_pr_on(1, "feat/one", MAIN), blocked_by(2, &[1]), key];
+        assert_eq!(pick(&issues), Some((5, stacked("feat/one"))));
     }
 
     // Groups.
