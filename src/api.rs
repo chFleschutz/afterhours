@@ -9,13 +9,16 @@
 //! | `POST /api/start`  | Launches on a milestone ([`StartRequest`] body)         |
 //! | `POST /api/pause`  | Lets the current issue finish, then waits               |
 //! | `POST /api/stop`   | Kills the running session now                           |
+//! | `GET /api/transcripts/{issue}/{file}` | A session transcript (`implement-1.jsonl`) as text |
 //!
 //! Commands answer 204 when applied, 409 with the reason when rejected, 500 when the run
 //! log cannot record them.
 
+use std::path::PathBuf;
+
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, State},
     http::{StatusCode, Uri, header},
     response::{
         IntoResponse, Response,
@@ -36,16 +39,50 @@ use crate::pipeline::{Command, CommandError, Handle};
 #[allow_missing = true]
 struct WebAssets;
 
-/// All routes, bound to the driver.
-pub fn router(driver: Handle) -> Router {
+/// All routes, bound to the driver; transcripts are read from `transcripts`.
+pub fn router(driver: Handle, transcripts: PathBuf) -> Router {
     Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events))
         .route("/api/start", post(start))
         .route("/api/pause", post(pause))
         .route("/api/stop", post(stop))
-        .fallback(web_asset)
         .with_state(driver)
+        .route(
+            "/api/transcripts/{issue}/{file}",
+            get(transcript).with_state(transcripts),
+        )
+        .fallback(web_asset)
+}
+
+/// A transcript file, as `<transcripts>/<issue>/<file>`. Only names the runner writes
+/// (`<step>-<attempt>.jsonl`, `setup.log`) are served, so no other file can be read.
+async fn transcript(
+    State(transcripts): State<PathBuf>,
+    Path((issue, file)): Path<(u64, String)>,
+) -> Response {
+    if !transcript_name(&file) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match tokio::fs::read(transcripts.join(issue.to_string()).join(&file)).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn transcript_name(file: &str) -> bool {
+    if file == "setup.log" {
+        return true;
+    }
+    let Some((step, attempt)) = file
+        .strip_suffix(".jsonl")
+        .and_then(|stem| stem.rsplit_once('-'))
+    else {
+        return false;
+    };
+    matches!(step, "implement" | "review" | "ci")
+        && !attempt.is_empty()
+        && attempt.chars().all(|c| c.is_ascii_digit())
 }
 
 async fn state(State(driver): State<Handle>) -> Json<DashboardState> {
@@ -117,22 +154,94 @@ mod tests {
     use crate::github::fake::FakeGithub;
     use crate::model::RunState;
     use crate::pipeline;
+    use crate::runner::fake::FakeRunner;
     use crate::store::Store;
+    use crate::worktree::fake::FakeWorkspace;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
 
-    fn app() -> Router {
-        let poll = pipeline::PollConfig {
+    fn app_with(transcripts: PathBuf) -> Router {
+        let config = pipeline::DriverConfig {
             owner: "owner".to_owned(),
             interval: std::time::Duration::from_secs(60),
+            step_timeout: std::time::Duration::from_secs(60),
+            plugin_dir: PathBuf::from("plugin"),
+            data_dir: PathBuf::from("data"),
+            no_checks_grace: std::time::Duration::from_secs(60),
         };
-        router(pipeline::spawn(
-            DashboardState::default(),
-            Store::open_in_memory().unwrap(),
-            std::sync::Arc::new(FakeGithub::default()),
-            poll,
-        ))
+        router(
+            pipeline::spawn(
+                DashboardState::default(),
+                Store::open_in_memory().unwrap(),
+                std::sync::Arc::new(FakeGithub::default()),
+                std::sync::Arc::new(FakeRunner::default()),
+                std::sync::Arc::new(FakeWorkspace::default()),
+                config,
+            ),
+            transcripts,
+        )
+    }
+
+    fn app() -> Router {
+        app_with(PathBuf::from("does-not-exist"))
+    }
+
+    async fn get_text(app: Router, path: &str) -> (StatusCode, String) {
+        let response = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_transcript_is_served_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("7")).unwrap();
+        std::fs::write(
+            dir.path().join("7").join("implement-1.jsonl"),
+            "{\"type\":\"x\"}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("7").join("secret.txt"), "no").unwrap();
+        let app = app_with(dir.path().to_owned());
+
+        let (status, body) = get_text(app.clone(), "/api/transcripts/7/implement-1.jsonl").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "{\"type\":\"x\"}\n");
+        for path in [
+            "/api/transcripts/7/secret.txt",
+            "/api/transcripts/7/review-1.jsonl",
+            "/api/transcripts/7/..%2Fimplement-1.jsonl",
+            "/api/transcripts/x/implement-1.jsonl",
+        ] {
+            let status = get_text(app.clone(), path).await.0;
+            assert!(status.is_client_error(), "{path}: {status}");
+        }
+    }
+
+    #[test]
+    fn only_runner_file_names_are_transcripts() {
+        for good in [
+            "implement-1.jsonl",
+            "review-2.jsonl",
+            "ci-10.jsonl",
+            "setup.log",
+        ] {
+            assert!(transcript_name(good), "{good}");
+        }
+        for bad in [
+            "implement-.jsonl",
+            "x-1.jsonl",
+            "ci-1.json",
+            "../ci-1.jsonl",
+            "ci-1a.jsonl",
+        ] {
+            assert!(!transcript_name(bad), "{bad}");
+        }
     }
 
     async fn get_state(app: Router) -> DashboardState {

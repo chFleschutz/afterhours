@@ -6,7 +6,9 @@ use std::time::Duration;
 use afterhours::client::{self, Client};
 use afterhours::config::Config;
 use afterhours::github::{self, GraphqlGithub};
-use afterhours::store::Store;
+use afterhours::runner::ClaudeRunner;
+use afterhours::store::{self, Store};
+use afterhours::worktree::GitWorkspace;
 use afterhours::{api, pipeline, plugin};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -74,6 +76,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     if config.project.repo.trim().is_empty() {
         bail!("set `[project] repo` in the config file (see config.example.toml)");
     }
+    let Some(checkout) = config.project.path.clone() else {
+        bail!("set `[project] path` to the project's checkout (see config.example.toml)");
+    };
     let owner = match config.project.owner.clone() {
         Some(owner) => owner,
         None => github::gh_login()
@@ -89,11 +94,31 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let plugin_dir = plugin::install(&data_dir)?;
     tracing::info!("skills in {}", plugin_dir.display());
     let github = GraphqlGithub::connect(&config.project.repo).await?;
-    let poll = pipeline::PollConfig {
+    let runner = ClaudeRunner::new(config.project.claude.as_deref())?;
+    let transcripts = data_dir.join(store::TRANSCRIPTS_DIR);
+    let workspace = GitWorkspace {
+        checkout,
+        setup: config.project.setup.clone(),
+        git_bash: config.project.git_bash(),
+        timeout: config.project.step_timeout(),
+        logs: transcripts.clone(),
+    };
+    let driver_config = pipeline::DriverConfig {
         owner: owner.clone(),
         interval: Duration::from_secs(config.project.poll_seconds.max(10)),
+        step_timeout: config.project.step_timeout(),
+        plugin_dir,
+        data_dir: data_dir.clone(),
+        no_checks_grace: Duration::from_secs(10 * 60),
     };
-    let driver = pipeline::start(store, Arc::new(github), poll).await?;
+    let driver = pipeline::start(
+        store,
+        Arc::new(github),
+        Arc::new(runner),
+        Arc::new(workspace),
+        driver_config,
+    )
+    .await?;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -101,7 +126,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(repo = %config.project.repo, %owner, "dashboard at http://{addr}");
 
-    axum::serve(listener, api::router(driver))
+    axum::serve(listener, api::router(driver, transcripts))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

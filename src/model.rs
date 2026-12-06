@@ -88,6 +88,12 @@ pub struct RunningIssue {
     /// When the current step started, in Unix seconds.
     #[ts(type = "number")]
     pub step_started_at: u64,
+    /// The API path of the step's session transcript, once a session runs.
+    pub transcript: Option<String>,
+    /// Set while the step waits for the Claude usage limit to reset: when it resets, in
+    /// Unix seconds.
+    #[ts(type = "number | null")]
+    pub waiting_for_limit_until: Option<u64>,
 }
 
 /// Everything the dashboard shows. The groups follow the design doc's Dashboard section,

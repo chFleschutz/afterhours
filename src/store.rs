@@ -80,6 +80,8 @@ pub enum Outcome {
     Stopped,
     /// Neither: the step failed.
     Failed,
+    /// The owner's Stop ended it.
+    Killed,
 }
 
 /// A step to record when it starts.
@@ -182,6 +184,15 @@ impl Store {
 
     pub fn save_run(&mut self, run: &RunRecord) -> anyhow::Result<()> {
         save_run(&self.conn, run)
+    }
+
+    /// Sets the count of issues in a row that ended without a green PR.
+    pub fn save_failures(&mut self, failures: u32) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE run SET consecutive_failures = ?1 WHERE id = 1",
+            [failures],
+        )?;
+        Ok(())
     }
 
     // --- Steps ---
@@ -524,6 +535,7 @@ fn outcome_name(outcome: Outcome) -> &'static str {
         Outcome::Done => "done",
         Outcome::Stopped => "stopped",
         Outcome::Failed => "failed",
+        Outcome::Killed => "killed",
     }
 }
 
@@ -532,6 +544,7 @@ fn parse_outcome(text: &str) -> anyhow::Result<Outcome> {
         "done" => Outcome::Done,
         "stopped" => Outcome::Stopped,
         "failed" => Outcome::Failed,
+        "killed" => Outcome::Killed,
         other => bail!("unknown outcome {other:?} in the run log"),
     })
 }
@@ -702,6 +715,39 @@ mod tests {
         assert_eq!(store.unfinished_step().unwrap().unwrap().id, id);
         store.end_step(id, 20, Outcome::Failed).unwrap();
         assert_eq!(store.unfinished_step().unwrap(), None);
+    }
+
+    #[test]
+    fn every_outcome_round_trips() {
+        let mut store = Store::open_in_memory().unwrap();
+        for outcome in [
+            Outcome::Done,
+            Outcome::Stopped,
+            Outcome::Failed,
+            Outcome::Killed,
+        ] {
+            let id = store
+                .start_step(&NewStep {
+                    issue: 1,
+                    step: Step::Implement,
+                    attempt: 1,
+                    session_id: None,
+                    worktree: None,
+                    branch: None,
+                    started_at: 1,
+                })
+                .unwrap();
+            store.end_step(id, 2, outcome).unwrap();
+            let steps = store.steps_for_issue(1).unwrap();
+            assert_eq!(steps.last().unwrap().outcome, Some(outcome));
+        }
+    }
+
+    #[test]
+    fn the_failure_count_is_saved() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.save_failures(2).unwrap();
+        assert_eq!(store.load_run().unwrap().consecutive_failures, 2);
     }
 
     #[test]
