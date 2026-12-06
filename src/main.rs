@@ -110,6 +110,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         plugin_dir,
         data_dir: data_dir.clone(),
         no_checks_grace: Duration::from_secs(10 * 60),
+        no_auto_merge_labels: config.project.no_auto_merge_labels.clone(),
+        merge_method: config.project.merge_method,
     };
     let driver = pipeline::start(
         store,

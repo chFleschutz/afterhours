@@ -169,6 +169,8 @@ mod tests {
             plugin_dir: PathBuf::from("plugin"),
             data_dir: PathBuf::from("data"),
             no_checks_grace: std::time::Duration::from_secs(60),
+            no_auto_merge_labels: Vec::new(),
+            merge_method: crate::github::MergeMethod::Merge,
         };
         router(
             pipeline::spawn(
