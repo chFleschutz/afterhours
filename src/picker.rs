@@ -2,12 +2,14 @@
 //! ready, and sorts the milestone into the dashboard groups that GitHub alone decides. Pure
 //! functions with no I/O, so every rule is a unit test.
 //!
-//! Design doc: "Picking issues", "Dashboard", "Safety and failures" (prompt injection).
+//! Design doc: "Picking issues", "Merging", "Dashboard", "Safety and failures" (prompt
+//! injection).
 
 use std::cmp::Reverse;
 
 use crate::github::{CiStatus, Issue, PrState, PullRequest};
 use crate::model::{IssueRef, NeedsYouItem, PrLink};
+use crate::pipeline::{MergeDecision, merge_gate};
 
 /// Label of an issue that waits for the owner's answer; it is never picked.
 pub const NEEDS_DESIGN: &str = "needs-design";
@@ -190,8 +192,8 @@ pub struct Groups {
     pub needs_you: Vec<NeedsYouItem>,
     /// Ready issues in pick order.
     pub ready_next: Vec<IssueRef>,
-    /// Open issues whose PR is green, has no unresolved review thread and is not a draft,
-    /// without `auto-merge`.
+    /// Open issues whose PR is open, green (or without checks) and not a draft, and which
+    /// the merge gate does not let the driver merge; the note says why when the issue has `auto-merge`.
     pub waiting_for_merge: Vec<IssueRef>,
     /// Open issues blocked by an open issue, or labelled `needs-design`.
     pub blocked: Vec<IssueRef>,
@@ -204,8 +206,9 @@ pub struct Groups {
 /// Each issue lands in at most one of Done, Blocked, Waiting for your merge and Ready next,
 /// checked in that order; an open issue that fits none (assigned without a waiting PR,
 /// labelled `idea`, or written by someone else) is the driver's to show. The comment flag in
-/// Needs you comes on top of the issue's group.
-pub fn groups(issues: &[Issue], milestone: &str, owner: &str) -> Groups {
+/// Needs you comes on top of the issue's group. `never` lists the labels that never
+/// auto-merge.
+pub fn groups(issues: &[Issue], milestone: &str, owner: &str, never: &[String]) -> Groups {
     let mut sorted: Vec<&Issue> = issues
         .iter()
         .filter(|issue| in_milestone(issue, milestone))
@@ -238,16 +241,17 @@ pub fn groups(issues: &[Issue], milestone: &str, owner: &str) -> Groups {
                 note: Some(note),
                 ..issue_ref(issue)
             });
-        } else if let Some(pr) = waiting_pr(issue) {
+        } else if let Some((pr, note)) = waiting_pr(issue, owner, never) {
             groups.waiting_for_merge.push(IssueRef {
                 pr: Some(pr_link(pr)),
+                note,
                 ..issue_ref(issue)
             });
         }
     }
     groups.ready_next = ready(issues, milestone, owner)
         .into_iter()
-        .filter(|issue| waiting_pr(issue).is_none())
+        .filter(|issue| waiting_pr(issue, owner, never).is_none())
         .map(issue_ref)
         .collect();
     groups
@@ -276,22 +280,37 @@ fn blocked_note(issue: &Issue) -> Option<String> {
     (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
-/// The issue's PR that waits for the owner's merge: open, not a draft, green on its head
-/// commit and without unresolved review threads, on an issue without `auto-merge`.
-fn waiting_pr(issue: &Issue) -> Option<&PullRequest> {
-    if issue.has_label(AUTO_MERGE) {
-        return None;
-    }
-    issue.pull_requests.iter().find(|pr| {
+/// The issue's PR that waits for the owner's merge, with a note: open, not a draft and green
+/// on its head commit (or without checks, for a project without CI on PRs), but the merge
+/// gate does not let the driver merge it. The note says
+/// why when the issue has `auto-merge`, since then the owner expects the driver to merge,
+/// and else names unresolved review threads.
+fn waiting_pr<'a>(
+    issue: &'a Issue,
+    owner: &str,
+    never: &[String],
+) -> Option<(&'a PullRequest, Option<String>)> {
+    let pr = issue.pull_requests.iter().find(|pr| {
         pr.state == PrState::Open
             && !pr.draft
-            && pr.ci == CiStatus::Success
-            && pr.unresolved_threads == 0
-    })
+            && matches!(pr.ci, CiStatus::Success | CiStatus::None)
+    })?;
+    let reason = match merge_gate(issue, pr, owner, never) {
+        MergeDecision::Merge => return None,
+        MergeDecision::UpdateBranch => "behind main".to_owned(),
+        MergeDecision::Wait(reason) => reason,
+    };
+    let note = match pr.unresolved_threads {
+        _ if issue.has_label(AUTO_MERGE) => Some(reason),
+        0 => None,
+        1 => Some("1 unresolved review thread".to_owned()),
+        n => Some(format!("{n} unresolved review threads")),
+    };
+    Some((pr, note))
 }
 
 /// Distinct logins other than the owner's among the issue's commenters, in order.
-fn outside_commenters<'a>(issue: &'a Issue, owner: &str) -> Vec<&'a str> {
+pub(crate) fn outside_commenters<'a>(issue: &'a Issue, owner: &str) -> Vec<&'a str> {
     let mut others: Vec<&str> = Vec::new();
     for login in &issue.comment_authors {
         if !same_login(login, owner) && !others.iter().any(|seen| same_login(seen, login)) {
@@ -315,8 +334,8 @@ fn pr_link(pr: &PullRequest) -> PrLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::Relation;
     use crate::github::fake::{green_pr, issue};
+    use crate::github::{MergeState, Relation};
 
     const OWNER: &str = "owner";
 
@@ -586,7 +605,7 @@ mod tests {
     fn ready_issues_are_in_ready_next_in_pick_order() {
         let mut key = issue(3, OWNER);
         key.blocking = vec![open(5)];
-        let groups = groups(&[issue(1, OWNER), key], "M1", OWNER);
+        let groups = groups(&[issue(1, OWNER), key], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.ready_next), [3, 1]);
         assert!(groups.blocked.is_empty() && groups.done.is_empty());
     }
@@ -596,9 +615,25 @@ mod tests {
         let mut waiting = issue(1, OWNER);
         waiting.assignees = vec![OWNER.to_owned()];
         waiting.pull_requests = vec![green_pr(9)];
-        let groups = groups(&[waiting], "M1", OWNER);
+        let groups = groups(&[waiting], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.waiting_for_merge), [1]);
         assert_eq!(groups.waiting_for_merge[0].pr.as_ref().unwrap().number, 9);
+    }
+
+    #[test]
+    fn a_pr_without_checks_waits_for_the_owner_and_never_auto_merges() {
+        let mut no_ci = issue(1, OWNER);
+        no_ci.labels = vec!["auto-merge".to_owned()];
+        no_ci.assignees = vec![OWNER.to_owned()];
+        let mut pr = green_pr(9);
+        pr.ci = CiStatus::None;
+        no_ci.pull_requests = vec![pr];
+        let groups = groups(&[no_ci], "M1", OWNER, &[]);
+        assert_eq!(numbers(&groups.waiting_for_merge), [1]);
+        assert_eq!(
+            groups.waiting_for_merge[0].note.as_deref(),
+            Some("CI is not green on the head commit")
+        );
     }
 
     #[test]
@@ -607,39 +642,83 @@ mod tests {
         red.ci = CiStatus::Failure;
         let mut pending = green_pr(9);
         pending.ci = CiStatus::Pending;
-        let mut open_threads = green_pr(9);
-        open_threads.unresolved_threads = 1;
         let mut draft = green_pr(9);
         draft.draft = true;
         let mut merged = green_pr(9);
         merged.state = PrState::Merged;
-        for pr in [red, pending, open_threads, draft, merged] {
+        for pr in [red, pending, draft, merged] {
             let mut with_pr = issue(1, OWNER);
             with_pr.assignees = vec![OWNER.to_owned()];
             with_pr.pull_requests = vec![pr.clone()];
-            let groups = groups(&[with_pr], "M1", OWNER);
+            let groups = groups(&[with_pr], "M1", OWNER, &[]);
             assert!(groups.waiting_for_merge.is_empty(), "{pr:?}");
         }
     }
 
     #[test]
-    fn an_auto_merge_issue_does_not_wait_for_the_owner() {
+    fn an_auto_merge_issue_the_gate_lets_through_does_not_wait_for_the_owner() {
         let mut approved = issue(1, OWNER);
         approved.labels = vec!["auto-merge".to_owned()];
         approved.assignees = vec![OWNER.to_owned()];
         approved.pull_requests = vec![green_pr(9)];
         assert!(
-            groups(&[approved], "M1", OWNER)
+            groups(&[approved], "M1", OWNER, &[])
                 .waiting_for_merge
                 .is_empty()
         );
     }
 
     #[test]
+    fn every_other_green_pr_waits_for_the_owner_with_the_gates_reason() {
+        let approved = |change: fn(&mut Issue)| {
+            let mut issue = issue(1, OWNER);
+            issue.labels = vec!["auto-merge".to_owned()];
+            issue.assignees = vec![OWNER.to_owned()];
+            issue.pull_requests = vec![green_pr(9)];
+            change(&mut issue);
+            issue
+        };
+        let never = ["needs-gpu".to_owned()];
+        for (issue, note) in [
+            (
+                approved(|i| i.labels.push("needs-gpu".to_owned())),
+                "labelled needs-gpu, which never auto-merges",
+            ),
+            (
+                approved(|i| i.comment_authors = vec!["alice".to_owned()]),
+                "comment from alice",
+            ),
+            (
+                approved(|i| i.pull_requests[0].unresolved_threads = 2),
+                "2 unresolved review threads",
+            ),
+            (
+                approved(|i| i.pull_requests[0].merge_state = MergeState::Dirty),
+                "conflicts with its base branch",
+            ),
+            (
+                approved(|i| i.pull_requests[0].merge_state = MergeState::Behind),
+                "behind main",
+            ),
+            (
+                approved(|i| {
+                    i.labels.clear();
+                    i.pull_requests[0].unresolved_threads = 1;
+                }),
+                "1 unresolved review thread",
+            ),
+        ] {
+            let groups = groups(&[issue], "M1", OWNER, &never);
+            assert_eq!(numbers(&groups.waiting_for_merge), [1], "{note}");
+            assert_eq!(groups.waiting_for_merge[0].note.as_deref(), Some(note));
+        }
+    }
+
+    #[test]
     fn an_issue_blocked_by_an_open_issue_is_blocked_with_its_blockers() {
         let mut blocked = issue(5, OWNER);
         blocked.blocked_by = vec![open(4), closed(2), open(1)];
-        let groups = groups(&[blocked], "M1", OWNER);
+        let groups = groups(&[blocked], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.blocked), [5]);
         assert_eq!(groups.blocked[0].note.as_deref(), Some("blocked by #1, #4"));
         assert!(groups.ready_next.is_empty());
@@ -650,7 +729,7 @@ mod tests {
         let mut stopped = issue(5, OWNER);
         stopped.labels = vec!["needs-design".to_owned()];
         stopped.pull_requests = vec![green_pr(9)];
-        let groups = groups(&[stopped], "M1", OWNER);
+        let groups = groups(&[stopped], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.blocked), [5]);
         assert_eq!(groups.blocked[0].note.as_deref(), Some("needs-design"));
         assert!(groups.waiting_for_merge.is_empty());
@@ -666,7 +745,7 @@ mod tests {
         let mut closed_plain = issue(2, "alice");
         closed_plain.open = false;
         closed_plain.comment_authors = vec!["alice".to_owned()];
-        let groups = groups(&[closed_plain, merged], "M1", OWNER);
+        let groups = groups(&[closed_plain, merged], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.done), [1, 2]);
         assert_eq!(groups.done[0].pr.as_ref().unwrap().number, 9);
         assert_eq!(groups.done[1].pr, None);
@@ -684,7 +763,7 @@ mod tests {
         ];
         let mut owner_only = issue(2, OWNER);
         owner_only.comment_authors = vec!["OWNER".to_owned()];
-        let groups = groups(&[commented, owner_only], "M1", OWNER);
+        let groups = groups(&[commented, owner_only], "M1", OWNER, &[]);
         assert_eq!(groups.needs_you.len(), 1);
         assert_eq!(groups.needs_you[0].issue.number, 1);
         assert_eq!(groups.needs_you[0].reason, "comment from alice, bob");
@@ -698,7 +777,7 @@ mod tests {
         assigned.assignees = vec![OWNER.to_owned()];
         let mut idea = issue(2, OWNER);
         idea.labels = vec!["idea".to_owned()];
-        let groups = groups(&[assigned, idea, issue(3, "alice")], "M1", OWNER);
+        let groups = groups(&[assigned, idea, issue(3, "alice")], "M1", OWNER, &[]);
         assert_eq!(groups, Groups::default());
     }
 
@@ -707,6 +786,6 @@ mod tests {
         let mut elsewhere = issue(1, OWNER);
         elsewhere.milestone = Some("M2".to_owned());
         elsewhere.open = false;
-        assert_eq!(groups(&[elsewhere], "M1", OWNER), Groups::default());
+        assert_eq!(groups(&[elsewhere], "M1", OWNER, &[]), Groups::default());
     }
 }

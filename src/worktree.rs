@@ -1,6 +1,7 @@
 //! One worktree per issue, next to the project's checkout: the branch named after the issue,
 //! `git worktree add` from its base, then the project's `setup` command through Git Bash
-//! under the step timeout.
+//! under the step timeout. After the issue's PR merges, the worktree and its local branch go,
+//! unless they hold work the merged PR does not.
 //!
 //! The pipeline depends on the [`Workspace`] trait only. [`GitWorkspace`] is the real one;
 //! the pipeline's tests use [`fake::FakeWorkspace`] and never touch a repository.
@@ -91,7 +92,18 @@ pub enum Prepared {
     Killed,
 }
 
-/// Makes an issue's worktree ready.
+/// How removing a merged PR's worktree ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// The worktree and its local branch are gone.
+    Removed,
+    /// There was no worktree for the branch.
+    Absent,
+    /// The worktree holds work the merged PR does not, so it stays; the text says what.
+    Refused(String),
+}
+
+/// Makes an issue's worktree ready, and removes it after its PR merged.
 pub trait Workspace: Send + Sync + 'static {
     /// Creates the worktree for `branch` from `base` (`origin/main` or `origin/<branch>`) and
     /// runs the setup in it. A worktree that is already there is used as it is: a stopped
@@ -103,6 +115,15 @@ pub trait Workspace: Send + Sync + 'static {
         base: &str,
         kill: KillSignal,
     ) -> impl Future<Output = anyhow::Result<Prepared>> + Send;
+
+    /// Removes `branch`'s worktree and deletes the local branch, now that its PR merged with
+    /// head commit `merged_head`. Refused when the worktree has uncommitted changes or a
+    /// commit the merged head does not contain.
+    fn remove(
+        &self,
+        branch: &str,
+        merged_head: &str,
+    ) -> impl Future<Output = anyhow::Result<Removal>> + Send;
 }
 
 /// The real [`Workspace`]: `git` on `PATH` in the project's checkout, setup through Git Bash.
@@ -121,21 +142,7 @@ pub struct GitWorkspace {
 
 impl GitWorkspace {
     async fn git(&self, args: &[&str]) -> anyhow::Result<String> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.checkout)
-            .args(args)
-            .output()
-            .await
-            .context("cannot run git; is it installed and on PATH?")?;
-        if !output.status.success() {
-            bail!(
-                "`git {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        git_in(&self.checkout, args).await
     }
 
     async fn has_branch(&self, branch: &str) -> bool {
@@ -172,6 +179,25 @@ impl GitWorkspace {
             CommandEnd::Killed => Ok(Prepared::Killed),
         }
     }
+}
+
+/// Runs `git -C <dir> <args>` and returns its trimmed output; a non-zero exit is an error.
+async fn git_in(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .await
+        .context("cannot run git; is it installed and on PATH?")?;
+    if !output.status.success() {
+        bail!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 impl Workspace for GitWorkspace {
@@ -211,6 +237,48 @@ impl Workspace for GitWorkspace {
             _ => Ok(Prepared::Ready(path)),
         }
     }
+
+    async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
+        let path = worktree_path(&self.checkout, branch);
+        if !path.exists() {
+            return Ok(Removal::Absent);
+        }
+        if !git_in(&path, &["status", "--porcelain"]).await?.is_empty() {
+            return Ok(Removal::Refused(
+                "the worktree has uncommitted changes".to_owned(),
+            ));
+        }
+        let head = git_in(&path, &["rev-parse", "HEAD"]).await?;
+        if head != merged_head {
+            // The merged head may be newer (an update-branch on GitHub): fetch it, then the
+            // local head must be part of it. GitHub may have deleted the branch on merge,
+            // so the head is fetched by its sha when the branches do not bring it.
+            self.git(&["fetch", "origin"]).await?;
+            if self
+                .git(&["cat-file", "-e", &format!("{merged_head}^{{commit}}")])
+                .await
+                .is_err()
+            {
+                let _ = self.git(&["fetch", "origin", merged_head]).await;
+            }
+            let contained = git_in(&path, &["merge-base", "--is-ancestor", &head, merged_head])
+                .await
+                .is_ok();
+            if !contained {
+                return Ok(Removal::Refused(
+                    "the worktree's branch has commits the merged PR does not".to_owned(),
+                ));
+            }
+        }
+        let path_text = path
+            .to_str()
+            .with_context(|| format!("{} is not valid Unicode", path.display()))?;
+        self.git(&["worktree", "remove", path_text]).await?;
+        // -D: after a squash or rebase merge the branch is not merged as git sees it, but
+        // its every commit is in the merged PR, checked above.
+        self.git(&["branch", "-D", branch]).await?;
+        Ok(Removal::Removed)
+    }
 }
 
 /// A [`Workspace`] that only records what it was asked, for the pipeline's tests.
@@ -221,12 +289,20 @@ pub mod fake {
     use super::*;
 
     /// Answers with `<root>/<branch with / as ->`, or the error set with [`Self::failing`].
+    /// A prepared branch has a worktree until [`Workspace::remove`] removes it, which it
+    /// refuses for the branches set with [`Self::dirty`].
     #[derive(Default)]
     pub struct FakeWorkspace {
         pub root: PathBuf,
         error: Option<String>,
         /// `(issue, branch, base)` per call.
         calls: Mutex<Vec<(u64, String, String)>>,
+        /// Branches with a worktree.
+        present: Mutex<Vec<String>>,
+        /// Branches whose worktree has uncommitted work.
+        dirty: Mutex<Vec<String>>,
+        /// `(branch, merged head)` per removal that was not refused or absent.
+        removed: Mutex<Vec<(String, String)>>,
     }
 
     impl FakeWorkspace {
@@ -246,6 +322,26 @@ pub mod fake {
 
         pub fn calls(&self) -> Vec<(u64, String, String)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        /// Gives `branch` a worktree, as an earlier run would have left it.
+        pub fn with_worktree(self, branch: &str) -> Self {
+            self.present.lock().unwrap().push(branch.to_owned());
+            self
+        }
+
+        /// Gives `branch` uncommitted work, so its removal is refused.
+        pub fn dirty(self, branch: &str) -> Self {
+            self.dirty.lock().unwrap().push(branch.to_owned());
+            self
+        }
+
+        pub fn has_worktree(&self, branch: &str) -> bool {
+            self.present.lock().unwrap().iter().any(|b| b == branch)
+        }
+
+        pub fn removed(&self) -> Vec<(String, String)> {
+            self.removed.lock().unwrap().clone()
         }
     }
 
@@ -267,7 +363,29 @@ pub mod fake {
             if kill.is_requested() {
                 return Ok(Prepared::Killed);
             }
+            let mut present = self.present.lock().unwrap();
+            if !present.iter().any(|b| b == branch) {
+                present.push(branch.to_owned());
+            }
             Ok(Prepared::Ready(self.root.join(branch.replace('/', "-"))))
+        }
+
+        async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
+            let mut present = self.present.lock().unwrap();
+            let Some(index) = present.iter().position(|b| b == branch) else {
+                return Ok(Removal::Absent);
+            };
+            if self.dirty.lock().unwrap().iter().any(|b| b == branch) {
+                return Ok(Removal::Refused(
+                    "the worktree has uncommitted changes".to_owned(),
+                ));
+            }
+            present.remove(index);
+            self.removed
+                .lock()
+                .unwrap()
+                .push((branch.to_owned(), merged_head.to_owned()));
+            Ok(Removal::Removed)
         }
     }
 }
@@ -425,6 +543,168 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("worktree add"), "{error:#}");
+    }
+
+    fn rev_parse(dir: &Path, rev: &str) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", rev])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A worktree for `branch` with one commit, pushed to origin as the PR's head; returns the
+    /// worktree's path and the pushed head.
+    async fn pushed_worktree(workspace: &GitWorkspace, branch: &str) -> (PathBuf, String) {
+        let Prepared::Ready(path) = workspace
+            .prepare(6, branch, "origin/main", KillSignal::never())
+            .await
+            .unwrap()
+        else {
+            panic!("killed")
+        };
+        std::fs::write(
+            path.join("work.txt"),
+            "done
+",
+        )
+        .unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-q", "-m", "work"]);
+        git(&path, &["push", "-q", "origin", branch]);
+        let head = rev_parse(&path, "HEAD");
+        (path, head)
+    }
+
+    fn has_local_branch(checkout: &Path, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[tokio::test]
+    async fn a_merged_prs_worktree_and_branch_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout.clone(), root.path(), None);
+        let (path, head) = pushed_worktree(&workspace, "feat/merged").await;
+
+        assert_eq!(
+            workspace.remove("feat/merged", &head).await.unwrap(),
+            Removal::Removed
+        );
+        assert!(!path.exists());
+        assert!(!has_local_branch(&checkout, "feat/merged"));
+        assert_eq!(
+            workspace.remove("feat/merged", &head).await.unwrap(),
+            Removal::Absent
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_behind_the_merged_head_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout.clone(), root.path(), None);
+        let (path, _) = pushed_worktree(&workspace, "feat/updated").await;
+        // GitHub's update-branch adds a commit on origin that the worktree does not have.
+        let other = root.path().join("other");
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "feat/updated",
+                root.path().join("origin").to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(
+            other.join("main.txt"),
+            "from main
+",
+        )
+        .unwrap();
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-q", "-m", "merge main"]);
+        git(&other, &["push", "-q", "origin", "feat/updated"]);
+        let merged_head = rev_parse(&other, "HEAD");
+        // GitHub deletes the branch on merge; the head stays fetchable by its sha.
+        let origin = root.path().join("origin");
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        git(&origin, &["update-ref", "refs/pull/1/head", &merged_head]);
+        git(&origin, &["branch", "-D", "feat/updated"]);
+
+        assert_eq!(
+            workspace
+                .remove("feat/updated", &merged_head)
+                .await
+                .unwrap(),
+            Removal::Removed
+        );
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_dirty_worktree_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout.clone(), root.path(), None);
+        let (path, head) = pushed_worktree(&workspace, "feat/dirty").await;
+        std::fs::write(
+            path.join("notes.txt"),
+            "not committed
+",
+        )
+        .unwrap();
+
+        let removal = workspace.remove("feat/dirty", &head).await.unwrap();
+        assert_eq!(
+            removal,
+            Removal::Refused("the worktree has uncommitted changes".to_owned())
+        );
+        assert!(path.join("notes.txt").is_file());
+        assert!(has_local_branch(&checkout, "feat/dirty"));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_with_unpushed_commits_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout.clone(), root.path(), None);
+        let (path, head) = pushed_worktree(&workspace, "feat/ahead").await;
+        std::fs::write(
+            path.join("more.txt"),
+            "later
+",
+        )
+        .unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-q", "-m", "not pushed"]);
+
+        let removal = workspace.remove("feat/ahead", &head).await.unwrap();
+        assert!(
+            matches!(&removal, Removal::Refused(why) if why.contains("commits")),
+            "{removal:?}"
+        );
+        assert!(path.is_dir());
+        assert!(has_local_branch(&checkout, "feat/ahead"));
     }
 
     #[cfg(windows)]

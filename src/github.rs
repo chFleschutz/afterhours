@@ -1,18 +1,18 @@
 //! GitHub access: the milestone's issues, "Blocked by" relations, labels, linked PRs and CI
-//! status, and the driver's own writes: the `needs-design` label of its safety net. Merging
-//! and updating a branch come with the merge gate.
+//! status, and the driver's own writes: the `needs-design` label of its safety net, and
+//! updating and merging the PRs the merge gate lets through.
 //!
 //! The pipeline depends on the [`Github`] trait only. [`GraphqlGithub`] is the real
 //! implementation: one paginated GraphQL query per poll and REST for writes, with the token
 //! from `gh auth token`. Tests use [`fake::FakeGithub`] and never call the network.
-//! Design doc: "Picking issues", "Stack and structure" (GitHub row).
+//! Design doc: "Picking issues", "Merging", "Stack and structure" (GitHub row).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
 
 use anyhow::{Context, anyhow, bail};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::process::Command;
@@ -65,6 +65,8 @@ pub struct Relation {
 pub struct PullRequest {
     pub number: u64,
     pub url: String,
+    /// Login of the PR's author; `None` when the account was deleted.
+    pub author: Option<String>,
     pub state: PrState,
     pub draft: bool,
     pub head_branch: String,
@@ -108,6 +110,27 @@ pub enum MergeState {
     Unknown,
 }
 
+/// How the driver merges a PR: GitHub's `merge_method`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMethod {
+    /// A merge commit.
+    #[default]
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
 /// What the pipeline reads from and writes to GitHub.
 pub trait Github: Send + Sync + 'static {
     /// All issues of the milestone with this title, open and closed.
@@ -119,6 +142,20 @@ pub trait Github: Send + Sync + 'static {
     /// Adds a label to an issue; a label it already has is fine.
     fn add_label(&self, issue: u64, label: &str)
     -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Merges main into PR `pr` (GitHub's update-branch), only while its head is still
+    /// `head`.
+    fn update_branch(&self, pr: u64, head: &str)
+    -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Merges PR `pr` with `method`, only while its head is still `head`. Never forced:
+    /// GitHub refuses a PR it does not report as mergeable, and so does this.
+    fn merge(
+        &self,
+        pr: u64,
+        head: &str,
+        method: MergeMethod,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// The login `gh` is signed in as: the default owner.
@@ -188,7 +225,7 @@ impl GraphqlGithub {
         variables: serde_json::Value,
     ) -> anyhow::Result<T> {
         let body = json!({ "query": query, "variables": variables });
-        let response = self.post(GRAPHQL_URL, &body).await?;
+        let response = self.send(Method::POST, GRAPHQL_URL, &body).await?;
         let reply: GraphqlReply<T> = response.json().await?;
         if let Some(error) = reply.errors.first() {
             bail!("GitHub GraphQL error: {}", error.message);
@@ -196,15 +233,20 @@ impl GraphqlGithub {
         reply.data.ok_or_else(|| anyhow!("GitHub returned no data"))
     }
 
-    /// Posts `body` as JSON. On a 401 it reads the token again and retries once; any other
+    /// Sends `body` as JSON. On a 401 it reads the token again and retries once; any other
     /// answer but a success is an error.
-    async fn post(&self, url: &str, body: &serde_json::Value) -> anyhow::Result<reqwest::Response> {
+    async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<reqwest::Response> {
         let mut retried = false;
         loop {
             let token = self.token.lock().await.clone();
             let response = self
                 .http
-                .post(url)
+                .request(method.clone(), url)
                 .bearer_auth(&token)
                 .header("accept", "application/vnd.github+json")
                 .json(body)
@@ -303,11 +345,46 @@ impl Github for GraphqlGithub {
             "{REST_URL}/repos/{}/{}/issues/{issue}/labels",
             self.owner, self.name
         );
-        self.post(&url, &json!({ "labels": [label] }))
+        self.send(Method::POST, &url, &json!({ "labels": [label] }))
             .await
             .with_context(|| format!("cannot add the label {label:?} to #{issue}"))?;
         Ok(())
     }
+
+    async fn update_branch(&self, pr: u64, head: &str) -> anyhow::Result<()> {
+        let url = format!(
+            "{REST_URL}/repos/{}/{}/pulls/{pr}/update-branch",
+            self.owner, self.name
+        );
+        self.send(Method::PUT, &url, &json!({ "expected_head_sha": head }))
+            .await
+            .with_context(|| format!("cannot update the branch of PR #{pr}"))?;
+        Ok(())
+    }
+
+    async fn merge(&self, pr: u64, head: &str, method: MergeMethod) -> anyhow::Result<()> {
+        let url = format!(
+            "{REST_URL}/repos/{}/{}/pulls/{pr}/merge",
+            self.owner, self.name
+        );
+        let body = json!({ "sha": head, "merge_method": method.as_str() });
+        let response = self
+            .send(Method::PUT, &url, &body)
+            .await
+            .with_context(|| format!("cannot merge PR #{pr}"))?;
+        let reply: MergeReply = response.json().await?;
+        if !reply.merged {
+            bail!("GitHub did not merge PR #{pr}: {}", reply.message);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct MergeReply {
+    merged: bool,
+    #[serde(default)]
+    message: String,
 }
 
 const MILESTONES_QUERY: &str = r"
@@ -337,6 +414,7 @@ query($owner: String!, $name: String!, $milestone: Int!, $after: String) {
           closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
             nodes {
               number url state isDraft headRefName headRefOid baseRefName mergeStateStatus
+              author { login }
               reviewThreads(first: 100) { nodes { isResolved } }
               commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
             }
@@ -506,6 +584,7 @@ impl IssueNode {
 struct PullRequestNode {
     number: u64,
     url: String,
+    author: Option<Actor>,
     state: String,
     is_draft: bool,
     head_ref_name: String,
@@ -556,6 +635,7 @@ impl From<PullRequestNode> for PullRequest {
         Self {
             number: node.number,
             url: node.url,
+            author: node.author.map(|actor| actor.login),
             state: match node.state.as_str() {
                 "MERGED" => PrState::Merged,
                 "CLOSED" => PrState::Closed,
@@ -594,10 +674,30 @@ pub mod fake {
 
     /// Serves the issues set per milestone; an unknown milestone is an error, like GitHub's.
     /// Labels added go onto the issue and into [`FakeGithub::labels_added`].
+    ///
+    /// [`Github::update_branch`] and [`Github::merge`] check the head like GitHub does, then
+    /// change the PR: an update makes it a new head with pending CI on a clean merge state,
+    /// a merge marks it merged and closes its issue. Each call goes into [`FakeGithub::writes`].
     #[derive(Default)]
     pub struct FakeGithub {
         milestones: Mutex<HashMap<String, Vec<Issue>>>,
         labels_added: Mutex<Vec<(u64, String)>>,
+        writes: Mutex<Vec<Write>>,
+        merge_error: Mutex<Option<String>>,
+    }
+
+    /// A PR write the driver made.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Write {
+        UpdateBranch {
+            pr: u64,
+            head: String,
+        },
+        Merge {
+            pr: u64,
+            head: String,
+            method: MergeMethod,
+        },
     }
 
     impl FakeGithub {
@@ -629,6 +729,43 @@ pub mod fake {
         pub fn labels_added(&self) -> Vec<(u64, String)> {
             self.labels_added.lock().unwrap().clone()
         }
+
+        /// The PR writes the driver made, in order.
+        pub fn writes(&self) -> Vec<Write> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        /// Makes every merge fail with `error`, as GitHub refusing it.
+        pub fn fail_merges(&self, error: &str) {
+            *self.merge_error.lock().unwrap() = Some(error.to_owned());
+        }
+
+        /// Changes PR `pr` and its issue, checking that its head is `head`.
+        fn edit_pr(
+            &self,
+            pr: u64,
+            head: &str,
+            change: impl FnOnce(&mut Issue, usize),
+        ) -> anyhow::Result<()> {
+            let mut milestones = self.milestones.lock().unwrap();
+            let (issue, index) = milestones
+                .values_mut()
+                .flat_map(|issues| issues.iter_mut())
+                .find_map(|issue| {
+                    let index = issue.pull_requests.iter().position(|p| p.number == pr)?;
+                    Some((issue, index))
+                })
+                .ok_or_else(|| anyhow!("no PR #{pr}"))?;
+            let found = &issue.pull_requests[index];
+            if found.state != PrState::Open {
+                bail!("PR #{pr} is not open");
+            }
+            if found.head_commit != head {
+                bail!("PR #{pr}'s head is {}, not {head}", found.head_commit);
+            }
+            change(issue, index);
+            Ok(())
+        }
     }
 
     impl Github for FakeGithub {
@@ -653,6 +790,34 @@ pub mod fake {
             });
             Ok(())
         }
+
+        async fn update_branch(&self, pr: u64, head: &str) -> anyhow::Result<()> {
+            self.writes.lock().unwrap().push(Write::UpdateBranch {
+                pr,
+                head: head.to_owned(),
+            });
+            self.edit_pr(pr, head, |issue, index| {
+                let pr = &mut issue.pull_requests[index];
+                pr.head_commit = format!("{}+main", pr.head_commit);
+                pr.ci = CiStatus::Pending;
+                pr.merge_state = MergeState::Clean;
+            })
+        }
+
+        async fn merge(&self, pr: u64, head: &str, method: MergeMethod) -> anyhow::Result<()> {
+            self.writes.lock().unwrap().push(Write::Merge {
+                pr,
+                head: head.to_owned(),
+                method,
+            });
+            if let Some(error) = self.merge_error.lock().unwrap().clone() {
+                bail!("{error}");
+            }
+            self.edit_pr(pr, head, |issue, index| {
+                issue.pull_requests[index].state = PrState::Merged;
+                issue.open = false;
+            })
+        }
     }
 
     /// An open, unassigned issue by `owner` in milestone `M1`, without labels, comments,
@@ -676,11 +841,12 @@ pub mod fake {
         }
     }
 
-    /// An open, green, non-draft PR without review threads.
+    /// An open, green, non-draft PR by `owner` without review threads, mergeable into main.
     pub fn green_pr(number: u64) -> PullRequest {
         PullRequest {
             number,
             url: format!("https://github.com/o/r/pull/{number}"),
+            author: Some("owner".to_owned()),
             state: PrState::Open,
             draft: false,
             head_branch: format!("issue/{number}"),
@@ -715,6 +881,7 @@ mod tests {
         "closedByPullRequestsReferences":{"nodes":[{
           "number":9,"url":"https://github.com/o/r/pull/9","state":"OPEN","isDraft":false,
           "headRefName":"issue/5-steps","headRefOid":"deadbeef","baseRefName":"main",
+          "author":{"login":"owner"},
           "mergeStateStatus":"BEHIND",
           "reviewThreads":{"nodes":[{"isResolved":true},{"isResolved":false}]},
           "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"ERROR"}}}]}
@@ -762,6 +929,7 @@ mod tests {
 
         let pr = &issue.pull_requests[0];
         assert_eq!(pr.number, 9);
+        assert_eq!(pr.author.as_deref(), Some("owner"));
         assert_eq!(pr.state, PrState::Open);
         assert_eq!(pr.head_branch, "issue/5-steps");
         assert_eq!(pr.head_commit, "deadbeef");

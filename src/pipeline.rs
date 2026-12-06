@@ -1,7 +1,8 @@
 //! The driver: it handles the owner's commands and takes the launched milestone's issues,
-//! one at a time, through their steps (worktree, implement, review, CI) as the design doc's
-//! "Picking issues", "Each issue" and "Safety and failures" sections describe. Merging comes
-//! with the merge gate.
+//! one at a time, through their steps (worktree, implement, review, CI, merge or hand over)
+//! as the design doc's "Picking issues", "Each issue", "Merging" and "Safety and failures"
+//! sections describe. Between issues it merges what the merge gate lets through and removes
+//! the worktrees of merged PRs.
 //!
 //! Three tasks share the work. The driver task owns the state and the run log and applies
 //! commands, reads and the worker's events. The poller reads the launched milestone from
@@ -9,12 +10,14 @@
 //! the next issue, runs its sessions through the [`Runner`] and reports each step; it idles
 //! until the next read when nothing is ready.
 //!
-//! [`apply`], [`apply_read`], [`apply_event`], [`implement_outcome`] and [`ci_next`] are the
-//! pure rules. The driver task writes the effect of every command and event to the run log
-//! before it publishes the new state, so a restarted daemon shows the same dashboard and
+//! [`apply`], [`apply_read`], [`apply_event`], [`implement_outcome`], [`ci_next`] and
+//! [`merge_gate`] are the pure rules. The driver task writes the effect of every command and
+//! event to the run log before it publishes the new state, so a restarted daemon shows the
+//! same dashboard and
 //! resumes the interrupted step. What GitHub decides is not written: the next read brings it
 //! back.
 
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,13 +27,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task;
 
 use crate::client::now_unix;
-use crate::github::{CiStatus, Github, Issue, PrState, PullRequest};
+use crate::github::{CiStatus, Github, Issue, MergeMethod, MergeState, PrState, PullRequest};
 use crate::model::{DashboardState, IssueRef, NeedsYouItem, RunState, RunningIssue, Step};
 use crate::picker::{self, Base, Groups};
 use crate::plugin;
 use crate::runner::{self, End, KillSignal, KillSwitch, RunSpec, Runner, StreamParser};
 use crate::store::{self, NewStep, StepRecord, Store};
-use crate::worktree::{self, Prepared, Workspace};
+use crate::worktree::{self, Prepared, Removal, Workspace};
 
 /// A command from the owner, sent by the dashboard or the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,14 +196,23 @@ pub struct DriverConfig {
     /// The data directory; transcripts go to its `transcripts/`.
     pub data_dir: PathBuf,
     /// How long a PR may show no checks at all before the driver takes it that the project
-    /// runs no CI on PRs.
+    /// runs no CI on PRs, and how long an update-branch may take to show a new head.
     pub no_checks_grace: Duration,
+    /// Labels whose issues never auto-merge.
+    pub no_auto_merge_labels: Vec<String>,
+    /// How the driver merges.
+    pub merge_method: MergeMethod,
 }
 
 /// Fix-ci sessions per issue before red CI ends it in "needs you".
 pub const MAX_FIX_CI: u32 = 3;
 /// Failures in a row that pause the pipeline.
 pub const MAX_FAILURES_IN_A_ROW: u32 = 2;
+/// Update-branch rounds per issue: a PR still behind main after them goes to "needs you".
+pub const MAX_UPDATES: u32 = 3;
+/// Reads that may find GitHub undecided about whether a PR can merge before the gate's
+/// answer (wait) stands.
+const MAX_UNDECIDED_READS: u32 = 3;
 /// How long the driver waits for a usage limit that reported no reset time.
 const LIMIT_RETRY_SECONDS: u64 = 30 * 60;
 /// The prompt that resumes a session after a usage limit reset.
@@ -216,6 +228,8 @@ pub const STOPPED_BY_OWNER: &str = "stopped by the owner";
 pub const STOPPED_WITH_QUESTION: &str = "stopped with a question: answer it on the issue, \
      then remove needs-design";
 pub const PAUSED_AFTER_FAILURES: &str = "two failures in a row: the pipeline paused";
+/// The start of the reason for a merged PR's worktree that the driver kept.
+pub const WORKTREE_KEPT: &str = "worktree kept after the merge";
 
 /// What the worker reports to the driver task while it takes an issue through its steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +247,10 @@ pub enum Event {
     WaitingForLimit { until: u64 },
     /// The issue is finished, one way or the other.
     IssueEnded { issue: IssueRef, ending: Ending },
+    /// The driver kept a merged PR's worktree, for `reason`.
+    WorktreeKept { issue: IssueRef, reason: String },
+    /// GitHub refused a merge the gate let through, outside the issue's own run.
+    MergeRefused { issue: IssueRef, reason: String },
 }
 
 /// How an issue ended.
@@ -276,6 +294,14 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                 running.waiting_for_limit_until = Some(until);
             }
         }
+        Event::WorktreeKept { issue, reason } => flag_once(
+            state,
+            NeedsYouItem {
+                issue,
+                reason: format!("{WORKTREE_KEPT}: {reason}"),
+            },
+        ),
+        Event::MergeRefused { issue, reason } => flag_once(state, NeedsYouItem { issue, reason }),
         Event::IssueEnded { issue, ending } => {
             state.running = None;
             match ending {
@@ -322,6 +348,85 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
     }
 }
 
+/// What the merge gate decides for an issue's PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeDecision {
+    /// Every condition holds: the driver merges it.
+    Merge,
+    /// Every condition holds but the PR is behind its base: the driver updates the branch,
+    /// and CI must pass again before the merge.
+    UpdateBranch,
+    /// The PR waits for the owner, for this reason.
+    Wait(String),
+}
+
+/// The merge gate: the driver merges `pr` only when the issue has `auto-merge` and none of
+/// the `never` labels, no one but `owner` commented on the issue, `owner` opened the PR
+/// (anyone can open one that closes the issue), it is open, not a draft, targets `main`,
+/// has no unresolved review thread, CI is green on its head commit, and GitHub reports it
+/// mergeable. A PR GitHub reports behind `main` is updated first.
+pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]) -> MergeDecision {
+    let wait = |reason: String| MergeDecision::Wait(reason);
+    if !issue.has_label(picker::AUTO_MERGE) {
+        return wait(format!("no {} label", picker::AUTO_MERGE));
+    }
+    if let Some(label) = never.iter().find(|label| issue.has_label(label)) {
+        return wait(format!("labelled {label}, which never auto-merges"));
+    }
+    let others = picker::outside_commenters(issue, owner);
+    if !others.is_empty() {
+        return wait(format!("comment from {}", others.join(", ")));
+    }
+    if usize::try_from(issue.comment_count).unwrap_or(usize::MAX) > issue.comment_authors.len() {
+        return wait("more comments than the driver reads".to_owned());
+    }
+    if !pr
+        .author
+        .as_deref()
+        .is_some_and(|author| author.eq_ignore_ascii_case(owner))
+    {
+        return wait(format!(
+            "the PR is by {}, not the owner",
+            pr.author.as_deref().unwrap_or("a deleted account")
+        ));
+    }
+    match pr.state {
+        PrState::Open => {}
+        PrState::Merged => return wait("the PR is merged".to_owned()),
+        PrState::Closed => return wait("the PR is closed".to_owned()),
+    }
+    if pr.draft {
+        return wait("the PR is a draft".to_owned());
+    }
+    if pr.base_branch != picker::MAIN {
+        return wait(format!("stacked on {}", pr.base_branch));
+    }
+    match pr.unresolved_threads {
+        0 => {}
+        1 => return wait("1 unresolved review thread".to_owned()),
+        n => return wait(format!("{n} unresolved review threads")),
+    }
+    if pr.ci != CiStatus::Success {
+        return wait("CI is not green on the head commit".to_owned());
+    }
+    match pr.merge_state {
+        MergeState::Clean | MergeState::HasHooks => MergeDecision::Merge,
+        MergeState::Behind => MergeDecision::UpdateBranch,
+        MergeState::Dirty => wait("conflicts with its base branch".to_owned()),
+        MergeState::Blocked => wait("GitHub blocks the merge (branch protection)".to_owned()),
+        MergeState::Unstable => wait("GitHub reports failing checks".to_owned()),
+        MergeState::Draft => wait("the PR is a draft".to_owned()),
+        MergeState::Unknown => wait("GitHub has not decided whether it can merge".to_owned()),
+    }
+}
+
+/// Adds a "needs you" item unless the same one is listed.
+fn flag_once(state: &mut DashboardState, item: NeedsYouItem) {
+    if !state.needs_you.contains(&item) {
+        state.needs_you.push(item);
+    }
+}
+
 /// The implement step's outcome as GitHub shows it after the session: an open PR that
 /// closes the issue means done; the issue unassigned with more comments than
 /// `comments_before` means stopped; neither means failed.
@@ -348,6 +453,9 @@ pub enum CiWait {
     },
     /// No check reported within [`DriverConfig::no_checks_grace`].
     NoChecks,
+    /// After an update-branch, the PR's head did not move within
+    /// [`DriverConfig::no_checks_grace`].
+    Stale,
     Merged,
     Closed,
     Killed,
@@ -366,8 +474,8 @@ pub enum CiNext {
 }
 
 /// The CI rule: green (or no CI at all) is done; red starts a fix-ci session until
-/// [`MAX_FIX_CI`] attempts were made, then fails. `attempt` counts the CI waits so far,
-/// this one included.
+/// [`MAX_FIX_CI`] attempts were made, then fails. `attempt` counts the CI waits of this
+/// round so far, this one included.
 pub fn ci_next(wait: CiWait, attempt: u32) -> CiNext {
     match wait {
         CiWait::Green | CiWait::NoChecks | CiWait::Merged => CiNext::Done,
@@ -376,6 +484,7 @@ pub fn ci_next(wait: CiWait, attempt: u32) -> CiNext {
         )),
         CiWait::Red { head } => CiNext::Fix { head },
         CiWait::Closed => CiNext::Fail("the PR was closed".to_owned()),
+        CiWait::Stale => CiNext::Fail("the update-branch did not move the PR's head".to_owned()),
         CiWait::Killed => CiNext::Killed,
     }
 }
@@ -538,8 +647,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
     let kill: KillSlot = Arc::default();
     tokio::spawn(poll_loop(
         Arc::clone(&github),
-        config.owner.clone(),
-        config.interval,
+        config.clone(),
         state_rx.clone(),
         reads_tx,
     ));
@@ -616,8 +724,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
 /// milestone changes. Ends when the driver task has ended.
 async fn poll_loop<G: Github>(
     github: Arc<G>,
-    owner: String,
-    interval: Duration,
+    config: DriverConfig,
     mut state: watch::Receiver<DashboardState>,
     reads: mpsc::Sender<Read>,
 ) {
@@ -630,7 +737,12 @@ async fn poll_loop<G: Github>(
             continue;
         };
         let result = match github.milestone_issues(&milestone).await {
-            Ok(issues) => Ok(picker::groups(&issues, &milestone, &owner)),
+            Ok(issues) => Ok(picker::groups(
+                &issues,
+                &milestone,
+                &config.owner,
+                &config.no_auto_merge_labels,
+            )),
             Err(error) => {
                 tracing::warn!(%milestone, "cannot read the milestone from GitHub: {error:#}");
                 Err(format!("{error:#}"))
@@ -645,7 +757,7 @@ async fn poll_loop<G: Github>(
             return;
         }
         tokio::select! {
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(config.interval) => {}
             changed = state.wait_for(|s| s.milestone.as_deref() != Some(milestone.as_str())) => {
                 if changed.is_err() {
                     return;
@@ -683,6 +795,15 @@ enum Start {
     Resume { session_id: String, prompt: String },
 }
 
+/// What the between-issues pass remembers from one read to the next.
+#[derive(Default)]
+struct Tidy {
+    /// Branches of merged PRs whose worktree was kept, so each is reported once.
+    kept: HashSet<String>,
+    /// `(PR, head)` of merges GitHub refused.
+    failed_merges: HashSet<(u64, String)>,
+}
+
 /// The task that picks issues and takes each through its steps, one at a time.
 struct Worker<G, R, W> {
     github: Arc<G>,
@@ -704,6 +825,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         mut state: watch::Receiver<DashboardState>,
         mut resume: Option<StepRecord>,
     ) {
+        let mut tidy = Tidy::default();
         loop {
             let resuming = resume.is_some();
             let milestone = match state
@@ -740,6 +862,10 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     None => continue,
                 },
                 None => {
+                    if self.between_issues(&issues, &mut tidy).await {
+                        // A merge changed the milestone: read it again before the pick.
+                        continue;
+                    }
                     let Some(pick) = picker::next(&issues, &milestone, &self.config.owner) else {
                         if !idle(&mut state).await {
                             return;
@@ -866,7 +992,172 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 return ending;
             }
         }
-        self.ci(&ctx, pr, resume.take()).await
+        let (ending, attempt) = self.ci(&ctx, pr, resume.take(), 1, None).await;
+        if ending != Ending::Done {
+            return ending;
+        }
+        self.merge_or_hand_over(&ctx, pr, attempt).await
+    }
+
+    /// Between issues: merges every PR of the milestone the gate lets through (an
+    /// interrupted merge step, or `auto-merge` added after the hand-over), and removes the
+    /// worktree and local branch of every merged PR, whoever merged it. A worktree it must
+    /// keep goes to "needs you", once per branch; a merge GitHub refused is not tried again
+    /// at the same head. Returns whether it merged a PR.
+    async fn between_issues(&self, issues: &[Issue], tidy: &mut Tidy) -> bool {
+        let mut merged_any = false;
+        for issue in issues {
+            for pr in &issue.pull_requests {
+                match pr.state {
+                    PrState::Open if issue.open => {
+                        let decision = merge_gate(
+                            issue,
+                            pr,
+                            &self.config.owner,
+                            &self.config.no_auto_merge_labels,
+                        );
+                        let attempt = (pr.number, pr.head_commit.clone());
+                        if decision == MergeDecision::Merge
+                            && !tidy.failed_merges.contains(&attempt)
+                        {
+                            match self.merge(issue.number, pr).await {
+                                Ok(()) => merged_any = true,
+                                Err(error) => {
+                                    tidy.failed_merges.insert(attempt);
+                                    self.publish(Event::MergeRefused {
+                                        issue: issue_ref(issue),
+                                        reason: format!(
+                                            "cannot merge PR #{}: {error:#}",
+                                            pr.number
+                                        ),
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    PrState::Merged if !tidy.kept.contains(&pr.head_branch) => {
+                        match self
+                            .workspace
+                            .remove(&pr.head_branch, &pr.head_commit)
+                            .await
+                        {
+                            Ok(Removal::Removed) => tracing::info!(
+                                issue = issue.number,
+                                branch = %pr.head_branch,
+                                "removed the merged PR's worktree"
+                            ),
+                            Ok(Removal::Absent) => {}
+                            Ok(Removal::Refused(reason)) => {
+                                tidy.kept.insert(pr.head_branch.clone());
+                                self.publish(Event::WorktreeKept {
+                                    issue: issue_ref(issue),
+                                    reason,
+                                })
+                                .await;
+                            }
+                            Err(error) => tracing::warn!(
+                                issue = issue.number,
+                                branch = %pr.head_branch,
+                                "cannot remove the merged PR's worktree: {error:#}"
+                            ),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        merged_any
+    }
+
+    /// Merges `pr` of issue `number` at the head the gate saw, through the GitHub API.
+    async fn merge(&self, number: u64, pr: &PullRequest) -> anyhow::Result<()> {
+        let result = self
+            .github
+            .merge(pr.number, &pr.head_commit, self.config.merge_method)
+            .await;
+        match &result {
+            Ok(()) => tracing::info!(issue = number, pr = pr.number, "merged"),
+            Err(error) => tracing::warn!(issue = number, pr = pr.number, "cannot merge: {error:#}"),
+        }
+        result
+    }
+
+    /// Merge or hand over: merges the PR when the gate lets it through, updating a branch
+    /// behind main first (CI, with its fix-ci sessions, must pass again), and otherwise
+    /// leaves it to the owner, whose "waiting for your merge" group shows it. `attempt` is
+    /// the last CI step's.
+    async fn merge_or_hand_over(&self, ctx: &IssueCtx, pr: u64, mut attempt: u32) -> Ending {
+        let mut updates = 0;
+        let mut undecided = 0;
+        let mut kill = ctx.kill.clone();
+        loop {
+            if kill.is_requested() {
+                return Ending::Killed;
+            }
+            let issue = match self.read_issue(ctx).await {
+                Ok(issue) => issue,
+                Err(error) => {
+                    return Ending::Failed(format!(
+                        "cannot read #{} from GitHub before the merge: {error:#}",
+                        ctx.number
+                    ));
+                }
+            };
+            let Some(found) = issue.pull_requests.iter().find(|p| p.number == pr) else {
+                return Ending::Failed(format!("PR #{pr} no longer closes #{}", ctx.number));
+            };
+            if found.state == PrState::Merged {
+                return Ending::Done;
+            }
+            if found.merge_state == MergeState::Unknown && undecided < MAX_UNDECIDED_READS {
+                undecided += 1;
+                tokio::select! {
+                    () = tokio::time::sleep(self.config.interval) => {}
+                    () = kill.requested() => return Ending::Killed,
+                }
+                continue;
+            }
+            match merge_gate(
+                &issue,
+                found,
+                &self.config.owner,
+                &self.config.no_auto_merge_labels,
+            ) {
+                MergeDecision::Wait(reason) => {
+                    tracing::info!(issue = ctx.number, pr, %reason, "waits for the owner's merge");
+                    return Ending::Done;
+                }
+                MergeDecision::Merge => {
+                    return match self.merge(ctx.number, found).await {
+                        Ok(()) => Ending::Done,
+                        Err(error) => Ending::Failed(format!("cannot merge PR #{pr}: {error:#}")),
+                    };
+                }
+                MergeDecision::UpdateBranch => {
+                    if updates >= MAX_UPDATES {
+                        return Ending::Failed(format!(
+                            "PR #{pr} fell behind main {MAX_UPDATES} times while CI ran: \
+                             merge it yourself"
+                        ));
+                    }
+                    let old_head = found.head_commit.clone();
+                    if let Err(error) = self.github.update_branch(pr, &old_head).await {
+                        return Ending::Failed(format!(
+                            "cannot update PR #{pr} with main: {error:#}"
+                        ));
+                    }
+                    tracing::info!(issue = ctx.number, pr, "updated with main");
+                    updates += 1;
+                    undecided = 0;
+                    let (ending, last) = self.ci(ctx, pr, None, attempt + 1, Some(old_head)).await;
+                    if ending != Ending::Done {
+                        return ending;
+                    }
+                    attempt = last;
+                }
+            }
+        }
     }
 
     /// How an interrupted step's session starts again: resumed when its id is known (from
@@ -974,9 +1265,21 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 
     /// CI: wait for CI on the PR's head commit; red starts a fix-ci session, at most
-    /// [`MAX_FIX_CI`] times. Each wait (with its fix-ci session) is one `ci` step.
-    async fn ci(&self, ctx: &IssueCtx, pr: u64, mut resumed: Option<StepRecord>) -> Ending {
-        let mut attempt = 1;
+    /// [`MAX_FIX_CI`] times. Each wait (with its fix-ci session) is one `ci` step, numbered
+    /// from `first_attempt`. `old_head`, after an update-branch, is the head before it: the
+    /// first wait looks only at a newer one. Returns the ending and the last step's attempt.
+    async fn ci(
+        &self,
+        ctx: &IssueCtx,
+        pr: u64,
+        mut resumed: Option<StepRecord>,
+        first_attempt: u32,
+        mut old_head: Option<String>,
+    ) -> (Ending, u32) {
+        // A resumed step keeps counting from the round's first attempt, so a restart gives
+        // no new fix-ci sessions.
+        let first = first_attempt;
+        let mut attempt = first_attempt;
         loop {
             let (row, interrupted_fix) = match resumed.take() {
                 Some(step) => {
@@ -991,35 +1294,35 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 }
                 None => match self.open_row(ctx, Step::Ci, attempt).await {
                     Ok(row) => (row, None),
-                    Err(ending) => return ending,
+                    Err(ending) => return (ending, attempt),
                 },
             };
             if let Some(start) = interrupted_fix {
                 if let Err(ending) = self.fix_ci(ctx, row, attempt, start, None).await {
-                    return ending;
+                    return (ending, attempt);
                 }
                 attempt += 1;
                 continue;
             }
             self.started(&ctx.issue, Step::Ci, None).await;
-            let wait = self.wait_for_ci(ctx, pr).await;
-            match ci_next(wait, attempt) {
+            let wait = self.wait_for_ci(ctx, pr, old_head.take().as_deref()).await;
+            match ci_next(wait, attempt - first + 1) {
                 CiNext::Done => {
                     self.end_row(row, store::Outcome::Done).await;
-                    return Ending::Done;
+                    return (Ending::Done, attempt);
                 }
                 CiNext::Fail(reason) => {
                     self.end_row(row, store::Outcome::Failed).await;
-                    return Ending::Failed(reason);
+                    return (Ending::Failed(reason), attempt);
                 }
                 CiNext::Killed => {
                     self.end_row(row, store::Outcome::Killed).await;
-                    return Ending::Killed;
+                    return (Ending::Killed, attempt);
                 }
                 CiNext::Fix { head } => {
                     let start = Start::Fresh(fix_ci_prompt(pr));
                     if let Err(ending) = self.fix_ci(ctx, row, attempt, start, Some(&head)).await {
-                        return ending;
+                        return (ending, attempt);
                     }
                     attempt += 1;
                 }
@@ -1064,7 +1367,8 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
 
     /// Looks at the PR every `interval` until its head commit's CI is decided, it shows no
     /// checks for [`DriverConfig::no_checks_grace`], it is merged or closed, or a kill comes.
-    async fn wait_for_ci(&self, ctx: &IssueCtx, pr: u64) -> CiWait {
+    /// While its head is still `old_head` (an update-branch not yet done), CI is not read.
+    async fn wait_for_ci(&self, ctx: &IssueCtx, pr: u64, old_head: Option<&str>) -> CiWait {
         let started = Instant::now();
         let mut kill = ctx.kill.clone();
         loop {
@@ -1074,7 +1378,13 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             match self.read_issue_once(ctx).await {
                 Ok(issue) => {
                     if let Some(pr) = issue.pull_requests.iter().find(|p| p.number == pr) {
+                        let stale = pr.state == PrState::Open
+                            && old_head.is_some_and(|old| old == pr.head_commit);
+                        if stale && started.elapsed() >= self.config.no_checks_grace {
+                            return CiWait::Stale;
+                        }
                         match (pr.state, pr.ci) {
+                            (PrState::Open, _) if stale => {}
                             (PrState::Merged, _) => return CiWait::Merged,
                             (PrState::Closed, _) => return CiWait::Closed,
                             (PrState::Open, CiStatus::Success) => return CiWait::Green,
@@ -1348,7 +1658,7 @@ fn session_id_in(transcript: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::fake::{FakeGithub, green_pr, issue};
+    use crate::github::fake::{FakeGithub, Write, green_pr, issue};
     use crate::github::{MergeState, Relation};
     use crate::runner::fake::{FakeRunner, Script};
     use crate::store::{Outcome as StepOutcome, StepRecord};
@@ -1588,6 +1898,8 @@ mod tests {
             plugin_dir: PathBuf::from("plugin"),
             data_dir: PathBuf::from("data"),
             no_checks_grace: Duration::from_millis(100),
+            no_auto_merge_labels: vec!["needs-gpu".to_owned()],
+            merge_method: MergeMethod::Squash,
         }
     }
 
@@ -1853,6 +2165,167 @@ mod tests {
         pr.state = PrState::Closed;
         closed_pr.pull_requests = vec![pr];
         assert_eq!(implement_outcome(0, &closed_pr), StepOutcome::Failed);
+    }
+
+    // The merge gate: each condition alone.
+
+    fn never() -> Vec<String> {
+        vec!["needs-gpu".to_owned()]
+    }
+
+    /// An `auto-merge` issue whose PR passes every condition of the gate.
+    fn approved() -> (Issue, PullRequest) {
+        let mut approved = issue(1, "owner");
+        approved.labels = vec![picker::AUTO_MERGE.to_owned()];
+        approved.comment_authors = vec!["owner".to_owned()];
+        approved.comment_count = 1;
+        let pr = green_pr(9);
+        approved.pull_requests = vec![pr.clone()];
+        (approved, pr)
+    }
+
+    fn gate(issue: &Issue, pr: &PullRequest) -> MergeDecision {
+        merge_gate(issue, pr, "Owner", &never())
+    }
+
+    fn waits(decision: MergeDecision, why: &str) {
+        match decision {
+            MergeDecision::Wait(reason) => assert!(reason.contains(why), "{reason:?} vs {why:?}"),
+            other => panic!("expected a wait for {why:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_gate_merges_when_every_condition_holds() {
+        let (issue, pr) = approved();
+        assert_eq!(gate(&issue, &pr), MergeDecision::Merge);
+        let mut hooks = pr.clone();
+        hooks.merge_state = MergeState::HasHooks;
+        assert_eq!(gate(&issue, &hooks), MergeDecision::Merge);
+    }
+
+    #[test]
+    fn the_gate_waits_without_the_auto_merge_label() {
+        let (mut issue, pr) = approved();
+        issue.labels.clear();
+        waits(gate(&issue, &pr), "no auto-merge label");
+    }
+
+    #[test]
+    fn the_gate_waits_on_a_never_auto_merge_label() {
+        let (mut issue, pr) = approved();
+        issue.labels.push("Needs-GPU".to_owned());
+        waits(gate(&issue, &pr), "never auto-merges");
+        // Not built in: without the config's list the label means nothing to the gate.
+        assert_eq!(merge_gate(&issue, &pr, "owner", &[]), MergeDecision::Merge);
+    }
+
+    #[test]
+    fn the_gate_waits_on_a_comment_from_anyone_but_the_owner() {
+        let (mut issue, pr) = approved();
+        issue.comment_authors.push("mallory".to_owned());
+        issue.comment_count += 1;
+        waits(gate(&issue, &pr), "comment from mallory");
+    }
+
+    #[test]
+    fn the_gate_waits_when_it_cannot_read_every_comment() {
+        let (mut issue, pr) = approved();
+        issue.comment_count = 101;
+        waits(gate(&issue, &pr), "more comments");
+    }
+
+    #[test]
+    fn the_gate_waits_on_unresolved_review_threads() {
+        let (issue, mut pr) = approved();
+        pr.unresolved_threads = 1;
+        pr.resolved_threads = 4;
+        waits(gate(&issue, &pr), "1 unresolved review thread");
+    }
+
+    #[test]
+    fn the_gate_waits_unless_ci_is_green_on_the_head_commit() {
+        for ci in [CiStatus::None, CiStatus::Pending, CiStatus::Failure] {
+            let (issue, mut pr) = approved();
+            pr.ci = ci;
+            waits(gate(&issue, &pr), "CI is not green");
+        }
+    }
+
+    #[test]
+    fn the_gate_waits_on_a_pr_by_anyone_but_the_owner() {
+        let (issue, mut pr) = approved();
+        pr.author = Some("mallory".to_owned());
+        waits(gate(&issue, &pr), "by mallory");
+        pr.author = None;
+        waits(gate(&issue, &pr), "deleted account");
+    }
+
+    #[test]
+    fn the_gate_waits_on_a_pr_that_is_not_open_ready_or_into_main() {
+        let (issue, pr) = approved();
+        let mut merged = pr.clone();
+        merged.state = PrState::Merged;
+        waits(gate(&issue, &merged), "merged");
+        let mut closed = pr.clone();
+        closed.state = PrState::Closed;
+        waits(gate(&issue, &closed), "closed");
+        let mut draft = pr.clone();
+        draft.draft = true;
+        waits(gate(&issue, &draft), "draft");
+        let mut stacked = pr.clone();
+        stacked.base_branch = "feat/one".to_owned();
+        waits(gate(&issue, &stacked), "stacked on feat/one");
+    }
+
+    #[test]
+    fn the_gate_never_merges_a_pr_github_does_not_report_mergeable() {
+        for (state, why) in [
+            (MergeState::Dirty, "conflicts"),
+            (MergeState::Blocked, "blocks the merge"),
+            (MergeState::Unstable, "failing checks"),
+            (MergeState::Draft, "draft"),
+            (MergeState::Unknown, "has not decided"),
+        ] {
+            let (issue, mut pr) = approved();
+            pr.merge_state = state;
+            waits(gate(&issue, &pr), why);
+        }
+    }
+
+    #[test]
+    fn the_gate_updates_a_pr_behind_main_first() {
+        let (issue, mut pr) = approved();
+        pr.merge_state = MergeState::Behind;
+        assert_eq!(gate(&issue, &pr), MergeDecision::UpdateBranch);
+    }
+
+    #[test]
+    fn a_kept_worktree_is_in_needs_you_once() {
+        let mut state = running_on("M1");
+        let mut failures = 1;
+        for _ in 0..2 {
+            apply_event(
+                &mut state,
+                &mut failures,
+                Event::WorktreeKept {
+                    issue: issue_ref(3),
+                    reason: "the worktree has uncommitted changes".to_owned(),
+                },
+            );
+        }
+        assert_eq!(state.needs_you.len(), 1);
+        assert_eq!(
+            state.needs_you[0].reason,
+            "worktree kept after the merge: the worktree has uncommitted changes"
+        );
+        assert_eq!(failures, 1, "not a failure");
+        assert_eq!(state.run_state, RunState::Running);
+    }
+
+    #[test]
+    fn an_update_branch_that_moves_nothing_fails() {
+        assert!(matches!(ci_next(CiWait::Stale, 1), CiNext::Fail(_)));
     }
 
     #[test]
@@ -2486,6 +2959,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_during_the_last_ci_wait_gives_no_new_fix_ci_sessions() {
+        let log = "worker-restart-ci-budget";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        store.save_state(&running_on("M1")).unwrap();
+        // Three fix-ci sessions ran; the driver died waiting for CI after the third.
+        store
+            .start_step(&NewStep {
+                issue: 1,
+                step: Step::Ci,
+                attempt: MAX_FIX_CI + 1,
+                session_id: None,
+                worktree: Some(PathBuf::from("C:/w/x")),
+                branch: Some("issue/1-x".to_owned()),
+                started_at: 1,
+            })
+            .unwrap();
+        let mut claimed = issue(1, "owner");
+        claimed.assignees = vec!["owner".to_owned()];
+        let mut pr = green_pr(101);
+        pr.ci = CiStatus::Failure;
+        claimed.pull_requests = vec![pr];
+        let github = Arc::new(FakeGithub::with("M1", vec![claimed]));
+        let runner = Arc::new(FakeRunner::default());
+        let driver = super::start(
+            Store::open_shared_memory(log).unwrap(),
+            github,
+            Arc::clone(&runner),
+            Arc::new(FakeWorkspace::new("C:/w")),
+            test_config(),
+        )
+        .await
+        .unwrap();
+        eventually("the CI step to fail", || {
+            store.steps_for_issue(1).unwrap()[0].outcome == Some(StepOutcome::Failed)
+        })
+        .await;
+        wait_until(&driver, |state| !state.needs_you.is_empty()).await;
+        assert!(runner.calls().is_empty(), "no fourth fix-ci session");
+        assert_eq!(
+            driver.state().needs_you[0].reason,
+            "CI is still red after 3 fix-ci attempts"
+        );
+    }
+
+    #[tokio::test]
     async fn no_resume_after_a_stop() {
         let log = "worker-restart-stopped";
         let mut store = Store::open_shared_memory(log).unwrap();
@@ -2585,5 +3103,259 @@ mod tests {
         .await;
         world.until_last_step(1, StepOutcome::Done).await;
         assert!(world.reasons().is_empty());
+    }
+
+    // Merging and handing over.
+
+    /// The implement session opens PR 101 from the issue's own branch, with `auto-merge` on
+    /// the issue, CI `ci` and merge state `merge_state`.
+    fn opens_approved_pr(
+        github: &Arc<FakeGithub>,
+        number: u64,
+        ci: CiStatus,
+        merge_state: MergeState,
+    ) -> Script {
+        Script::Then(
+            completed("implement"),
+            effect(github, number, move |issue| {
+                issue.assignees = vec!["owner".to_owned()];
+                issue.labels.push(picker::AUTO_MERGE.to_owned());
+                let mut pr = green_pr(number + 100);
+                pr.ci = ci;
+                pr.head_commit = "h1".to_owned();
+                pr.head_branch = worktree::branch_name(issue);
+                pr.merge_state = merge_state;
+                issue.pull_requests = vec![pr];
+            }),
+        )
+    }
+
+    fn merge_write(pr: u64, head: &str) -> Write {
+        Write::Merge {
+            pr,
+            head: head.to_owned(),
+            method: MergeMethod::Squash,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_green_pr_is_merged_and_its_worktree_removed() {
+        let world = World::launched("merge-approved", vec![issue(1, "owner")], |github| {
+            vec![
+                opens_approved_pr(github, 1, CiStatus::Success, MergeState::Clean),
+                review_ok(),
+            ]
+        })
+        .await;
+        eventually("the worktree's removal", || {
+            !world.workspace.removed().is_empty()
+        })
+        .await;
+        assert_eq!(world.github.writes(), [merge_write(101, "h1")]);
+        assert_eq!(
+            world.workspace.removed(),
+            [("issue/1-issue-1".to_owned(), "h1".to_owned())]
+        );
+        assert!(world.reasons().is_empty());
+        assert_eq!(world.failures(), 0);
+        wait_until(&world.driver, |state| state.done.len() == 1).await;
+        assert!(world.driver.state().waiting_for_merge.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pr_behind_main_is_updated_and_merged_after_ci_passes_again() {
+        let world = World::launched("merge-behind", vec![issue(1, "owner")], |github| {
+            vec![
+                opens_approved_pr(github, 1, CiStatus::Success, MergeState::Behind),
+                review_ok(),
+            ]
+        })
+        .await;
+        eventually("the update-branch", || !world.github.writes().is_empty()).await;
+        assert_eq!(
+            world.github.writes(),
+            [Write::UpdateBranch {
+                pr: 101,
+                head: "h1".to_owned()
+            }]
+        );
+        // CI runs again on the updated head: no merge until it is green.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(world.github.writes().len(), 1, "no merge while CI runs");
+
+        world
+            .github
+            .edit(1, |issue| issue.pull_requests[0].ci = CiStatus::Success);
+        eventually("the merge", || world.github.writes().len() == 2).await;
+        assert_eq!(world.github.writes()[1], merge_write(101, "h1+main"));
+        let ci: Vec<_> = world
+            .steps(1)
+            .into_iter()
+            .filter(|s| s.0 == Step::Ci)
+            .collect();
+        assert_eq!(
+            ci,
+            [
+                (Step::Ci, 1, Some(StepOutcome::Done)),
+                (Step::Ci, 2, Some(StepOutcome::Done)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn red_ci_after_an_update_gets_fix_ci_before_the_merge() {
+        let world = World::launched("merge-behind-red", vec![issue(1, "owner")], |github| {
+            vec![
+                opens_approved_pr(github, 1, CiStatus::Success, MergeState::Behind),
+                review_ok(),
+                pushes_fix(github, 1, "h2", CiStatus::Success),
+            ]
+        })
+        .await;
+        eventually("the update-branch", || !world.github.writes().is_empty()).await;
+        world
+            .github
+            .edit(1, |issue| issue.pull_requests[0].ci = CiStatus::Failure);
+        eventually("the merge", || world.github.writes().len() == 2).await;
+        assert_eq!(world.prompts()[2], "/afterhours:fix-ci 101");
+        assert_eq!(world.github.writes()[1], merge_write(101, "h2"));
+    }
+
+    #[tokio::test]
+    async fn a_green_pr_without_auto_merge_waits_for_the_owner() {
+        let world = World::launched("merge-hand-over", vec![issue(1, "owner")], |github| {
+            vec![opens_pr(github, 1, CiStatus::Success), review_ok()]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Done).await;
+        wait_until(&world.driver, |state| state.waiting_for_merge.len() == 1).await;
+        let waiting = &world.driver.state().waiting_for_merge[0];
+        assert_eq!((waiting.number, waiting.note.as_deref()), (1, None));
+        assert!(world.github.writes().is_empty());
+        assert!(world.reasons().is_empty());
+        assert_eq!(world.failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_approved_pr_the_gate_holds_waits_with_the_reason() {
+        let mut gpu = issue(1, "owner");
+        gpu.labels = vec!["needs-gpu".to_owned()];
+        let world = World::launched("merge-gpu", vec![gpu], |github| {
+            vec![
+                opens_approved_pr(github, 1, CiStatus::Success, MergeState::Clean),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Done).await;
+        wait_until(&world.driver, |state| state.waiting_for_merge.len() == 1).await;
+        assert_eq!(
+            world.driver.state().waiting_for_merge[0].note.as_deref(),
+            Some("labelled needs-gpu, which never auto-merges")
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(world.github.writes().is_empty(), "never merged");
+    }
+
+    #[tokio::test]
+    async fn a_refused_merge_goes_to_needs_you() {
+        let world = World::launched("merge-refused", vec![issue(1, "owner")], |github| {
+            github.fail_merges("405 Pull Request is not mergeable");
+            vec![
+                opens_approved_pr(github, 1, CiStatus::Success, MergeState::Clean),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Done).await;
+        eventually("the failure", || !world.reasons().is_empty()).await;
+        assert!(world.reasons()[0].starts_with("cannot merge PR #101"));
+        assert_eq!(world.failures(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_approved_pr_left_green_is_merged_between_issues() {
+        // A restart between CI and the merge, or auto-merge added after the hand-over.
+        let mut left = issue(1, "owner");
+        left.labels = vec![picker::AUTO_MERGE.to_owned()];
+        left.assignees = vec!["owner".to_owned()];
+        left.pull_requests = vec![green_pr(101)];
+        let world = World::launched("merge-between", vec![left], |_| Vec::new()).await;
+        eventually("the merge", || !world.github.writes().is_empty()).await;
+        assert_eq!(world.github.writes(), [merge_write(101, "abc123")]);
+        assert!(world.runner.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_merge_github_refused_between_issues_is_not_tried_again() {
+        let mut left = issue(1, "owner");
+        left.labels = vec![picker::AUTO_MERGE.to_owned()];
+        left.assignees = vec!["owner".to_owned()];
+        left.pull_requests = vec![green_pr(101)];
+        let world = World::launched("merge-between-refused", vec![left], |github| {
+            github.fail_merges("405 Base branch was modified");
+            Vec::new()
+        })
+        .await;
+        eventually("the report", || !world.reasons().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(world.github.writes().len(), 1, "once per head");
+        assert_eq!(world.reasons().len(), 1);
+        assert!(world.reasons()[0].starts_with("cannot merge PR #101"));
+        assert_eq!(world.failures(), 0);
+    }
+
+    /// Issue 1, closed by the owner's merge of PR 101 from `feat/one` at `h9`.
+    fn merged_by_owner() -> Issue {
+        let mut merged = issue(1, "owner");
+        merged.open = false;
+        let mut pr = green_pr(101);
+        pr.state = PrState::Merged;
+        pr.head_branch = "feat/one".to_owned();
+        pr.head_commit = "h9".to_owned();
+        merged.pull_requests = vec![pr];
+        merged
+    }
+
+    #[tokio::test]
+    async fn the_worktree_goes_after_the_owner_merges() {
+        let world = World::new(
+            "merge-by-owner",
+            vec![merged_by_owner()],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w").with_worktree("feat/one"),
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        eventually("the removal", || !world.workspace.has_worktree("feat/one")).await;
+        assert_eq!(
+            world.workspace.removed(),
+            [("feat/one".to_owned(), "h9".to_owned())]
+        );
+        assert!(world.github.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dirty_worktree_is_kept_and_reported_once() {
+        let world = World::new(
+            "merge-dirty",
+            vec![merged_by_owner()],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w")
+                .with_worktree("feat/one")
+                .dirty("feat/one"),
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        eventually("the report", || !world.reasons().is_empty()).await;
+        // Several more reads (one every 20 ms): still one item.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            world.reasons(),
+            ["worktree kept after the merge: the worktree has uncommitted changes"]
+        );
+        assert!(world.workspace.has_worktree("feat/one"));
+        assert!(world.workspace.removed().is_empty());
+        assert_eq!(world.failures(), 0);
     }
 }

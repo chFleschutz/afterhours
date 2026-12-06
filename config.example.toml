@@ -38,5 +38,13 @@ path = "C:/Workspace/repos/aegis-engine"
 # Git Bash, which runs `setup`. Leave it out for C:/Program Files/Git/bin/bash.exe.
 # git_bash = "C:/Program Files/Git/bin/bash.exe"
 
+# Labels whose issues never auto-merge, even with the `auto-merge` label: their PRs wait for
+# the owner's merge. aegis-engine lists the GPU work CI cannot check.
+no_auto_merge_labels = ["needs-gpu"]
+
+# How the driver merges a PR the merge gate lets through: "merge" (a merge commit),
+# "squash" or "rebase". Leave it out for "merge".
+# merge_method = "merge"
+
 # Added with the features that read them:
 # ntfy_url        = "https://ntfy.sh/<long-random-topic>"
