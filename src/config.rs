@@ -37,11 +37,26 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectConfig {
     /// The GitHub repository the driver works on, as `owner/name`.
     pub repo: String,
+    /// The GitHub login whose issues the driver picks and whose comments count as the spec.
+    /// When unset, the daemon asks `gh api user` at startup.
+    pub owner: Option<String>,
+    /// How often the driver reads the launched milestone from GitHub, in seconds.
+    pub poll_seconds: u64,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            repo: String::new(),
+            owner: None,
+            poll_seconds: 120,
+        }
+    }
 }
 
 impl Config {
@@ -93,6 +108,29 @@ mod tests {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
         assert_eq!(config.server.port, 7400);
         assert!(!config.project.repo.is_empty());
+        assert_eq!(config.project.poll_seconds, 120);
+    }
+
+    #[test]
+    fn owner_is_optional_and_poll_seconds_defaults_to_two_minutes() {
+        let config = Config::parse(
+            "[project]
+repo = \"o/r\"
+",
+        )
+        .unwrap();
+        assert_eq!(config.project.owner, None);
+        assert_eq!(config.project.poll_seconds, 120);
+
+        let config = Config::parse(
+            "[project]
+owner = \"me\"
+poll_seconds = 30
+",
+        )
+        .unwrap();
+        assert_eq!(config.project.owner.as_deref(), Some("me"));
+        assert_eq!(config.project.poll_seconds, 30);
     }
 
     #[test]

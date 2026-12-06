@@ -5,6 +5,9 @@
 //! Design doc: "Safety and failures" (the driver or PC dies mid-issue) and "Stack and
 //! structure" (Run log).
 //!
+//! A "needs you" item keeps its issue's number, title and URL; the PR link and note are
+//! GitHub's to fill in again.
+//!
 //! One [`Store`] holds one connection. The driver task owns it and calls it through
 //! `spawn_blocking`, so a slow disk never stalls the async runtime.
 
@@ -375,11 +378,7 @@ fn open_needs_you(conn: &Connection) -> anyhow::Result<Vec<(i64, NeedsYouItem)>>
         Ok((
             id,
             NeedsYouItem {
-                issue: IssueRef {
-                    number: from_sql_u64(number)?,
-                    title,
-                    url,
-                },
+                issue: IssueRef::new(from_sql_u64(number)?, title, url),
                 reason,
             },
         ))
@@ -388,11 +387,12 @@ fn open_needs_you(conn: &Connection) -> anyhow::Result<Vec<(i64, NeedsYouItem)>>
 }
 
 /// Makes the open items match `items`: an open row that no item matches is resolved, an
-/// item that no open row matches is added. Rows and items pair up in order.
+/// item that no open row matches is added. Rows and items pair up in order, compared on
+/// what a row keeps (an issue's PR link and note are not kept).
 fn sync_needs_you(tx: &Transaction, items: &[NeedsYouItem]) -> anyhow::Result<()> {
     let mut unmatched: Vec<&NeedsYouItem> = items.iter().collect();
     for (id, open) in open_needs_you(tx)? {
-        if let Some(position) = unmatched.iter().position(|item| **item == open) {
+        if let Some(position) = unmatched.iter().position(|item| same_row(item, &open)) {
             unmatched.remove(position);
         } else {
             tx.execute("UPDATE needs_you SET resolved = 1 WHERE id = ?1", [id])?;
@@ -402,6 +402,13 @@ fn sync_needs_you(tx: &Transaction, items: &[NeedsYouItem]) -> anyhow::Result<()
         add_needs_you(tx, item)?;
     }
     Ok(())
+}
+
+fn same_row(a: &NeedsYouItem, b: &NeedsYouItem) -> bool {
+    a.issue.number == b.issue.number
+        && a.issue.title == b.issue.title
+        && a.issue.url == b.issue.url
+        && a.reason == b.reason
 }
 
 const STEP_COLUMNS: &str = "SELECT id, issue, step, attempt, session_id, worktree, branch, \
@@ -534,11 +541,11 @@ mod tests {
     use super::*;
 
     fn issue(number: u64) -> IssueRef {
-        IssueRef {
+        IssueRef::new(
             number,
-            title: format!("Issue {number}"),
-            url: format!("https://github.com/o/r/issues/{number}"),
-        }
+            format!("Issue {number}"),
+            format!("https://github.com/o/r/issues/{number}"),
+        )
     }
 
     fn needs_you(number: u64, reason: &str) -> NeedsYouItem {
@@ -741,6 +748,24 @@ mod tests {
         state.needs_you.push(needs_you(3, "c"));
         store.save_state(&state).unwrap();
         assert_eq!(store.load_state().unwrap(), state);
+    }
+
+    #[test]
+    fn an_items_pr_link_and_note_do_not_duplicate_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut item = needs_you(4, "stopped by the owner");
+        item.issue.note = Some("blocked by #3".to_owned());
+        let state = DashboardState {
+            needs_you: vec![item],
+            ..DashboardState::default()
+        };
+        store.save_state(&state).unwrap();
+        store.save_state(&state).unwrap();
+        assert_eq!(
+            store.open_needs_you().unwrap().len(),
+            1,
+            "the note is not kept, so it must not count as a new item"
+        );
     }
 
     #[test]

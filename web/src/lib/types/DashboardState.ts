@@ -8,4 +8,13 @@ import type { RunningIssue } from "./RunningIssue";
  * Everything the dashboard shows. The groups follow the design doc's Dashboard section,
  * with the items that need the owner first.
  */
-export type DashboardState = { milestone: string | null, run_state: RunState, needs_you: Array<NeedsYouItem>, running: RunningIssue | null, ready_next: Array<IssueRef>, waiting_for_merge: Array<IssueRef>, blocked: Array<IssueRef>, done: Array<IssueRef>, };
+export type DashboardState = { milestone: string | null, run_state: RunState, needs_you: Array<NeedsYouItem>, running: RunningIssue | null, ready_next: Array<IssueRef>, waiting_for_merge: Array<IssueRef>, blocked: Array<IssueRef>, done: Array<IssueRef>, 
+/**
+ * When the driver last read the milestone from GitHub, in Unix seconds.
+ */
+synced_at: number | null, 
+/**
+ * Why the last read from GitHub failed; `None` after a good read. The groups keep the
+ * last good read meanwhile.
+ */
+github_error: string | null, };

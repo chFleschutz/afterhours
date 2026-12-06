@@ -1,8 +1,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use afterhours::client::{self, Client};
 use afterhours::config::Config;
+use afterhours::github::{self, GraphqlGithub};
 use afterhours::store::Store;
 use afterhours::{api, pipeline};
 use anyhow::{Context, bail};
@@ -68,18 +71,33 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         )
         .init();
 
+    if config.project.repo.trim().is_empty() {
+        bail!("set `[project] repo` in the config file (see config.example.toml)");
+    }
+    let owner = match config.project.owner.clone() {
+        Some(owner) => owner,
+        None => github::gh_login()
+            .await
+            .context("cannot find the owner; set `[project] owner` or sign in with `gh`")?,
+    };
     let data_dir = config.data_dir()?;
     let store = {
         let data_dir = data_dir.clone();
         tokio::task::spawn_blocking(move || Store::open_data_dir(&data_dir)).await??
     };
     tracing::info!("run log in {}", data_dir.display());
-    let driver = pipeline::start(store).await?;
+    let github = GraphqlGithub::connect(&config.project.repo).await?;
+    let poll = pipeline::PollConfig {
+        owner: owner.clone(),
+        interval: Duration::from_secs(config.project.poll_seconds.max(10)),
+    };
+    let driver = pipeline::start(store, Arc::new(github), poll).await?;
+
     let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("cannot listen on {addr}"))?;
-    tracing::info!(repo = %config.project.repo, "dashboard at http://{addr}");
+    tracing::info!(repo = %config.project.repo, %owner, "dashboard at http://{addr}");
 
     axum::serve(listener, api::router(driver))
         .with_graceful_shutdown(async {

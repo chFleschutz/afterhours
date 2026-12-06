@@ -28,12 +28,12 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 |---|---|
 | `src/main.rs` | CLI: `serve`, `status`, `start`, `pause`, `stop`, `logs` |
 | `src/model.rs` | Types shared with the dashboard; exported to TypeScript by ts-rs |
-| `src/pipeline.rs` | Driver task; `apply` is the pure state transition for commands |
+| `src/pipeline.rs` | Driver task and GitHub poller; `apply` / `apply_read` are the pure state transitions |
 | `src/api.rs` | HTTP routes, SSE stream, embedded dashboard files |
 | `src/client.rs` | CLI's API client and the terminal status view |
 | `src/config.rs` | `config.toml` (see `config.example.toml`) |
-| `src/github.rs` | GitHub reads and the driver's own writes (planned) |
-| `src/picker.rs` | Pure pick order of ready issues (planned) |
+| `src/github.rs` | GitHub reads behind the `Github` trait (GraphQL, fake for tests); the driver's own writes (planned) |
+| `src/picker.rs` | Pure ready rule, pick order and the dashboard groups GitHub decides |
 | `src/runner.rs` | `claude` sessions, transcripts, Job Object timeouts, resume (planned) |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
 | `src/notify.rs` | ntfy pushes (planned) |
