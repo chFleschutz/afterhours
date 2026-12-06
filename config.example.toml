@@ -28,8 +28,5 @@ step_timeout_minutes = 120
 
 # Added with the features that read them:
 # path            = "C:/Workspace/repos/aegis-engine"
-# skill           = "/implement {issue} auto"
-# new_worktree    = "tools/new-worktree.sh"
-# remove_worktree = "tools/remove-worktree.sh"
 # git_bash        = "C:/Program Files/Git/bin/bash.exe"
 # ntfy_url        = "https://ntfy.sh/<long-random-topic>"

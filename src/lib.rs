@@ -12,5 +12,6 @@ pub mod model;
 pub mod notify;
 pub mod picker;
 pub mod pipeline;
+pub mod plugin;
 pub mod runner;
 pub mod store;
