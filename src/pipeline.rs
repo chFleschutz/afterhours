@@ -249,6 +249,8 @@ pub enum Event {
     IssueEnded { issue: IssueRef, ending: Ending },
     /// The driver kept a merged PR's worktree, for `reason`.
     WorktreeKept { issue: IssueRef, reason: String },
+    /// GitHub refused a merge the gate let through, outside the issue's own run.
+    MergeRefused { issue: IssueRef, reason: String },
 }
 
 /// How an issue ended.
@@ -292,15 +294,14 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                 running.waiting_for_limit_until = Some(until);
             }
         }
-        Event::WorktreeKept { issue, reason } => {
-            let item = NeedsYouItem {
+        Event::WorktreeKept { issue, reason } => flag_once(
+            state,
+            NeedsYouItem {
                 issue,
                 reason: format!("{WORKTREE_KEPT}: {reason}"),
-            };
-            if !state.needs_you.contains(&item) {
-                state.needs_you.push(item);
-            }
-        }
+            },
+        ),
+        Event::MergeRefused { issue, reason } => flag_once(state, NeedsYouItem { issue, reason }),
         Event::IssueEnded { issue, ending } => {
             state.running = None;
             match ending {
@@ -416,6 +417,13 @@ pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]
         MergeState::Unstable => wait("GitHub reports failing checks".to_owned()),
         MergeState::Draft => wait("the PR is a draft".to_owned()),
         MergeState::Unknown => wait("GitHub has not decided whether it can merge".to_owned()),
+    }
+}
+
+/// Adds a "needs you" item unless the same one is listed.
+fn flag_once(state: &mut DashboardState, item: NeedsYouItem) {
+    if !state.needs_you.contains(&item) {
+        state.needs_you.push(item);
     }
 }
 
@@ -1012,10 +1020,19 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         if decision == MergeDecision::Merge
                             && !tidy.failed_merges.contains(&attempt)
                         {
-                            if self.merge(issue.number, pr).await.is_ok() {
-                                merged_any = true;
-                            } else {
-                                tidy.failed_merges.insert(attempt);
+                            match self.merge(issue.number, pr).await {
+                                Ok(()) => merged_any = true,
+                                Err(error) => {
+                                    tidy.failed_merges.insert(attempt);
+                                    self.publish(Event::MergeRefused {
+                                        issue: issue_ref(issue),
+                                        reason: format!(
+                                            "cannot merge PR #{}: {error:#}",
+                                            pr.number
+                                        ),
+                                    })
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -1259,13 +1276,14 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         first_attempt: u32,
         mut old_head: Option<String>,
     ) -> (Ending, u32) {
-        let mut first = first_attempt;
+        // A resumed step keeps counting from the round's first attempt, so a restart gives
+        // no new fix-ci sessions.
+        let first = first_attempt;
         let mut attempt = first_attempt;
         loop {
             let (row, interrupted_fix) = match resumed.take() {
                 Some(step) => {
                     attempt = step.attempt;
-                    first = step.attempt;
                     // A fix-ci session ran when the step has a session id, in the run log
                     // or its transcript; otherwise the driver was waiting for CI.
                     let start = self.session_id_of(&step).map(|session_id| Start::Resume {
@@ -2941,6 +2959,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_during_the_last_ci_wait_gives_no_new_fix_ci_sessions() {
+        let log = "worker-restart-ci-budget";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        store.save_state(&running_on("M1")).unwrap();
+        // Three fix-ci sessions ran; the driver died waiting for CI after the third.
+        store
+            .start_step(&NewStep {
+                issue: 1,
+                step: Step::Ci,
+                attempt: MAX_FIX_CI + 1,
+                session_id: None,
+                worktree: Some(PathBuf::from("C:/w/x")),
+                branch: Some("issue/1-x".to_owned()),
+                started_at: 1,
+            })
+            .unwrap();
+        let mut claimed = issue(1, "owner");
+        claimed.assignees = vec!["owner".to_owned()];
+        let mut pr = green_pr(101);
+        pr.ci = CiStatus::Failure;
+        claimed.pull_requests = vec![pr];
+        let github = Arc::new(FakeGithub::with("M1", vec![claimed]));
+        let runner = Arc::new(FakeRunner::default());
+        let driver = super::start(
+            Store::open_shared_memory(log).unwrap(),
+            github,
+            Arc::clone(&runner),
+            Arc::new(FakeWorkspace::new("C:/w")),
+            test_config(),
+        )
+        .await
+        .unwrap();
+        eventually("the CI step to fail", || {
+            store.steps_for_issue(1).unwrap()[0].outcome == Some(StepOutcome::Failed)
+        })
+        .await;
+        wait_until(&driver, |state| !state.needs_you.is_empty()).await;
+        assert!(runner.calls().is_empty(), "no fourth fix-ci session");
+        assert_eq!(
+            driver.state().needs_you[0].reason,
+            "CI is still red after 3 fix-ci attempts"
+        );
+    }
+
+    #[tokio::test]
     async fn no_resume_after_a_stop() {
         let log = "worker-restart-stopped";
         let mut store = Store::open_shared_memory(log).unwrap();
@@ -3234,9 +3297,12 @@ mod tests {
             Vec::new()
         })
         .await;
-        eventually("the merge", || !world.github.writes().is_empty()).await;
+        eventually("the report", || !world.reasons().is_empty()).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(world.github.writes().len(), 1, "once per head");
+        assert_eq!(world.reasons().len(), 1);
+        assert!(world.reasons()[0].starts_with("cannot merge PR #101"));
+        assert_eq!(world.failures(), 0);
     }
 
     /// Issue 1, closed by the owner's merge of PR 101 from `feat/one` at `h9`.
