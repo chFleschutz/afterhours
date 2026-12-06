@@ -1,5 +1,9 @@
 # Copy to config.toml (not committed) and fill in.
 
+# Where the daemon keeps its run log (afterhours.db) and session transcripts (transcripts/).
+# Leave it out for the default, %LOCALAPPDATA%\afterhours.
+# data_dir = "D:/afterhours"
+
 [server]
 # The daemon listens on 127.0.0.1 only. The phone reaches it through `tailscale serve`.
 port = 7400

@@ -3,14 +3,22 @@
 //!
 //! Fields are added with the features that read them.
 
-use std::{fs, io, path::Path};
+use std::{
+    env,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Where the daemon keeps its run log (`afterhours.db`) and session transcripts
+    /// (`transcripts/`). Default: `%LOCALAPPDATA%\afterhours`.
+    pub data_dir: Option<PathBuf>,
     pub server: ServerConfig,
     pub project: ProjectConfig,
 }
@@ -67,9 +75,27 @@ impl Config {
         Ok(toml::from_str(text)?)
     }
 
+    /// The data directory: `data_dir` when set, else `%LOCALAPPDATA%\afterhours`.
+    pub fn data_dir(&self) -> anyhow::Result<PathBuf> {
+        resolve_data_dir(self.data_dir.as_deref(), env::var_os("LOCALAPPDATA"))
+    }
+
     /// Base URL of the daemon's API, as the CLI calls it.
     pub fn api_base(&self) -> String {
         format!("http://127.0.0.1:{}", self.server.port)
+    }
+}
+
+fn resolve_data_dir(
+    configured: Option<&Path>,
+    local_app_data: Option<OsString>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = configured {
+        return Ok(dir.to_owned());
+    }
+    match local_app_data {
+        Some(base) if !base.is_empty() => Ok(PathBuf::from(base).join("afterhours")),
+        _ => bail!("LOCALAPPDATA is not set: set data_dir in the config file"),
     }
 }
 
@@ -105,6 +131,20 @@ poll_seconds = 30
         .unwrap();
         assert_eq!(config.project.owner.as_deref(), Some("me"));
         assert_eq!(config.project.poll_seconds, 30);
+    }
+
+    #[test]
+    fn data_dir_defaults_to_local_app_data() {
+        let base = r"C:\Users\me\AppData\Local";
+        let dir = resolve_data_dir(None, Some(base.into())).unwrap();
+        assert_eq!(dir, Path::new(base).join("afterhours"));
+        assert!(resolve_data_dir(None, None).is_err());
+    }
+
+    #[test]
+    fn a_configured_data_dir_wins() {
+        let config = Config::parse("data_dir = 'D:/after hours'\n").unwrap();
+        assert_eq!(config.data_dir().unwrap(), Path::new("D:/after hours"));
     }
 
     #[test]

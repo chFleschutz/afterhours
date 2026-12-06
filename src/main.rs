@@ -6,7 +6,7 @@ use std::time::Duration;
 use afterhours::client::{self, Client};
 use afterhours::config::Config;
 use afterhours::github::{self, GraphqlGithub};
-use afterhours::model::DashboardState;
+use afterhours::store::Store;
 use afterhours::{api, pipeline};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -80,12 +80,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             .await
             .context("cannot find the owner; set `[project] owner` or sign in with `gh`")?,
     };
+    let data_dir = config.data_dir()?;
+    let store = {
+        let data_dir = data_dir.clone();
+        tokio::task::spawn_blocking(move || Store::open_data_dir(&data_dir)).await??
+    };
+    tracing::info!("run log in {}", data_dir.display());
     let github = GraphqlGithub::connect(&config.project.repo).await?;
     let poll = pipeline::PollConfig {
         owner: owner.clone(),
         interval: Duration::from_secs(config.project.poll_seconds.max(10)),
     };
-    let driver = pipeline::spawn(DashboardState::default(), Arc::new(github), poll);
+    let driver = pipeline::start(store, Arc::new(github), poll).await?;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
     let listener = tokio::net::TcpListener::bind(addr)

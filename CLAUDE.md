@@ -35,7 +35,7 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 | `src/github.rs` | GitHub reads behind the `Github` trait (GraphQL, fake for tests); the driver's own writes (planned) |
 | `src/picker.rs` | Pure ready rule, pick order and the dashboard groups GitHub decides |
 | `src/runner.rs` | `claude` sessions, transcripts, Job Object timeouts, resume (planned) |
-| `src/store.rs` | SQLite run log (planned) |
+| `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
 | `src/notify.rs` | ntfy pushes (planned) |
 
 ## Conventions

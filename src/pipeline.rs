@@ -7,19 +7,23 @@
 //! GitHub decides.
 //!
 //! [`apply`] and [`apply_read`] are the pure state transitions and are where the rules live.
-//! [`spawn`] starts the task that owns the state; everything else talks to it through a
-//! [`Handle`].
+//! [`spawn`] starts the task that owns the state and the run log; everything else talks to
+//! it through a [`Handle`]. The task writes the effect of every command to the run log
+//! before it publishes the new state, so a restarted daemon shows the same dashboard. What
+//! GitHub decides is not written: the next read brings it back.
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task;
 
 use crate::client::now_unix;
 use crate::github::Github;
 use crate::model::{DashboardState, NeedsYouItem, RunState};
 use crate::picker::{self, Groups};
+use crate::store::Store;
 
 /// A command from the owner, sent by the dashboard or the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +41,8 @@ pub enum Command {
 pub enum CommandError {
     /// The command does not fit the current state; the text says why.
     Rejected(String),
+    /// The run log could not record the command's effect, so the state is unchanged.
+    Storage(String),
     /// The driver task has ended, so nothing can be carried out.
     DriverGone,
 }
@@ -45,6 +51,7 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected(reason) => f.write_str(reason),
+            Self::Storage(error) => write!(f, "the run log failed: {error}"),
             Self::DriverGone => f.write_str("the driver has stopped"),
         }
     }
@@ -156,6 +163,14 @@ pub fn apply_read(state: &mut DashboardState, shown: &mut Groups, read: Read) ->
     true
 }
 
+/// The part of `state` the run log keeps: everything but the "needs you" items GitHub
+/// decided in the last good read (`shown`), which the next read brings back.
+fn drivers_own(state: &DashboardState, shown: &Groups) -> DashboardState {
+    let mut own = state.clone();
+    own.needs_you.retain(|item| !shown.needs_you.contains(item));
+    own
+}
+
 /// How the driver reads GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollConfig {
@@ -196,9 +211,29 @@ impl Handle {
     }
 }
 
-/// Starts the driver task with the given state, and the poller that reads the launched
-/// milestone from `github`. Both run until every [`Handle`] is dropped.
-pub fn spawn<G: Github>(initial: DashboardState, github: Arc<G>, poll: PollConfig) -> Handle {
+/// Loads the state from the run log and starts the driver task on it (see [`spawn`]).
+pub async fn start<G: Github>(
+    store: Store,
+    github: Arc<G>,
+    poll: PollConfig,
+) -> anyhow::Result<Handle> {
+    let (store, initial) = task::spawn_blocking(move || {
+        let initial = store.load_state()?;
+        anyhow::Ok((store, initial))
+    })
+    .await??;
+    Ok(spawn(initial, store, github, poll))
+}
+
+/// Starts the driver task with the given state, which `store` already holds, and the poller
+/// that reads the launched milestone from `github`. Both run until every [`Handle`] is
+/// dropped.
+pub fn spawn<G: Github>(
+    initial: DashboardState,
+    mut store: Store,
+    github: Arc<G>,
+    poll: PollConfig,
+) -> Handle {
     let (commands, mut requests) = mpsc::channel::<Request>(16);
     let (reads_tx, mut reads) = mpsc::channel::<Read>(4);
     let (state_tx, state_rx) = watch::channel(initial);
@@ -210,11 +245,27 @@ pub fn spawn<G: Github>(initial: DashboardState, github: Arc<G>, poll: PollConfi
             tokio::select! {
                 request = requests.recv() => {
                     let Some((command, reply)) = request else { break };
-                    let mut result = Ok(());
-                    state_tx.send_if_modified(|state| {
-                        result = apply(state, command);
-                        result.is_ok()
-                    });
+                    let mut next = state_tx.borrow().clone();
+                    let mut result = apply(&mut next, command);
+                    if result.is_ok() {
+                        let to_save = drivers_own(&next, &shown);
+                        let saved;
+                        (store, saved) = task::spawn_blocking(move || {
+                            let saved = store.save_state(&to_save);
+                            (store, saved)
+                        })
+                        .await
+                        .expect("saving to the run log panicked");
+                        match saved {
+                            Ok(()) => {
+                                state_tx.send_replace(next);
+                            }
+                            Err(error) => {
+                                tracing::error!("cannot write the run log: {error:#}");
+                                result = Err(CommandError::Storage(format!("{error:#}")));
+                            }
+                        }
+                    }
                     // The sender may have gone away; the command was still applied.
                     let _ = reply.send(result);
                 }
@@ -510,9 +561,30 @@ mod tests {
             interval: Duration::from_millis(20),
         };
         (
-            spawn(DashboardState::default(), Arc::clone(&github), poll),
+            spawn(
+                DashboardState::default(),
+                Store::open_in_memory().unwrap(),
+                Arc::clone(&github),
+                poll,
+            ),
             github,
         )
+    }
+
+    /// Starts the driver on the run log `name`, a shared in-memory database, as `serve`
+    /// does at startup. Opening it again with the same name is a restart.
+    async fn start_on(name: &str, github: FakeGithub) -> Handle {
+        let poll = PollConfig {
+            owner: "owner".to_owned(),
+            interval: Duration::from_millis(20),
+        };
+        super::start(
+            Store::open_shared_memory(name).unwrap(),
+            Arc::new(github),
+            poll,
+        )
+        .await
+        .unwrap()
     }
 
     async fn wait_until(driver: &Handle, done: impl FnMut(&DashboardState) -> bool) {
@@ -574,5 +646,63 @@ mod tests {
             driver.send(Command::Pause).await,
             Err(CommandError::Rejected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_restart_shows_the_same_milestone_and_run_state() {
+        let name = "pipeline-restart";
+        let before = start_on(name, FakeGithub::with("v0.1", Vec::new())).await;
+        before.send(start("v0.1")).await.unwrap();
+        before.send(Command::Pause).await.unwrap();
+
+        let after = start_on(name, FakeGithub::default()).await;
+        assert_eq!(after.state().milestone.as_deref(), Some("v0.1"));
+        assert_eq!(after.state().run_state, RunState::Paused);
+    }
+
+    #[tokio::test]
+    async fn the_stopped_issue_survives_a_restart() {
+        let name = "pipeline-stop-restart";
+        let initial = with_running_issue(running_on("M1"));
+        let mut store = Store::open_shared_memory(name).unwrap();
+        store.save_state(&initial).unwrap();
+        let poll = PollConfig {
+            owner: "owner".to_owned(),
+            interval: Duration::from_secs(60),
+        };
+        let before = spawn(initial, store, Arc::new(FakeGithub::default()), poll);
+        before.send(Command::Stop).await.unwrap();
+
+        let after = start_on(name, FakeGithub::default()).await;
+        let state = after.state();
+        assert_eq!(state.run_state, RunState::Stopped);
+        assert_eq!(state.needs_you.len(), 1);
+        assert_eq!(state.needs_you[0].issue.number, 7);
+        assert_eq!(state.needs_you[0].reason, "stopped by the owner");
+    }
+
+    #[tokio::test]
+    async fn githubs_flags_are_not_written_to_the_run_log() {
+        let name = "pipeline-flags";
+        let mut commented = issue(1, "owner");
+        commented.comment_authors = vec!["mallory".to_owned()];
+        let before = start_on(name, FakeGithub::with("M1", vec![commented])).await;
+        before.send(start("M1")).await.unwrap();
+        wait_until(&before, |state| !state.needs_you.is_empty()).await;
+        before.send(Command::Pause).await.unwrap();
+
+        let reloaded = Store::open_shared_memory(name).unwrap();
+        let saved = reloaded.load_state().unwrap();
+        assert_eq!(saved.run_state, RunState::Paused);
+        assert!(saved.needs_you.is_empty(), "the next read brings them back");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_command_writes_nothing() {
+        let name = "pipeline-rejected";
+        let driver = start_on(name, FakeGithub::default()).await;
+        assert!(driver.send(Command::Pause).await.is_err());
+        let reloaded = Store::open_shared_memory(name).unwrap();
+        assert_eq!(reloaded.load_state().unwrap(), DashboardState::default());
     }
 }
