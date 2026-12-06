@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use afterhours::client::{self, Client};
 use afterhours::config::Config;
-use afterhours::model::DashboardState;
+use afterhours::store::Store;
 use afterhours::{api, pipeline};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -68,7 +68,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         )
         .init();
 
-    let driver = pipeline::spawn(DashboardState::default());
+    let data_dir = config.data_dir()?;
+    let store = {
+        let data_dir = data_dir.clone();
+        tokio::task::spawn_blocking(move || Store::open_data_dir(&data_dir)).await??
+    };
+    tracing::info!("run log in {}", data_dir.display());
+    let driver = pipeline::start(store).await?;
     let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await

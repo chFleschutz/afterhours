@@ -3,13 +3,17 @@
 //! "Each issue" and "Merging" sections describe.
 //!
 //! [`apply`] is the pure state transition and is where the rules live. [`spawn`] starts the
-//! task that owns the state; everything else talks to it through a [`Handle`].
+//! task that owns the state and the run log; everything else talks to it through a
+//! [`Handle`]. The task writes the effect of every command to the run log before it
+//! publishes the new state, so a restarted daemon shows the same dashboard.
 
 use std::fmt;
 
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task;
 
 use crate::model::{DashboardState, NeedsYouItem, RunState};
+use crate::store::Store;
 
 /// A command from the owner, sent by the dashboard or the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +31,8 @@ pub enum Command {
 pub enum CommandError {
     /// The command does not fit the current state; the text says why.
     Rejected(String),
+    /// The run log could not record the command's effect, so the state is unchanged.
+    Storage(String),
     /// The driver task has ended, so nothing can be carried out.
     DriverGone,
 }
@@ -35,6 +41,7 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected(reason) => f.write_str(reason),
+            Self::Storage(error) => write!(f, "the run log failed: {error}"),
             Self::DriverGone => f.write_str("the driver has stopped"),
         }
     }
@@ -124,17 +131,43 @@ impl Handle {
     }
 }
 
-/// Starts the driver task with the given state. It runs until every [`Handle`] is dropped.
-pub fn spawn(initial: DashboardState) -> Handle {
+/// Loads the state from the run log and starts the driver task on it.
+pub async fn start(store: Store) -> anyhow::Result<Handle> {
+    let (store, initial) = task::spawn_blocking(move || {
+        let initial = store.load_state()?;
+        anyhow::Ok((store, initial))
+    })
+    .await??;
+    Ok(spawn(initial, store))
+}
+
+/// Starts the driver task with the given state, which the store already holds. It runs
+/// until every [`Handle`] is dropped.
+pub fn spawn(initial: DashboardState, mut store: Store) -> Handle {
     let (commands, mut requests) = mpsc::channel::<Request>(16);
     let (state_tx, state_rx) = watch::channel(initial);
     tokio::spawn(async move {
         while let Some((command, reply)) = requests.recv().await {
-            let mut result = Ok(());
-            state_tx.send_if_modified(|state| {
-                result = apply(state, command);
-                result.is_ok()
-            });
+            let mut next = state_tx.borrow().clone();
+            let mut result = apply(&mut next, command);
+            if result.is_ok() {
+                let saved;
+                (store, saved, next) = task::spawn_blocking(move || {
+                    let saved = store.save_state(&next);
+                    (store, saved, next)
+                })
+                .await
+                .expect("saving to the run log panicked");
+                match saved {
+                    Ok(()) => {
+                        state_tx.send_replace(next);
+                    }
+                    Err(error) => {
+                        tracing::error!("cannot write the run log: {error:#}");
+                        result = Err(CommandError::Storage(format!("{error:#}")));
+                    }
+                }
+            }
             // The sender may have gone away; the command was still applied.
             let _ = reply.send(result);
         }
@@ -237,7 +270,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_applies_commands_and_publishes_the_state() {
-        let driver = spawn(DashboardState::default());
+        let driver = spawn(DashboardState::default(), Store::open_in_memory().unwrap());
         let mut changes = driver.subscribe();
         driver.send(start("M1")).await.unwrap();
         changes.changed().await.unwrap();
@@ -251,5 +284,53 @@ mod tests {
             driver.send(Command::Pause).await,
             Err(CommandError::Rejected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_restart_shows_the_same_milestone_run_state_and_needs_you() {
+        let name = "pipeline-restart";
+        let before = super::start(Store::open_shared_memory(name).unwrap())
+            .await
+            .unwrap();
+        before.send(start("v0.1")).await.unwrap();
+        before.send(Command::Stop).await.unwrap();
+        before.send(start("v0.1")).await.unwrap();
+        before.send(Command::Pause).await.unwrap();
+
+        let after = super::start(Store::open_shared_memory(name).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after.state().milestone.as_deref(), Some("v0.1"));
+        assert_eq!(after.state().run_state, RunState::Paused);
+        assert_eq!(after.state(), before.state());
+    }
+
+    #[tokio::test]
+    async fn the_stopped_issue_survives_a_restart() {
+        let name = "pipeline-stop-restart";
+        let initial = with_running_issue(running_on("M1"));
+        let mut store = Store::open_shared_memory(name).unwrap();
+        store.save_state(&initial).unwrap();
+        let before = spawn(initial, store);
+        before.send(Command::Stop).await.unwrap();
+
+        let after = super::start(Store::open_shared_memory(name).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after.state().run_state, RunState::Stopped);
+        assert_eq!(after.state().needs_you.len(), 1);
+        assert_eq!(after.state().needs_you[0].issue.number, 7);
+        assert_eq!(after.state().needs_you, before.state().needs_you);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_command_writes_nothing() {
+        let name = "pipeline-rejected";
+        let driver = super::start(Store::open_shared_memory(name).unwrap())
+            .await
+            .unwrap();
+        assert!(driver.send(Command::Pause).await.is_err());
+        let reloaded = Store::open_shared_memory(name).unwrap();
+        assert_eq!(reloaded.load_state().unwrap(), DashboardState::default());
     }
 }

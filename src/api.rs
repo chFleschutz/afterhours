@@ -10,7 +10,8 @@
 //! | `POST /api/pause`  | Lets the current issue finish, then waits               |
 //! | `POST /api/stop`   | Kills the running session now                           |
 //!
-//! Commands answer 204 when applied, 409 with the reason when rejected.
+//! Commands answer 204 when applied, 409 with the reason when rejected, 500 when the run
+//! log cannot record them.
 
 use axum::{
     Json, Router,
@@ -81,6 +82,9 @@ async fn command(driver: &Handle, command: Command) -> Response {
     match driver.send(command).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(CommandError::Rejected(reason)) => (StatusCode::CONFLICT, reason).into_response(),
+        Err(error @ CommandError::Storage(_)) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
         Err(error @ CommandError::DriverGone) => {
             (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
         }
@@ -112,12 +116,16 @@ mod tests {
     use super::*;
     use crate::model::RunState;
     use crate::pipeline;
+    use crate::store::Store;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
 
     fn app() -> Router {
-        router(pipeline::spawn(DashboardState::default()))
+        router(pipeline::spawn(
+            DashboardState::default(),
+            Store::open_in_memory().unwrap(),
+        ))
     }
 
     async fn get_state(app: Router) -> DashboardState {
