@@ -746,8 +746,20 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         }
                         continue;
                     };
-                    if state.borrow().run_state != RunState::Running {
-                        continue; // paused or stopped while reading GitHub
+                    // Show the issue as running before any work on it, so a Pause from
+                    // now on lets it finish. A state that drops the step was paused or
+                    // stopped while GitHub was read: skip the pick.
+                    let number = pick.issue.number;
+                    let setup_log = format!("/api/transcripts/{number}/setup.log");
+                    self.started(&issue_ref(pick.issue), Step::Implement, Some(setup_log))
+                        .await;
+                    if state
+                        .borrow()
+                        .running
+                        .as_ref()
+                        .is_none_or(|running| running.issue.number != number)
+                    {
+                        continue;
                     }
                     Job {
                         branch: worktree::branch_name(pick.issue),
@@ -798,7 +810,6 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         let worktree = match job.worktree {
             Some(worktree) => worktree,
             None => {
-                self.started(&issue, Step::Implement, None).await;
                 let base = job.base.as_ref().map_or(picker::MAIN, Base::branch);
                 let prepared = self
                     .workspace
@@ -861,7 +872,18 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     /// How an interrupted step's session starts again: resumed when its id is known (from
     /// the run log, else from its transcript), else afresh with `fresh`'s prompt.
     fn resume_start(&self, step: &StepRecord, fresh: impl FnOnce() -> String) -> Option<Start> {
-        let session_id = step.session_id.clone().or_else(|| {
+        Some(match self.session_id_of(step) {
+            Some(session_id) => Start::Resume {
+                session_id,
+                prompt: INTERRUPTED_PROMPT.to_owned(),
+            },
+            None => Start::Fresh(fresh()),
+        })
+    }
+
+    /// An interrupted step's session id: from the run log, else from its transcript.
+    fn session_id_of(&self, step: &StepRecord) -> Option<String> {
+        step.session_id.clone().or_else(|| {
             let transcript = runner::transcript_path(
                 &self.config.data_dir,
                 step.issue,
@@ -869,13 +891,6 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 step.attempt,
             );
             session_id_in(&transcript)
-        });
-        Some(match session_id {
-            Some(session_id) => Start::Resume {
-                session_id,
-                prompt: INTERRUPTED_PROMPT.to_owned(),
-            },
-            None => Start::Fresh(fresh()),
         })
     }
 
@@ -966,11 +981,12 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             let (row, interrupted_fix) = match resumed.take() {
                 Some(step) => {
                     attempt = step.attempt;
-                    let start = step
-                        .session_id
-                        .is_some()
-                        .then(|| self.resume_start(&step, || fix_ci_prompt(pr)))
-                        .flatten();
+                    // A fix-ci session ran when the step has a session id, in the run log
+                    // or its transcript; otherwise the driver was waiting for CI.
+                    let start = self.session_id_of(&step).map(|session_id| Start::Resume {
+                        session_id,
+                        prompt: INTERRUPTED_PROMPT.to_owned(),
+                    });
                     (step.id, start)
                 }
                 None => match self.open_row(ctx, Step::Ci, attempt).await {
@@ -2237,7 +2253,8 @@ mod tests {
             state
                 .running
                 .as_ref()
-                .is_some_and(|r| r.transcript.is_some())
+                .and_then(|r| r.transcript.as_deref())
+                .is_some_and(|t| t.ends_with("implement-1.jsonl"))
         })
         .await;
         world.driver.send(Command::Stop).await.unwrap();
@@ -2401,6 +2418,71 @@ mod tests {
             assert_eq!(steps.len(), 3);
             drop(store);
         }
+    }
+
+    #[tokio::test]
+    async fn a_restart_resumes_an_interrupted_fix_ci_session_from_its_transcript() {
+        let log = "worker-restart-ci";
+        let data = tempfile::tempdir().unwrap();
+        let transcript = runner::transcript_path(data.path(), 1, "ci", 2);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-fix\"}
+",
+        )
+        .unwrap();
+        let mut store = Store::open_shared_memory(log).unwrap();
+        store.save_state(&running_on("M1")).unwrap();
+        store
+            .start_step(&NewStep {
+                issue: 1,
+                step: Step::Ci,
+                attempt: 2,
+                session_id: None,
+                worktree: Some(PathBuf::from("C:/w/x")),
+                branch: Some("issue/1-x".to_owned()),
+                started_at: 1,
+            })
+            .unwrap();
+        let mut claimed = issue(1, "owner");
+        claimed.assignees = vec!["owner".to_owned()];
+        let mut pr = green_pr(101);
+        pr.ci = CiStatus::Failure;
+        claimed.pull_requests = vec![pr];
+        let github = Arc::new(FakeGithub::with("M1", vec![claimed]));
+        let runner = Arc::new(FakeRunner::scripted([pushes_fix(
+            &github,
+            1,
+            "h2",
+            CiStatus::Success,
+        )]));
+        let config = DriverConfig {
+            data_dir: data.path().to_owned(),
+            ..test_config()
+        };
+        let driver = super::start(
+            Store::open_shared_memory(log).unwrap(),
+            github,
+            Arc::clone(&runner),
+            Arc::new(FakeWorkspace::new("C:/w")),
+            config,
+        )
+        .await
+        .unwrap();
+        eventually("the CI steps to end", || {
+            let steps = store.steps_for_issue(1).unwrap();
+            steps.len() == 2
+                && steps
+                    .iter()
+                    .all(|step| step.outcome == Some(StepOutcome::Done))
+        })
+        .await;
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].resume.as_deref(), Some("s-fix"));
+        assert_eq!(calls[0].prompt, INTERRUPTED_PROMPT);
+        assert!(driver.state().needs_you.is_empty());
     }
 
     #[tokio::test]
