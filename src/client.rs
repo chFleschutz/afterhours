@@ -63,7 +63,7 @@ impl Client {
 
     fn unreachable(&self) -> String {
         format!(
-            "cannot reach the daemon at {}; is `pipeline serve` running?",
+            "cannot reach the daemon at {}; is `afterhours serve` running?",
             self.base
         )
     }

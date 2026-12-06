@@ -1,12 +1,12 @@
 [package]
-name = "agent-dashboard"
+name = "afterhours"
 version = "0.1.0"
 edition = "2024"
 description = "Runs autonomous agent loops over a GitHub milestone and serves a dashboard"
 publish = false
 
 [[bin]]
-name = "pipeline"
+name = "afterhours"
 path = "src/main.rs"
 
 [dependencies]

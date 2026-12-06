@@ -1,10 +1,10 @@
-# agent-dashboard
+# afterhours
 
 Runs autonomous agent loops over a GitHub milestone on your PC and shows them on a dashboard
 you can open from the PC or your phone.
 
-- `pipeline serve` runs the driver and serves the dashboard and its API on 127.0.0.1.
-- `pipeline status | start <milestone> | pause | stop` control it from a terminal.
+- `afterhours serve` runs the driver and serves the dashboard and its API on 127.0.0.1.
+- `afterhours status | start <milestone> | pause | stop` control it from a terminal.
 - The dashboard is one responsive web page; on the phone, reach it through
   [Tailscale](https://tailscale.com/kb/1312/serve) (`tailscale serve 7400`) and add it to the
   home screen.

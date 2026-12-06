@@ -1,6 +1,6 @@
 {
-  "name": "Agent pipeline",
-  "short_name": "Pipeline",
+  "name": "afterhours",
+  "short_name": "afterhours",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#16181d",

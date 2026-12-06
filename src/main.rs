@@ -1,17 +1,17 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use agent_dashboard::client::{self, Client};
-use agent_dashboard::config::Config;
-use agent_dashboard::model::DashboardState;
-use agent_dashboard::{api, pipeline};
+use afterhours::client::{self, Client};
+use afterhours::config::Config;
+use afterhours::model::DashboardState;
+use afterhours::{api, pipeline};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 /// Runs the agent pipeline and serves its dashboard.
 #[derive(Parser)]
-#[command(name = "pipeline", version)]
+#[command(name = "afterhours", version)]
 struct Cli {
     /// Path to the config file.
     #[arg(long, global = true, default_value = "config.toml")]
@@ -56,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
                 || "the running session".to_owned(),
                 |n| format!("issue #{n}"),
             );
-            bail!("`pipeline logs` is not implemented yet (asked for {which})")
+            bail!("`afterhours logs` is not implemented yet (asked for {which})")
         }
     }
 }

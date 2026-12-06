@@ -1,4 +1,4 @@
-//! Agent pipeline: a local driver that takes one milestone's GitHub issues to merged or
+//! afterhours: a local driver that takes one milestone's GitHub issues to merged or
 //! ready-for-review PRs, one at a time, and the API and dashboard it serves.
 //!
 //! The module map and conventions are in `CLAUDE.md`; the behaviour is specified in the

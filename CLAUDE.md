@@ -1,4 +1,4 @@
-# agent-dashboard
+# afterhours
 
 A local daemon that takes one GitHub milestone's issues to merged or ready-for-review PRs,
 one issue at a time, by running `claude -p` sessions on the owner's Windows PC. A web
@@ -21,7 +21,7 @@ The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6q
 
 ## Layout
 
-One Rust crate, two apps: the `pipeline` executable (daemon + CLI) and the Svelte dashboard
+One Rust crate, two apps: the `afterhours` executable (daemon + CLI) and the Svelte dashboard
 in `web/`, which the daemon serves (embedded into release builds with rust-embed).
 
 | Module | Job |

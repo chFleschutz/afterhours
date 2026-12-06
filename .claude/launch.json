@@ -2,7 +2,7 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "pipeline",
+      "name": "afterhours",
       "runtimeExecutable": "cargo",
       "runtimeArgs": ["run", "--", "serve"],
       "port": 7400

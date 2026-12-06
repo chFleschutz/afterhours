@@ -1,5 +1,5 @@
 {
-  "name": "agent-dashboard-web",
+  "name": "afterhours-web",
   "private": true,
   "type": "module",
   "scripts": {

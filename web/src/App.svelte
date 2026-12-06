@@ -68,7 +68,7 @@
 
 <main>
   <header>
-    <h1>Agent pipeline</h1>
+    <h1>afterhours</h1>
     <span class="connection" class:on={connected}>{connected ? 'live' : 'offline'}</span>
   </header>
 
