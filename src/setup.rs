@@ -121,6 +121,15 @@ pub fn this_task(config: &Path) -> anyhow::Result<TaskSpec> {
     Ok(TaskSpec { user, exe, config })
 }
 
+/// Whether `exe` sits in a cargo `target/debug` or `target/release` folder.
+pub fn is_build_output(exe: &Path) -> bool {
+    let mut parents = exe.ancestors().skip(1);
+    let profile = parents.next().and_then(Path::file_name);
+    let target = parents.next().and_then(Path::file_name);
+    matches!(profile.and_then(|p| p.to_str()), Some("debug" | "release"))
+        && target.is_some_and(|t| t.eq_ignore_ascii_case("target"))
+}
+
 /// Registers (or replaces) task `name` from `xml` with `schtasks /Create /XML`.
 pub fn register_task(name: &str, xml: &str) -> anyhow::Result<()> {
     let file = std::env::temp_dir().join(format!("{name}-task.xml"));
@@ -247,6 +256,22 @@ mod tests {
         ] {
             assert!(xml.contains(part), "missing {part:?}");
         }
+    }
+
+    #[test]
+    fn cargo_build_output_is_recognised() {
+        assert!(is_build_output(Path::new(
+            r"C:\repo\target\debug\afterhours.exe"
+        )));
+        assert!(is_build_output(Path::new(
+            r"C:\repo\target\release\afterhours.exe"
+        )));
+        assert!(!is_build_output(Path::new(
+            r"C:\Program Files\afterhours\afterhours.exe"
+        )));
+        assert!(!is_build_output(Path::new(
+            r"C:\tools\debug\afterhours.exe"
+        )));
     }
 
     #[test]

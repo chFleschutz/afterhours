@@ -67,14 +67,22 @@ async fn main() -> anyhow::Result<()> {
             let spec = setup::this_task(&cli.config)?;
             setup::register_task(setup::TASK_NAME, &setup::task_xml(&spec))?;
             println!(
-                "Registered the Task Scheduler task {:?}: at {}'s logon it runs
-  {} serve --config {}
-                 To start it now: schtasks /Run /TN {0}",
+                "Registered the Task Scheduler task {:?}: at {}'s logon it runs",
                 setup::TASK_NAME,
-                spec.user,
+                spec.user
+            );
+            println!(
+                "  \"{}\" serve --config \"{}\"",
                 spec.exe.display(),
                 spec.config.display()
             );
+            println!("To start it now: schtasks /Run /TN {}", setup::TASK_NAME);
+            if setup::is_build_output(&spec.exe) {
+                println!(
+                    "Warning: this executable is cargo build output, which the next build \
+                     replaces and `cargo clean` deletes. Install from a copy that stays put."
+                );
+            }
             Ok(())
         }
         Cmd::Uninstall => {
