@@ -138,11 +138,11 @@ mod tests {
     use crate::model::{NeedsYouItem, RunningIssue};
 
     fn issue(number: u64, title: &str) -> IssueRef {
-        IssueRef {
+        IssueRef::new(
             number,
-            title: title.to_owned(),
-            url: format!("https://github.com/o/r/issues/{number}"),
-        }
+            title,
+            format!("https://github.com/o/r/issues/{number}"),
+        )
     }
 
     #[test]

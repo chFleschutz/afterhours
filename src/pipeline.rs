@@ -164,11 +164,7 @@ mod tests {
 
     fn with_running_issue(mut state: DashboardState) -> DashboardState {
         state.running = Some(RunningIssue {
-            issue: IssueRef {
-                number: 7,
-                title: "Add the picker".to_owned(),
-                url: "https://github.com/o/r/issues/7".to_owned(),
-            },
+            issue: IssueRef::new(7, "Add the picker", "https://github.com/o/r/issues/7"),
             step: Step::Implement,
             step_started_at: 0,
         });

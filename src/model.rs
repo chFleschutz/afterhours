@@ -32,6 +32,33 @@ pub struct IssueRef {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// The PR that matters for the issue's group: the one waiting for the owner, or the
+    /// merged one.
+    pub pr: Option<PrLink>,
+    /// Why the issue is in its group when the group name does not say, e.g. its blockers.
+    pub note: Option<String>,
+}
+
+impl IssueRef {
+    /// An issue without PR or note.
+    pub fn new(number: u64, title: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            number,
+            title: title.into(),
+            url: url.into(),
+            pr: None,
+            note: None,
+        }
+    }
+}
+
+/// A link to a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PrLink {
+    #[ts(type = "number")]
+    pub number: u64,
+    pub url: String,
 }
 
 /// An issue in the "needs you" group, with what the owner has to do about it.
