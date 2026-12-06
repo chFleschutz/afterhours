@@ -39,6 +39,7 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 | `src/notify.rs` | ntfy pushes (planned) |
 | `src/plugin.rs` | Embeds `plugin/` in release builds and writes it to `<data_dir>/plugin/<version>/`; debug builds use the source folder |
 | `plugin/` | The Claude Code plugin every session loads with `--plugin-dir`: the `implement`, `review` and `fix-ci` skills (`/afterhours:<skill>`) and `skills/implement/ISSUE-FORMAT.md`, the issue body they expect |
+| `.claude/skills/` | Skills for working on afterhours itself, not shipped: `/implement <issue>` takes an issue to a PR for the owner to review |
 
 ## Conventions
 
