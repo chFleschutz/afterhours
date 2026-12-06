@@ -11,8 +11,9 @@
 //! until the next read when nothing is ready.
 //!
 //! [`apply`], [`apply_read`], [`apply_event`], [`implement_outcome`], [`ci_next`] and
-//! [`merge_gate`] are the pure rules. The driver task writes the effect of every command and event to the run log
-//! before it publishes the new state, so a restarted daemon shows the same dashboard and
+//! [`merge_gate`] are the pure rules. The driver task writes the effect of every command and
+//! event to the run log before it publishes the new state, so a restarted daemon shows the
+//! same dashboard and
 //! resumes the interrupted step. What GitHub decides is not written: the next read brings it
 //! back.
 
@@ -360,8 +361,9 @@ pub enum MergeDecision {
 
 /// The merge gate: the driver merges `pr` only when the issue has `auto-merge` and none of
 /// the `never` labels, no one but `owner` commented on the issue, `owner` opened the PR
-/// (anyone can open one that closes the issue), it is open, not a draft, targets `main`, has no unresolved review thread, CI is green on its head commit,
-/// and GitHub reports it mergeable. A PR GitHub reports behind `main` is updated first.
+/// (anyone can open one that closes the issue), it is open, not a draft, targets `main`,
+/// has no unresolved review thread, CI is green on its head commit, and GitHub reports it
+/// mergeable. A PR GitHub reports behind `main` is updated first.
 pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]) -> MergeDecision {
     let wait = |reason: String| MergeDecision::Wait(reason);
     if !issue.has_label(picker::AUTO_MERGE) {
@@ -785,6 +787,15 @@ enum Start {
     Resume { session_id: String, prompt: String },
 }
 
+/// What the between-issues pass remembers from one read to the next.
+#[derive(Default)]
+struct Tidy {
+    /// Branches of merged PRs whose worktree was kept, so each is reported once.
+    kept: HashSet<String>,
+    /// `(PR, head)` of merges GitHub refused.
+    failed_merges: HashSet<(u64, String)>,
+}
+
 /// The task that picks issues and takes each through its steps, one at a time.
 struct Worker<G, R, W> {
     github: Arc<G>,
@@ -806,8 +817,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         mut state: watch::Receiver<DashboardState>,
         mut resume: Option<StepRecord>,
     ) {
-        // Merged PRs whose worktree was kept, so each is reported once.
-        let mut kept = HashSet::new();
+        let mut tidy = Tidy::default();
         loop {
             let resuming = resume.is_some();
             let milestone = match state
@@ -844,7 +854,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     None => continue,
                 },
                 None => {
-                    if self.between_issues(&issues, &mut kept).await {
+                    if self.between_issues(&issues, &mut tidy).await {
                         // A merge changed the milestone: read it again before the pick.
                         continue;
                     }
@@ -984,8 +994,9 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     /// Between issues: merges every PR of the milestone the gate lets through (an
     /// interrupted merge step, or `auto-merge` added after the hand-over), and removes the
     /// worktree and local branch of every merged PR, whoever merged it. A worktree it must
-    /// keep goes to "needs you", once per branch (`kept`). Returns whether it merged a PR.
-    async fn between_issues(&self, issues: &[Issue], kept: &mut HashSet<String>) -> bool {
+    /// keep goes to "needs you", once per branch; a merge GitHub refused is not tried again
+    /// at the same head. Returns whether it merged a PR.
+    async fn between_issues(&self, issues: &[Issue], tidy: &mut Tidy) -> bool {
         let mut merged_any = false;
         for issue in issues {
             for pr in &issue.pull_requests {
@@ -997,11 +1008,18 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                             &self.config.owner,
                             &self.config.no_auto_merge_labels,
                         );
-                        if decision == MergeDecision::Merge {
-                            merged_any |= self.merge(issue.number, pr).await.is_ok();
+                        let attempt = (pr.number, pr.head_commit.clone());
+                        if decision == MergeDecision::Merge
+                            && !tidy.failed_merges.contains(&attempt)
+                        {
+                            if self.merge(issue.number, pr).await.is_ok() {
+                                merged_any = true;
+                            } else {
+                                tidy.failed_merges.insert(attempt);
+                            }
                         }
                     }
-                    PrState::Merged if !kept.contains(&pr.head_branch) => {
+                    PrState::Merged if !tidy.kept.contains(&pr.head_branch) => {
                         match self
                             .workspace
                             .remove(&pr.head_branch, &pr.head_commit)
@@ -1014,7 +1032,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                             ),
                             Ok(Removal::Absent) => {}
                             Ok(Removal::Refused(reason)) => {
-                                kept.insert(pr.head_branch.clone());
+                                tidy.kept.insert(pr.head_branch.clone());
                                 self.publish(Event::WorktreeKept {
                                     issue: issue_ref(issue),
                                     reason,
@@ -1114,6 +1132,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     }
                     tracing::info!(issue = ctx.number, pr, "updated with main");
                     updates += 1;
+                    undecided = 0;
                     let (ending, last) = self.ci(ctx, pr, None, attempt + 1, Some(old_head)).await;
                     if ending != Ending::Done {
                         return ending;
@@ -3202,6 +3221,22 @@ mod tests {
         eventually("the merge", || !world.github.writes().is_empty()).await;
         assert_eq!(world.github.writes(), [merge_write(101, "abc123")]);
         assert!(world.runner.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_merge_github_refused_between_issues_is_not_tried_again() {
+        let mut left = issue(1, "owner");
+        left.labels = vec![picker::AUTO_MERGE.to_owned()];
+        left.assignees = vec!["owner".to_owned()];
+        left.pull_requests = vec![green_pr(101)];
+        let world = World::launched("merge-between-refused", vec![left], |github| {
+            github.fail_merges("405 Base branch was modified");
+            Vec::new()
+        })
+        .await;
+        eventually("the merge", || !world.github.writes().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(world.github.writes().len(), 1, "once per head");
     }
 
     /// Issue 1, closed by the owner's merge of PR 101 from `feat/one` at `h9`.

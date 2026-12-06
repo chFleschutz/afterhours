@@ -192,8 +192,8 @@ pub struct Groups {
     pub needs_you: Vec<NeedsYouItem>,
     /// Ready issues in pick order.
     pub ready_next: Vec<IssueRef>,
-    /// Open issues whose PR is open, green and not a draft, and which the merge gate does
-    /// not let the driver merge; the note says why when the issue has `auto-merge`.
+    /// Open issues whose PR is open, green (or without checks) and not a draft, and which
+    /// the merge gate does not let the driver merge; the note says why when the issue has `auto-merge`.
     pub waiting_for_merge: Vec<IssueRef>,
     /// Open issues blocked by an open issue, or labelled `needs-design`.
     pub blocked: Vec<IssueRef>,
@@ -281,7 +281,8 @@ fn blocked_note(issue: &Issue) -> Option<String> {
 }
 
 /// The issue's PR that waits for the owner's merge, with a note: open, not a draft and green
-/// on its head commit, but the merge gate does not let the driver merge it. The note says
+/// on its head commit (or without checks, for a project without CI on PRs), but the merge
+/// gate does not let the driver merge it. The note says
 /// why when the issue has `auto-merge`, since then the owner expects the driver to merge,
 /// and else names unresolved review threads.
 fn waiting_pr<'a>(
@@ -289,10 +290,11 @@ fn waiting_pr<'a>(
     owner: &str,
     never: &[String],
 ) -> Option<(&'a PullRequest, Option<String>)> {
-    let pr = issue
-        .pull_requests
-        .iter()
-        .find(|pr| pr.state == PrState::Open && !pr.draft && pr.ci == CiStatus::Success)?;
+    let pr = issue.pull_requests.iter().find(|pr| {
+        pr.state == PrState::Open
+            && !pr.draft
+            && matches!(pr.ci, CiStatus::Success | CiStatus::None)
+    })?;
     let reason = match merge_gate(issue, pr, owner, never) {
         MergeDecision::Merge => return None,
         MergeDecision::UpdateBranch => "behind main".to_owned(),
@@ -616,6 +618,22 @@ mod tests {
         let groups = groups(&[waiting], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.waiting_for_merge), [1]);
         assert_eq!(groups.waiting_for_merge[0].pr.as_ref().unwrap().number, 9);
+    }
+
+    #[test]
+    fn a_pr_without_checks_waits_for_the_owner_and_never_auto_merges() {
+        let mut no_ci = issue(1, OWNER);
+        no_ci.labels = vec!["auto-merge".to_owned()];
+        no_ci.assignees = vec![OWNER.to_owned()];
+        let mut pr = green_pr(9);
+        pr.ci = CiStatus::None;
+        no_ci.pull_requests = vec![pr];
+        let groups = groups(&[no_ci], "M1", OWNER, &[]);
+        assert_eq!(numbers(&groups.waiting_for_merge), [1]);
+        assert_eq!(
+            groups.waiting_for_merge[0].note.as_deref(),
+            Some("CI is not green on the head commit")
+        );
     }
 
     #[test]

@@ -251,8 +251,16 @@ impl Workspace for GitWorkspace {
         let head = git_in(&path, &["rev-parse", "HEAD"]).await?;
         if head != merged_head {
             // The merged head may be newer (an update-branch on GitHub): fetch it, then the
-            // local head must be part of it.
+            // local head must be part of it. GitHub may have deleted the branch on merge,
+            // so the head is fetched by its sha when the branches do not bring it.
             self.git(&["fetch", "origin"]).await?;
+            if self
+                .git(&["cat-file", "-e", &format!("{merged_head}^{{commit}}")])
+                .await
+                .is_err()
+            {
+                let _ = self.git(&["fetch", "origin", merged_head]).await;
+            }
             let contained = git_in(&path, &["merge-base", "--is-ancestor", &head, merged_head])
                 .await
                 .is_ok();
@@ -634,6 +642,14 @@ mod tests {
         git(&other, &["commit", "-q", "-m", "merge main"]);
         git(&other, &["push", "-q", "origin", "feat/updated"]);
         let merged_head = rev_parse(&other, "HEAD");
+        // GitHub deletes the branch on merge; the head stays fetchable by its sha.
+        let origin = root.path().join("origin");
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        git(&origin, &["update-ref", "refs/pull/1/head", &merged_head]);
+        git(&origin, &["branch", "-D", "feat/updated"]);
 
         assert_eq!(
             workspace
