@@ -1,0 +1,1 @@
+{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"stop_reason":null,"errors":["No conversation found with session ID: 00000000-0000-0000-0000-000000000000"],"session_id":"00000000-0000-0000-0000-000000000000","total_cost_usd":0,"duration_ms":0,"uuid":"7bcea450-c984-484d-89ce-aceeb40389e5"}

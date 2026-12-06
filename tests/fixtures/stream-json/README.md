@@ -1,0 +1,18 @@
+# `claude` stream recordings
+
+Real output of `claude -p --output-format stream-json --verbose` (Claude Code 2.1.337), the
+input of the runner's parser tests in `src/runner.rs`. Lines are trimmed: the bulky init
+lists, usage and timing telemetry are left out and the working directory is replaced. Nothing
+else is edited.
+
+| File | Recorded from |
+|---|---|
+| `success.jsonl` | A one-turn session that answered "ok" (exit code 0). |
+| `error-result.jsonl` | `--resume` with a session id that does not exist (exit code 1). |
+| `usage-limit-session-record.jsonl` | A real usage-limit hit, taken from a Claude Code session file (`~/.claude/projects/...`), not from a `stream-json` run. |
+
+The usage-limit record is the one gap: no `stream-json` run has hit the limit yet. The record
+carries the same `rate_limit_info` object (`status: "rejected"`, `resetsAt`) that `stream-json`
+prints in its `rate_limit_event` lines (see `success.jsonl`, where the status is `allowed`).
+When a real run hits the limit, add its transcript here as `usage-limit.jsonl` and test against
+it.

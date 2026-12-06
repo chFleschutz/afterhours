@@ -34,7 +34,7 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 | `src/config.rs` | `config.toml` (see `config.example.toml`) |
 | `src/github.rs` | GitHub reads behind the `Github` trait (GraphQL, fake for tests); the driver's own writes (planned) |
 | `src/picker.rs` | Pure ready rule, pick order and the dashboard groups GitHub decides |
-| `src/runner.rs` | `claude` sessions, transcripts, Job Object timeouts, resume (planned) |
+| `src/runner.rs` | `claude` sessions behind the `Runner` trait (fake for tests): transcripts, Job Object timeouts and kills, resume; recorded streams in `tests/fixtures/stream-json/` |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
 | `src/notify.rs` | ntfy pushes (planned) |
 
