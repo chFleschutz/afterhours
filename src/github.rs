@@ -143,6 +143,12 @@ pub trait Github: Send + Sync + 'static {
     fn add_label(&self, issue: u64, label: &str)
     -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// The names of the repository's labels.
+    fn labels(&self) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+
+    /// Creates a label in the repository.
+    fn create_label(&self, label: &NewLabel) -> impl Future<Output = anyhow::Result<()>> + Send;
+
     /// Merges main into PR `pr` (GitHub's update-branch), only while its head is still
     /// `head`.
     fn update_branch(&self, pr: u64, head: &str)
@@ -156,6 +162,15 @@ pub trait Github: Send + Sync + 'static {
         head: &str,
         method: MergeMethod,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+/// A label to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewLabel {
+    pub name: String,
+    /// Six hex digits, without `#`.
+    pub color: String,
+    pub description: String,
 }
 
 /// The login `gh` is signed in as: the default owner.
@@ -351,6 +366,41 @@ impl Github for GraphqlGithub {
         Ok(())
     }
 
+    async fn labels(&self) -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let data: LabelsData = self
+                .query(
+                    LABELS_QUERY,
+                    json!({ "owner": self.owner, "name": self.name, "after": after }),
+                )
+                .await?;
+            let page = data
+                .repository
+                .ok_or_else(|| anyhow!("repository {}/{} not found", self.owner, self.name))?
+                .labels;
+            names.extend(page.nodes.into_iter().map(|label| label.name));
+            if !page.page_info.has_next_page {
+                return Ok(names);
+            }
+            after = page.page_info.end_cursor;
+        }
+    }
+
+    async fn create_label(&self, label: &NewLabel) -> anyhow::Result<()> {
+        let url = format!("{REST_URL}/repos/{}/{}/labels", self.owner, self.name);
+        let body = json!({
+            "name": label.name,
+            "color": label.color,
+            "description": label.description,
+        });
+        self.send(Method::POST, &url, &body)
+            .await
+            .with_context(|| format!("cannot create the label {:?}", label.name))?;
+        Ok(())
+    }
+
     async fn update_branch(&self, pr: u64, head: &str) -> anyhow::Result<()> {
         let url = format!(
             "{REST_URL}/repos/{}/{}/pulls/{pr}/update-branch",
@@ -385,6 +435,30 @@ struct MergeReply {
     merged: bool,
     #[serde(default)]
     message: String,
+}
+
+const LABELS_QUERY: &str = r"
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    labels(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { name } }
+  }
+}";
+
+#[derive(Deserialize)]
+struct LabelsData {
+    repository: Option<LabelsRepository>,
+}
+
+#[derive(Deserialize)]
+struct LabelsRepository {
+    labels: LabelPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelPage {
+    page_info: PageInfo,
+    nodes: Vec<Label>,
 }
 
 const MILESTONES_QUERY: &str = r"
@@ -682,6 +756,8 @@ pub mod fake {
     pub struct FakeGithub {
         milestones: Mutex<HashMap<String, Vec<Issue>>>,
         labels_added: Mutex<Vec<(u64, String)>>,
+        repo_labels: Mutex<Vec<String>>,
+        labels_created: Mutex<Vec<NewLabel>>,
         writes: Mutex<Vec<Write>>,
         merge_error: Mutex<Option<String>>,
     }
@@ -728,6 +804,16 @@ pub mod fake {
         /// The labels the driver added, in order.
         pub fn labels_added(&self) -> Vec<(u64, String)> {
             self.labels_added.lock().unwrap().clone()
+        }
+
+        /// Sets the repository's labels.
+        pub fn set_repo_labels(&self, names: &[&str]) {
+            *self.repo_labels.lock().unwrap() = names.iter().map(|&n| n.to_owned()).collect();
+        }
+
+        /// The labels created in the repository, in order.
+        pub fn labels_created(&self) -> Vec<NewLabel> {
+            self.labels_created.lock().unwrap().clone()
         }
 
         /// The PR writes the driver made, in order.
@@ -788,6 +874,23 @@ pub mod fake {
                     issue.labels.push(label.to_owned());
                 }
             });
+            Ok(())
+        }
+
+        async fn labels(&self) -> anyhow::Result<Vec<String>> {
+            Ok(self.repo_labels.lock().unwrap().clone())
+        }
+
+        async fn create_label(&self, label: &NewLabel) -> anyhow::Result<()> {
+            let mut names = self.repo_labels.lock().unwrap();
+            if names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&label.name))
+            {
+                bail!("label {:?} already exists", label.name);
+            }
+            names.push(label.name.clone());
+            self.labels_created.lock().unwrap().push(label.clone());
             Ok(())
         }
 
@@ -937,6 +1040,21 @@ mod tests {
         assert_eq!(pr.ci, CiStatus::Failure);
         assert_eq!((pr.resolved_threads, pr.unresolved_threads), (1, 1));
         assert_eq!(pr.merge_state, MergeState::Behind);
+    }
+
+    #[test]
+    fn a_labels_page_is_read() {
+        let reply: GraphqlReply<LabelsData> = serde_json::from_str(
+            r#"{"data":{"repository":{"labels":{
+                "pageInfo":{"hasNextPage":true,"endCursor":"c1"},
+                "nodes":[{"name":"bug"},{"name":"needs-design"}]}}}}"#,
+        )
+        .unwrap();
+        let page = reply.data.unwrap().repository.unwrap().labels;
+        assert!(page.page_info.has_next_page);
+        assert_eq!(page.page_info.end_cursor.as_deref(), Some("c1"));
+        let names: Vec<String> = page.nodes.into_iter().map(|l| l.name).collect();
+        assert_eq!(names, ["bug", "needs-design"]);
     }
 
     #[test]

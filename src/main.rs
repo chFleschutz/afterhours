@@ -9,7 +9,7 @@ use afterhours::github::{self, GraphqlGithub};
 use afterhours::runner::ClaudeRunner;
 use afterhours::store::{self, Store};
 use afterhours::worktree::GitWorkspace;
-use afterhours::{api, notify, pipeline, plugin};
+use afterhours::{api, notify, pipeline, plugin, setup};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -39,6 +39,13 @@ enum Cmd {
     Stop,
     /// Without an issue, the recent steps; with one, its latest transcript as text.
     Logs { issue: Option<u64> },
+    /// Register a hidden Task Scheduler task that runs `serve` with this config at logon.
+    Install,
+    /// Remove the logon task.
+    Uninstall,
+    /// Create the labels the pipeline reads (needs-design, idea, auto-merge) in the
+    /// configured repository when missing.
+    Labels,
 }
 
 #[tokio::main]
@@ -56,6 +63,41 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Start { milestone } => client.start(&milestone).await,
         Cmd::Pause => client.pause().await,
         Cmd::Stop => client.stop().await,
+        Cmd::Install => {
+            let spec = setup::this_task(&cli.config)?;
+            setup::register_task(setup::TASK_NAME, &setup::task_xml(&spec))?;
+            println!(
+                "Registered the Task Scheduler task {:?}: at {}'s logon it runs
+  {} serve --config {}
+                 To start it now: schtasks /Run /TN {0}",
+                setup::TASK_NAME,
+                spec.user,
+                spec.exe.display(),
+                spec.config.display()
+            );
+            Ok(())
+        }
+        Cmd::Uninstall => {
+            setup::delete_task(setup::TASK_NAME)?;
+            println!(
+                "Removed the Task Scheduler task {:?}. A daemon running now keeps running.",
+                setup::TASK_NAME
+            );
+            Ok(())
+        }
+        Cmd::Labels => {
+            if config.project.repo.trim().is_empty() {
+                bail!("set `[project] repo` in the config file (see config.example.toml)");
+            }
+            let github = GraphqlGithub::connect(&config.project.repo).await?;
+            let created = setup::create_labels(&github).await?;
+            if created.is_empty() {
+                println!("{} has every label already.", config.project.repo);
+            } else {
+                println!("Created in {}: {}", config.project.repo, created.join(", "));
+            }
+            Ok(())
+        }
         Cmd::Logs { issue: None } => {
             let steps = client.steps(None, api::DEFAULT_STEPS).await?;
             print!("{}", client::render_steps(&steps, client::now_unix()));

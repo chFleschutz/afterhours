@@ -14,5 +14,6 @@ pub mod picker;
 pub mod pipeline;
 pub mod plugin;
 pub mod runner;
+pub mod setup;
 pub mod store;
 pub mod worktree;
