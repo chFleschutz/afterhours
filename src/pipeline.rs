@@ -550,6 +550,7 @@ async fn with_store<T: Send + 'static>(
 pub struct Handle {
     commands: mpsc::Sender<Request>,
     state: watch::Receiver<DashboardState>,
+    store: SharedStore,
 }
 
 impl Handle {
@@ -571,6 +572,15 @@ impl Handle {
     /// A receiver that sees every state change.
     pub fn subscribe(&self) -> watch::Receiver<DashboardState> {
         self.state.clone()
+    }
+
+    /// The newest `limit` steps from the run log, of one issue or of all, newest first.
+    pub async fn recent_steps(
+        &self,
+        issue: Option<u64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<StepRecord>> {
+        with_store(&self.store, move |store| store.recent_steps(issue, limit)).await
     }
 }
 
@@ -644,6 +654,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
     let (events_tx, mut events) = mpsc::channel::<Report>(16);
     let (state_tx, state_rx) = watch::channel(loaded.state);
     let store: SharedStore = Arc::new(Mutex::new(store));
+    let handle_store = Arc::clone(&store);
     let kill: KillSlot = Arc::default();
     tokio::spawn(poll_loop(
         Arc::clone(&github),
@@ -717,6 +728,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
     Handle {
         commands,
         state: state_rx,
+        store: handle_store,
     }
 }
 

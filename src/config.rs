@@ -24,6 +24,19 @@ pub struct Config {
     pub data_dir: Option<PathBuf>,
     pub server: ServerConfig,
     pub project: ProjectConfig,
+    pub notify: NotifyConfig,
+}
+
+/// Phone pushes. Without `ntfy_url` the daemon sends none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// The ntfy topic's URL, `https://ntfy.sh/<long-random-topic>`. Anyone who knows it can
+    /// read the pushes, so it stays in `config.toml`, which is not committed.
+    pub ntfy_url: Option<String>,
+    /// What a tapped push opens: the dashboard as the phone reaches it, e.g. the
+    /// `tailscale serve` URL. When unset, a push about an issue opens the issue.
+    pub dashboard_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -160,6 +173,7 @@ mod tests {
         assert_eq!(config.project.git_bash(), Path::new(DEFAULT_GIT_BASH));
         assert_eq!(config.project.no_auto_merge_labels, ["needs-gpu"]);
         assert_eq!(config.project.merge_method, MergeMethod::Merge);
+        assert_eq!(config.notify, NotifyConfig::default());
     }
 
     #[test]
@@ -265,6 +279,26 @@ poll_seconds = 30
     fn a_configured_data_dir_wins() {
         let config = Config::parse("data_dir = 'D:/after hours'\n").unwrap();
         assert_eq!(config.data_dir().unwrap(), Path::new("D:/after hours"));
+    }
+
+    #[test]
+    fn notify_is_off_by_default_and_can_be_set() {
+        assert_eq!(Config::parse("").unwrap().notify, NotifyConfig::default());
+        let config = Config::parse(
+            "[notify]
+ntfy_url = 'https://ntfy.sh/topic'
+dashboard_url = 'https://pc.tailnet.ts.net/'
+",
+        )
+        .unwrap();
+        assert_eq!(
+            config.notify.ntfy_url.as_deref(),
+            Some("https://ntfy.sh/topic")
+        );
+        assert_eq!(
+            config.notify.dashboard_url.as_deref(),
+            Some("https://pc.tailnet.ts.net/")
+        );
     }
 
     #[test]

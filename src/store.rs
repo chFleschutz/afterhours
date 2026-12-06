@@ -247,6 +247,16 @@ impl Store {
         rows.map(|raw| raw?.into_record()).collect()
     }
 
+    /// The newest `limit` steps, of one issue or of all, newest first.
+    pub fn recent_steps(&self, issue: Option<u64>, limit: u32) -> anyhow::Result<Vec<StepRecord>> {
+        let issue = issue.map(to_sql_u64).transpose()?;
+        let mut statement = self.conn.prepare(&format!(
+            "{STEP_COLUMNS} WHERE ?1 IS NULL OR issue = ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(params![issue, limit], RawStep::from_row)?;
+        rows.map(|raw| raw?.into_record()).collect()
+    }
+
     /// The newest step that has not ended: the one a restart would resume.
     pub fn unfinished_step(&self) -> anyhow::Result<Option<StepRecord>> {
         self.conn
@@ -665,6 +675,19 @@ mod tests {
                 ..implement.clone()
             })
             .unwrap();
+
+        let newest: Vec<(u64, i64)> = store
+            .recent_steps(None, 2)
+            .unwrap()
+            .iter()
+            .map(|step| (step.issue, step.id))
+            .collect();
+        assert_eq!(newest, [(8, second + 1), (7, second)]);
+        let of_seven = store.recent_steps(Some(7), 10).unwrap();
+        assert_eq!(
+            of_seven.iter().map(|step| step.id).collect::<Vec<_>>(),
+            [second, first]
+        );
 
         let steps = store.steps_for_issue(7).unwrap();
         assert_eq!(

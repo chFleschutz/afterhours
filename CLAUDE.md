@@ -15,7 +15,8 @@ The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6q
 | Quick Rust feedback | `cargo check` |
 | Rust tests (also regenerates `web/src/lib/types`) | `cargo test` |
 | Run the daemon | `cargo run -- serve` (dashboard at http://127.0.0.1:7400) |
-| CLI against a running daemon | `cargo run -- status`, `start <milestone>`, `pause`, `stop` |
+| CLI against a running daemon | `cargo run -- status`, `start <milestone>`, `pause`, `stop`, `logs [issue]` |
+| Set up the PC and a project | `afterhours install` / `uninstall` (logon task), `afterhours labels` |
 | Dashboard dev server (forwards `/api` to the daemon) | `cd web && npm run dev` |
 | Dashboard type check / build | `cd web && npm run check` / `npm run build` |
 
@@ -26,18 +27,19 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 
 | Module | Job |
 |---|---|
-| `src/main.rs` | CLI: `serve`, `status`, `start`, `pause`, `stop`, `logs` |
+| `src/main.rs` | CLI: `serve`, `status`, `start`, `pause`, `stop`, `logs`, `install`, `uninstall`, `labels` |
 | `src/model.rs` | Types shared with the dashboard; exported to TypeScript by ts-rs |
 | `src/pipeline.rs` | Driver task, GitHub poller and the worker that takes each issue through worktree, implement, review, CI and merge or hand over, and between issues merges what the gate lets through and removes merged PRs' worktrees; `apply` / `apply_read` / `apply_event`, `implement_outcome`, `ci_next` and `merge_gate` are the pure rules |
 | `src/api.rs` | HTTP routes, SSE stream, embedded dashboard files |
-| `src/client.rs` | CLI's API client and the terminal status view |
+| `src/client.rs` | CLI's API client, the terminal status view and `logs`' step list and transcript text |
+| `src/setup.rs` | `install` / `uninstall`: the hidden Task Scheduler task that runs `serve` at logon (`task_xml`, `schtasks`); `labels`: the pipeline's labels a repository lacks |
 | `src/config.rs` | `config.toml` (see `config.example.toml`) |
-| `src/github.rs` | GitHub reads and the driver's own writes (the `needs-design` label, update-branch, merge) behind the `Github` trait (GraphQL and REST, fake for tests) |
+| `src/github.rs` | GitHub reads and the driver's own writes (the `needs-design` label, update-branch, merge), and the repository labels `labels` creates behind the `Github` trait (GraphQL and REST, fake for tests) |
 | `src/picker.rs` | Pure ready rule, pick order, stacking on a waiting PR and the dashboard groups GitHub decides |
 | `src/worktree.rs` | Branch names, `<checkout>.worktrees/` paths, `git worktree add` and the setup command, and removal after the merge (refused on uncommitted or unpushed work) behind the `Workspace` trait (fake for tests) |
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait (fake for tests): transcripts, Job Object timeouts and kills, resume; recorded streams in `tests/fixtures/stream-json/` |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
-| `src/notify.rs` | ntfy pushes (planned) |
+| `src/notify.rs` | ntfy pushes: the pure `pushes` rule (one per new Needs you item and per pause; the first read after a start is the baseline) and the task that sends them behind the `Notifier` trait (fake for tests) |
 | `src/plugin.rs` | Embeds `plugin/` in release builds and writes it to `<data_dir>/plugin/<version>/`; debug builds use the source folder |
 | `plugin/` | The Claude Code plugin every session loads with `--plugin-dir`: the `implement`, `review` and `fix-ci` skills (`/afterhours:<skill>`) and `skills/implement/ISSUE-FORMAT.md`, the issue body they expect |
 | `.claude/skills/` | Skills for working on afterhours itself, not shipped: `/implement <issue>` takes an issue to a PR for the owner to review |

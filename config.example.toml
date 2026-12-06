@@ -46,5 +46,12 @@ no_auto_merge_labels = ["needs-gpu"]
 # "squash" or "rebase". Leave it out for "merge".
 # merge_method = "merge"
 
-# Added with the features that read them:
-# ntfy_url        = "https://ntfy.sh/<long-random-topic>"
+[notify]
+# Phone pushes through ntfy: one per new "needs you" item and one per pause. Leave ntfy_url
+# out to send none. The topic URL works like a password: anyone who knows it reads the
+# pushes, so pick a long random topic and keep it in config.toml only.
+# ntfy_url = "https://ntfy.sh/<long-random-topic>"
+
+# What a tapped push opens: the dashboard as the phone reaches it (the `tailscale serve`
+# URL). Leave it out and a push about an issue opens the issue on GitHub.
+# dashboard_url = "https://<pc>.<tailnet>.ts.net/"

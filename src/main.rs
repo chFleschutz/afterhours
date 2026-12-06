@@ -9,7 +9,7 @@ use afterhours::github::{self, GraphqlGithub};
 use afterhours::runner::ClaudeRunner;
 use afterhours::store::{self, Store};
 use afterhours::worktree::GitWorkspace;
-use afterhours::{api, pipeline, plugin};
+use afterhours::{api, notify, pipeline, plugin, setup};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -37,8 +37,15 @@ enum Cmd {
     Pause,
     /// Kill the running session now; its issue goes to "needs you".
     Stop,
-    /// Follow a session's output (not implemented yet).
+    /// Without an issue, the recent steps; with one, its latest transcript as text.
     Logs { issue: Option<u64> },
+    /// Register a hidden Task Scheduler task that runs `serve` with this config at logon.
+    Install,
+    /// Remove the logon task.
+    Uninstall,
+    /// Create the labels the pipeline reads (needs-design, idea, auto-merge) in the
+    /// configured repository when missing.
+    Labels,
 }
 
 #[tokio::main]
@@ -56,12 +63,63 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Start { milestone } => client.start(&milestone).await,
         Cmd::Pause => client.pause().await,
         Cmd::Stop => client.stop().await,
-        Cmd::Logs { issue } => {
-            let which = issue.map_or_else(
-                || "the running session".to_owned(),
-                |n| format!("issue #{n}"),
+        Cmd::Install => {
+            let spec = setup::this_task(&cli.config)?;
+            setup::register_task(setup::TASK_NAME, &setup::task_xml(&spec))?;
+            println!(
+                "Registered the Task Scheduler task {:?}: at {}'s logon it runs",
+                setup::TASK_NAME,
+                spec.user
             );
-            bail!("`afterhours logs` is not implemented yet (asked for {which})")
+            println!(
+                "  \"{}\" serve --config \"{}\"",
+                spec.exe.display(),
+                spec.config.display()
+            );
+            println!("To start it now: schtasks /Run /TN {}", setup::TASK_NAME);
+            if setup::is_build_output(&spec.exe) {
+                println!(
+                    "Warning: this executable is cargo build output, which the next build \
+                     replaces and `cargo clean` deletes. Install from a copy that stays put."
+                );
+            }
+            Ok(())
+        }
+        Cmd::Uninstall => {
+            setup::delete_task(setup::TASK_NAME)?;
+            println!(
+                "Removed the Task Scheduler task {:?}. A daemon running now keeps running.",
+                setup::TASK_NAME
+            );
+            Ok(())
+        }
+        Cmd::Labels => {
+            if config.project.repo.trim().is_empty() {
+                bail!("set `[project] repo` in the config file (see config.example.toml)");
+            }
+            let github = GraphqlGithub::connect(&config.project.repo).await?;
+            let created = setup::create_labels(&github).await?;
+            if created.is_empty() {
+                println!("{} has every label already.", config.project.repo);
+            } else {
+                println!("Created in {}: {}", config.project.repo, created.join(", "));
+            }
+            Ok(())
+        }
+        Cmd::Logs { issue: None } => {
+            let steps = client.steps(None, api::DEFAULT_STEPS).await?;
+            print!("{}", client::render_steps(&steps, client::now_unix()));
+            Ok(())
+        }
+        Cmd::Logs { issue: Some(issue) } => {
+            let steps = client.steps(Some(issue), 200).await?;
+            let Some(path) = steps.iter().find_map(|step| step.transcript.as_deref()) else {
+                bail!("issue #{issue} has no session transcript yet");
+            };
+            let text = client.text(path).await?;
+            println!("{path}\n");
+            print!("{}", client::render_transcript(&text));
+            Ok(())
         }
     }
 }
@@ -121,6 +179,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         driver_config,
     )
     .await?;
+    if let Some(ntfy_url) = &config.notify.ntfy_url {
+        let ntfy = notify::Ntfy::new(ntfy_url)?;
+        notify::spawn(
+            driver.subscribe(),
+            Arc::new(ntfy),
+            config.notify.dashboard_url.clone(),
+        );
+        tracing::info!("phone pushes on");
+    }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
     let listener = tokio::net::TcpListener::bind(addr)

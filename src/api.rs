@@ -9,6 +9,7 @@
 //! | `POST /api/start`  | Launches on a milestone ([`StartRequest`] body)         |
 //! | `POST /api/pause`  | Lets the current issue finish, then waits               |
 //! | `POST /api/stop`   | Kills the running session now                           |
+//! | `GET /api/steps`   | The newest steps from the run log ([`StepEntry`]), newest first; `?issue=7` for one issue, `?limit=20` (at most 200) |
 //! | `GET /api/transcripts/{issue}/{file}` | A session transcript (`implement-1.jsonl`) as text |
 //!
 //! Commands answer 204 when applied, 409 with the reason when rejected, 500 when the run
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, Uri, header},
     response::{
         IntoResponse, Response,
@@ -27,10 +28,16 @@ use axum::{
     routing::{get, post},
 };
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
 
-use crate::model::{DashboardState, StartRequest};
-use crate::pipeline::{Command, CommandError, Handle};
+use crate::model::{DashboardState, StartRequest, StepEntry, StepOutcome};
+use crate::pipeline::{self, Command, CommandError, Handle};
+use crate::store::{Outcome, StepRecord};
+
+/// How many steps `GET /api/steps` lists without `limit`, and at most.
+pub const DEFAULT_STEPS: u32 = 20;
+const MAX_STEPS: u32 = 200;
 
 /// The built dashboard (`npm run build` in `web/`). In debug builds rust-embed reads the
 /// folder from disk; release builds embed it in the executable.
@@ -47,7 +54,11 @@ pub fn router(driver: Handle, transcripts: PathBuf) -> Router {
         .route("/api/start", post(start))
         .route("/api/pause", post(pause))
         .route("/api/stop", post(stop))
-        .with_state(driver)
+        .with_state(driver.clone())
+        .route(
+            "/api/steps",
+            get(steps).with_state((driver, transcripts.clone())),
+        )
         .route(
             "/api/transcripts/{issue}/{file}",
             get(transcript).with_state(transcripts),
@@ -83,6 +94,53 @@ fn transcript_name(file: &str) -> bool {
     matches!(step, "implement" | "review" | "ci")
         && !attempt.is_empty()
         && attempt.chars().all(|c| c.is_ascii_digit())
+}
+
+#[derive(Deserialize)]
+struct StepsQuery {
+    issue: Option<u64>,
+    limit: Option<u32>,
+}
+
+async fn steps(
+    State((driver, transcripts)): State<(Handle, PathBuf)>,
+    Query(query): Query<StepsQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(DEFAULT_STEPS).clamp(1, MAX_STEPS);
+    match driver.recent_steps(query.issue, limit).await {
+        Ok(records) => {
+            let entries: Vec<StepEntry> = records
+                .into_iter()
+                .map(|record| step_entry(record, &transcripts))
+                .collect();
+            Json(entries).into_response()
+        }
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
+    }
+}
+
+/// A step as the API lists it; `transcript` is set when its file exists.
+fn step_entry(record: StepRecord, transcripts: &std::path::Path) -> StepEntry {
+    let url = pipeline::transcript_url(record.issue, record.step, record.attempt);
+    let file = url.rsplit('/').next().unwrap_or_default();
+    let exists = transcripts
+        .join(record.issue.to_string())
+        .join(file)
+        .is_file();
+    StepEntry {
+        issue: record.issue,
+        step: record.step,
+        attempt: record.attempt,
+        started_at: record.started_at,
+        ended_at: record.ended_at,
+        outcome: record.outcome.map(|outcome| match outcome {
+            Outcome::Done => StepOutcome::Done,
+            Outcome::Stopped => StepOutcome::Stopped,
+            Outcome::Failed => StepOutcome::Failed,
+            Outcome::Killed => StepOutcome::Killed,
+        }),
+        transcript: exists.then_some(url),
+    }
 }
 
 async fn state(State(driver): State<Handle>) -> Json<DashboardState> {
@@ -162,6 +220,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn app_with(transcripts: PathBuf) -> Router {
+        app_with_store(transcripts, Store::open_in_memory().unwrap())
+    }
+
+    fn app_with_store(transcripts: PathBuf, store: Store) -> Router {
         let config = pipeline::DriverConfig {
             owner: "owner".to_owned(),
             interval: std::time::Duration::from_secs(60),
@@ -175,7 +237,7 @@ mod tests {
         router(
             pipeline::spawn(
                 DashboardState::default(),
-                Store::open_in_memory().unwrap(),
+                store,
                 std::sync::Arc::new(FakeGithub::default()),
                 std::sync::Arc::new(FakeRunner::default()),
                 std::sync::Arc::new(FakeWorkspace::default()),
@@ -223,6 +285,55 @@ mod tests {
             let status = get_text(app.clone(), path).await.0;
             assert!(status.is_client_error(), "{path}: {status}");
         }
+    }
+
+    #[tokio::test]
+    async fn steps_list_newest_first_with_their_transcripts() {
+        use crate::model::Step;
+        use crate::store::NewStep;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("7")).unwrap();
+        std::fs::write(dir.path().join("7").join("implement-1.jsonl"), "").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let new = |issue, step| NewStep {
+            issue,
+            step,
+            attempt: 1,
+            session_id: None,
+            worktree: None,
+            branch: None,
+            started_at: 1_000,
+        };
+        let implement = store.start_step(&new(7, Step::Implement)).unwrap();
+        store.end_step(implement, 1_500, Outcome::Done).unwrap();
+        store.start_step(&new(7, Step::Ci)).unwrap();
+        store.start_step(&new(8, Step::Implement)).unwrap();
+        let app = app_with_store(dir.path().to_owned(), store);
+
+        let (status, body) = get_text(app.clone(), "/api/steps").await;
+        assert_eq!(status, StatusCode::OK);
+        let all: Vec<StepEntry> = serde_json::from_str(&body).unwrap();
+        let listed: Vec<(u64, Step)> = all.iter().map(|e| (e.issue, e.step)).collect();
+        assert_eq!(
+            listed,
+            [(8, Step::Implement), (7, Step::Ci), (7, Step::Implement)]
+        );
+
+        let body = get_text(app.clone(), "/api/steps?issue=7&limit=5").await.1;
+        let seven: Vec<StepEntry> = serde_json::from_str(&body).unwrap();
+        assert_eq!(seven.len(), 2);
+        assert_eq!(seven[0].transcript, None, "no file, no link");
+        assert_eq!(
+            seven[1].transcript.as_deref(),
+            Some("/api/transcripts/7/implement-1.jsonl")
+        );
+        assert_eq!(seven[1].outcome, Some(StepOutcome::Done));
+
+        let body = get_text(app, "/api/steps?limit=1").await.1;
+        assert_eq!(
+            serde_json::from_str::<Vec<StepEntry>>(&body).unwrap().len(),
+            1
+        );
     }
 
     #[test]

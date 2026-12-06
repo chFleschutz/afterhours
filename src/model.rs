@@ -117,6 +117,39 @@ pub struct DashboardState {
     pub github_error: Option<String>,
 }
 
+/// How a recorded step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum StepOutcome {
+    /// An open PR is linked to the issue.
+    Done,
+    /// The session stopped with a question for the owner.
+    Stopped,
+    Failed,
+    /// The owner's Stop ended it.
+    Killed,
+}
+
+/// One step from the run log, as `GET /api/steps` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StepEntry {
+    #[ts(type = "number")]
+    pub issue: u64,
+    pub step: Step,
+    pub attempt: u32,
+    /// Unix seconds.
+    #[ts(type = "number")]
+    pub started_at: u64,
+    /// Unix seconds; `None` while the step runs or when it was interrupted.
+    #[ts(type = "number | null")]
+    pub ended_at: Option<u64>,
+    pub outcome: Option<StepOutcome>,
+    /// The API path of the step's session transcript, when it has one.
+    pub transcript: Option<String>,
+}
+
 /// Body of `POST /api/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
