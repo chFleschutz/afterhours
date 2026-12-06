@@ -110,6 +110,7 @@ async fn web_asset(uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github::fake::FakeGithub;
     use crate::model::RunState;
     use crate::pipeline;
     use axum::body::{Body, to_bytes};
@@ -117,7 +118,15 @@ mod tests {
     use tower::ServiceExt;
 
     fn app() -> Router {
-        router(pipeline::spawn(DashboardState::default()))
+        let poll = pipeline::PollConfig {
+            owner: "owner".to_owned(),
+            interval: std::time::Duration::from_secs(60),
+        };
+        router(pipeline::spawn(
+            DashboardState::default(),
+            std::sync::Arc::new(FakeGithub::default()),
+            poll,
+        ))
     }
 
     async fn get_state(app: Router) -> DashboardState {

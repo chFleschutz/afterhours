@@ -103,6 +103,12 @@ pub struct DashboardState {
     pub waiting_for_merge: Vec<IssueRef>,
     pub blocked: Vec<IssueRef>,
     pub done: Vec<IssueRef>,
+    /// When the driver last read the milestone from GitHub, in Unix seconds.
+    #[ts(type = "number | null")]
+    pub synced_at: Option<u64>,
+    /// Why the last read from GitHub failed; `None` after a good read. The groups keep the
+    /// last good read meanwhile.
+    pub github_error: Option<String>,
 }
 
 /// Body of `POST /api/start`.
