@@ -14,6 +14,8 @@ use std::{
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::github::MergeMethod;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -59,6 +61,11 @@ pub struct ProjectConfig {
     pub setup: Option<String>,
     /// Git Bash, which runs `setup`. When unset, [`DEFAULT_GIT_BASH`].
     pub git_bash: Option<PathBuf>,
+    /// Labels whose issues never auto-merge, `auto-merge` or not (aegis-engine:
+    /// `needs-gpu`).
+    pub no_auto_merge_labels: Vec<String>,
+    /// How the driver merges a PR: `merge` (a merge commit), `squash` or `rebase`.
+    pub merge_method: MergeMethod,
 }
 
 /// Where Git for Windows installs Git Bash.
@@ -75,6 +82,8 @@ impl Default for ProjectConfig {
             path: None,
             setup: None,
             git_bash: None,
+            no_auto_merge_labels: Vec::new(),
+            merge_method: MergeMethod::Merge,
         }
     }
 }
@@ -149,6 +158,40 @@ mod tests {
         assert_eq!(config.project.claude, None);
         assert!(config.project.path.is_some());
         assert_eq!(config.project.git_bash(), Path::new(DEFAULT_GIT_BASH));
+        assert_eq!(config.project.no_auto_merge_labels, ["needs-gpu"]);
+        assert_eq!(config.project.merge_method, MergeMethod::Merge);
+    }
+
+    #[test]
+    fn merge_method_defaults_to_merge_and_can_be_set() {
+        let config = Config::parse(
+            "[project]
+",
+        )
+        .unwrap();
+        assert_eq!(config.project.merge_method, MergeMethod::Merge);
+        assert!(config.project.no_auto_merge_labels.is_empty());
+        for (text, method) in [
+            ("merge", MergeMethod::Merge),
+            ("squash", MergeMethod::Squash),
+            ("rebase", MergeMethod::Rebase),
+        ] {
+            let config = Config::parse(&format!(
+                "[project]
+merge_method = '{text}'
+"
+            ))
+            .unwrap();
+            assert_eq!(config.project.merge_method, method);
+        }
+        assert!(
+            Config::parse(
+                "[project]
+merge_method = 'fast-forward'
+"
+            )
+            .is_err()
+        );
     }
 
     #[test]
