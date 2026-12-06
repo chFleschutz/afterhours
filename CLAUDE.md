@@ -1,0 +1,58 @@
+# agent-dashboard
+
+A local daemon that takes one GitHub milestone's issues to merged or ready-for-review PRs,
+one issue at a time, by running `claude -p` sessions on the owner's Windows PC. A web
+dashboard (PC and phone) shows what runs now, what runs next and what needs the owner.
+
+The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6qTjhe3ZYPKizMUyk
+("Automated implementation pipeline: design"). When code and doc disagree, ask; do not guess.
+
+## Commands
+
+| What | Command |
+|---|---|
+| Full check (run before every commit; CI runs the same) | `bash scripts/check.sh` |
+| Quick Rust feedback | `cargo check` |
+| Rust tests (also regenerates `web/src/lib/types`) | `cargo test` |
+| Run the daemon | `cargo run -- serve` (dashboard at http://127.0.0.1:7400) |
+| CLI against a running daemon | `cargo run -- status`, `start <milestone>`, `pause`, `stop` |
+| Dashboard dev server (forwards `/api` to the daemon) | `cd web && npm run dev` |
+| Dashboard type check / build | `cd web && npm run check` / `npm run build` |
+
+## Layout
+
+One Rust crate, two apps: the `pipeline` executable (daemon + CLI) and the Svelte dashboard
+in `web/`, which the daemon serves (embedded into release builds with rust-embed).
+
+| Module | Job |
+|---|---|
+| `src/main.rs` | CLI: `serve`, `status`, `start`, `pause`, `stop`, `logs` |
+| `src/model.rs` | Types shared with the dashboard; exported to TypeScript by ts-rs |
+| `src/pipeline.rs` | Driver task; `apply` is the pure state transition for commands |
+| `src/api.rs` | HTTP routes, SSE stream, embedded dashboard files |
+| `src/client.rs` | CLI's API client and the terminal status view |
+| `src/config.rs` | `config.toml` (see `config.example.toml`) |
+| `src/github.rs` | GitHub reads and the driver's own writes (planned) |
+| `src/picker.rs` | Pure pick order of ready issues (planned) |
+| `src/runner.rs` | `claude` sessions, transcripts, Job Object timeouts, resume (planned) |
+| `src/store.rs` | SQLite run log (planned) |
+| `src/notify.rs` | ntfy pushes (planned) |
+
+## Conventions
+
+- `bash scripts/check.sh` must pass: rustfmt, clippy with `-D warnings`, tests, svelte-check
+  with `--fail-on-warnings`, dashboard build.
+- Keep rules in pure functions (`pipeline::apply`, the picker) and test them directly. GitHub
+  and `claude` go behind traits with in-memory fakes; tests never call the network, spend
+  tokens or touch a real repository. Each rule in the design doc's "Safety and failures"
+  section gets a test.
+- Shared types live in `src/model.rs` with `#[ts(export)]`. Never edit `web/src/lib/types/`
+  by hand; run `cargo test` and commit the regenerated files with the change.
+- The daemon listens on 127.0.0.1 only. Remote access is `tailscale serve`'s job.
+- Svelte 5 runes only (`$state`, `$derived`, `$effect`, `$props`, snippets, `onclick=`).
+  The compiler runs in runes mode, so `export let`, `$:` and `on:click` fail to build.
+- Add a dependency only when a feature needs it, with `cargo add` / `npm install -D`.
+- Windows first: process trees are killed through Job Objects, worktree scripts run through
+  the configured Git Bash, paths may contain spaces.
+- Config fields are added with the feature that reads them, in `config.rs` and
+  `config.example.toml` together (a test parses the example).

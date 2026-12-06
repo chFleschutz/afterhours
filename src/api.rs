@@ -1,0 +1,170 @@
+//! The daemon's HTTP API, its live event stream and the embedded dashboard files.
+//!
+//! The CLI and the dashboard use the same routes:
+//!
+//! | Route              | Does                                                    |
+//! |--------------------|---------------------------------------------------------|
+//! | `GET /api/state`   | The current [`DashboardState`] as JSON                  |
+//! | `GET /api/events`  | Server-Sent Events: the full state on every change      |
+//! | `POST /api/start`  | Launches on a milestone ([`StartRequest`] body)         |
+//! | `POST /api/pause`  | Lets the current issue finish, then waits               |
+//! | `POST /api/stop`   | Kills the running session now                           |
+//!
+//! Commands answer 204 when applied, 409 with the reason when rejected.
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, Uri, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use rust_embed::RustEmbed;
+use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
+
+use crate::model::{DashboardState, StartRequest};
+use crate::pipeline::{Command, CommandError, Handle};
+
+/// The built dashboard (`npm run build` in `web/`). In debug builds rust-embed reads the
+/// folder from disk; release builds embed it in the executable.
+#[derive(RustEmbed)]
+#[folder = "web/dist/"]
+#[allow_missing = true]
+struct WebAssets;
+
+/// All routes, bound to the driver.
+pub fn router(driver: Handle) -> Router {
+    Router::new()
+        .route("/api/state", get(state))
+        .route("/api/events", get(events))
+        .route("/api/start", post(start))
+        .route("/api/pause", post(pause))
+        .route("/api/stop", post(stop))
+        .fallback(web_asset)
+        .with_state(driver)
+}
+
+async fn state(State(driver): State<Handle>) -> Json<DashboardState> {
+    Json(driver.state())
+}
+
+async fn events(
+    State(driver): State<Handle>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    let stream =
+        WatchStream::new(driver.subscribe()).map(|state| Event::default().json_data(state));
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn start(State(driver): State<Handle>, Json(request): Json<StartRequest>) -> Response {
+    command(
+        &driver,
+        Command::Start {
+            milestone: request.milestone,
+        },
+    )
+    .await
+}
+
+async fn pause(State(driver): State<Handle>) -> Response {
+    command(&driver, Command::Pause).await
+}
+
+async fn stop(State(driver): State<Handle>) -> Response {
+    command(&driver, Command::Stop).await
+}
+
+async fn command(driver: &Handle, command: Command) -> Response {
+    match driver.send(command).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(CommandError::Rejected(reason)) => (StatusCode::CONFLICT, reason).into_response(),
+        Err(error @ CommandError::DriverGone) => {
+            (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
+        }
+    }
+}
+
+/// Serves the dashboard's files; unknown paths get `index.html` so the page handles them.
+async fn web_asset(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let wanted = if path.is_empty() { "index.html" } else { path };
+    match WebAssets::get(wanted).or_else(|| WebAssets::get("index.html")) {
+        Some(file) => {
+            let mime = file.metadata.mimetype().to_owned();
+            ([(header::CONTENT_TYPE, mime)], file.data).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            "The dashboard is not built yet: run `npm run build` in web/.",
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RunState;
+    use crate::pipeline;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn app() -> Router {
+        router(pipeline::spawn(DashboardState::default()))
+    }
+
+    async fn get_state(app: Router) -> DashboardState {
+        let response = app
+            .oneshot(Request::get("/api/state").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn start_then_state_shows_running() {
+        let app = app();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/start")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"milestone":"M1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let state = get_state(app).await;
+        assert_eq!(state.run_state, RunState::Running);
+        assert_eq!(state.milestone.as_deref(), Some("M1"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_command_answers_conflict() {
+        let response = app()
+            .oneshot(Request::post("/api/pause").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_api_path_is_not_found() {
+        let response = app()
+            .oneshot(Request::get("/api/nope").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}

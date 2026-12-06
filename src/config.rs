@@ -1,0 +1,87 @@
+//! The config file (`config.toml`; see `config.example.toml`). Everything specific to the
+//! project the pipeline works on lives here, so the pipeline itself stays project-neutral.
+//!
+//! Fields are added with the features that read them.
+
+use std::{fs, io, path::Path};
+
+use anyhow::Context;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub project: ProjectConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Port of the API and dashboard. The daemon listens on 127.0.0.1 only; the phone reaches
+    /// it through `tailscale serve`.
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self { port: 7400 }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectConfig {
+    /// The GitHub repository the driver works on, as `owner/name`.
+    pub repo: String,
+}
+
+impl Config {
+    /// Reads the config file. A missing file gives the defaults, so the CLI's client
+    /// commands work without one.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text)
+                .with_context(|| format!("invalid config file {}", path.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Base URL of the daemon's API, as the CLI calls it.
+    pub fn api_base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.server.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_config_parses() {
+        let config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(config.server.port, 7400);
+        assert!(!config.project.repo.is_empty());
+    }
+
+    #[test]
+    fn an_empty_file_gives_the_defaults() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(Config::parse("[server]\nprot = 1\n").is_err());
+    }
+
+    #[test]
+    fn a_missing_file_gives_the_defaults() {
+        let config = Config::load(Path::new("does-not-exist.toml")).unwrap();
+        assert_eq!(config.api_base(), "http://127.0.0.1:7400");
+    }
+}

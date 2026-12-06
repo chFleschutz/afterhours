@@ -1,0 +1,86 @@
+//! Types shared by the daemon, the CLI and the dashboard.
+//!
+//! `cargo test` exports every `#[ts(export)]` type to `web/src/lib/types/` (see
+//! `.cargo/config.toml`). Never edit the generated files by hand; commit them with the change.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Whether the driver is working on its milestone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RunState {
+    /// Not launched on a milestone yet.
+    #[default]
+    Idle,
+    /// Working through the milestone's ready issues.
+    Running,
+    /// Pause requested: the current issue finishes (PR, review and CI), then the driver waits.
+    Pausing,
+    /// Waiting for the owner to start again.
+    Paused,
+    /// Stopped by the owner; the interrupted issue is in "needs you".
+    Stopped,
+}
+
+/// A GitHub issue as the dashboard lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct IssueRef {
+    #[ts(type = "number")]
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+}
+
+/// An issue in the "needs you" group, with what the owner has to do about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NeedsYouItem {
+    pub issue: IssueRef,
+    pub reason: String,
+}
+
+/// The step an issue is in while the driver works on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Step {
+    Implement,
+    Review,
+    Ci,
+}
+
+/// The issue the driver is working on now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunningIssue {
+    pub issue: IssueRef,
+    pub step: Step,
+    /// When the current step started, in Unix seconds.
+    #[ts(type = "number")]
+    pub step_started_at: u64,
+}
+
+/// Everything the dashboard shows. The groups follow the design doc's Dashboard section,
+/// with the items that need the owner first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DashboardState {
+    pub milestone: Option<String>,
+    pub run_state: RunState,
+    pub needs_you: Vec<NeedsYouItem>,
+    pub running: Option<RunningIssue>,
+    pub ready_next: Vec<IssueRef>,
+    pub waiting_for_merge: Vec<IssueRef>,
+    pub blocked: Vec<IssueRef>,
+    pub done: Vec<IssueRef>,
+}
+
+/// Body of `POST /api/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StartRequest {
+    pub milestone: String,
+}

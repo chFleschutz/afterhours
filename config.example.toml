@@ -1,0 +1,18 @@
+# Copy to config.toml (not committed) and fill in.
+
+[server]
+# The daemon listens on 127.0.0.1 only. The phone reaches it through `tailscale serve`.
+port = 7400
+
+[project]
+# GitHub repository the driver works on, as owner/name.
+repo = "owner/aegis-engine"
+
+# Added with the features that read them:
+# path            = "C:/Workspace/repos/aegis-engine"
+# skill           = "/implement {issue} auto"
+# new_worktree    = "tools/new-worktree.sh"
+# remove_worktree = "tools/remove-worktree.sh"
+# git_bash        = "C:/Program Files/Git/bin/bash.exe"
+# step_timeout_minutes = 120
+# ntfy_url        = "https://ntfy.sh/<long-random-topic>"
