@@ -133,11 +133,16 @@ pub fn groups(issues: &[Issue], milestone: &str, owner: &str) -> Groups {
 
 /// Why an open issue is blocked, or `None` when it is not.
 fn blocked_note(issue: &Issue) -> Option<String> {
-    let blockers: Vec<String> = issue
+    let mut open_blockers: Vec<u64> = issue
         .blocked_by
         .iter()
         .filter(|blocker| blocker.open)
-        .map(|blocker| format!("#{}", blocker.number))
+        .map(|blocker| blocker.number)
+        .collect();
+    open_blockers.sort_unstable();
+    let blockers: Vec<String> = open_blockers
+        .iter()
+        .map(|number| format!("#{number}"))
         .collect();
     let mut reasons = Vec::new();
     if !blockers.is_empty() {
@@ -370,7 +375,7 @@ mod tests {
     #[test]
     fn an_issue_blocked_by_an_open_issue_is_blocked_with_its_blockers() {
         let mut blocked = issue(5, OWNER);
-        blocked.blocked_by = vec![open(1), closed(2), open(4)];
+        blocked.blocked_by = vec![open(4), closed(2), open(1)];
         let groups = groups(&[blocked], "M1", OWNER);
         assert_eq!(numbers(&groups.blocked), [5]);
         assert_eq!(groups.blocked[0].note.as_deref(), Some("blocked by #1, #4"));
