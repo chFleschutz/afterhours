@@ -8,6 +8,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -47,6 +48,10 @@ pub struct ProjectConfig {
     pub owner: Option<String>,
     /// How often the driver reads the launched milestone from GitHub, in seconds.
     pub poll_seconds: u64,
+    /// The hard timeout of one `claude` session, in minutes.
+    pub step_timeout_minutes: u64,
+    /// The `claude` executable. When unset, the first `claude.exe` or `claude.cmd` on `PATH`.
+    pub claude: Option<PathBuf>,
 }
 
 impl Default for ProjectConfig {
@@ -55,7 +60,15 @@ impl Default for ProjectConfig {
             repo: String::new(),
             owner: None,
             poll_seconds: 120,
+            step_timeout_minutes: 120,
+            claude: None,
         }
+    }
+}
+
+impl ProjectConfig {
+    pub fn step_timeout(&self) -> Duration {
+        Duration::from_secs(self.step_timeout_minutes.saturating_mul(60))
     }
 }
 
@@ -109,6 +122,27 @@ mod tests {
         assert_eq!(config.server.port, 7400);
         assert!(!config.project.repo.is_empty());
         assert_eq!(config.project.poll_seconds, 120);
+        assert_eq!(
+            config.project.step_timeout(),
+            Duration::from_secs(2 * 60 * 60)
+        );
+        assert_eq!(config.project.claude, None);
+    }
+
+    #[test]
+    fn step_timeout_and_claude_can_be_set() {
+        let config = Config::parse(
+            "[project]
+step_timeout_minutes = 30
+claude = 'C:/Program Files/nodejs/claude.cmd'
+",
+        )
+        .unwrap();
+        assert_eq!(config.project.step_timeout(), Duration::from_secs(30 * 60));
+        assert_eq!(
+            config.project.claude.as_deref(),
+            Some(Path::new("C:/Program Files/nodejs/claude.cmd"))
+        );
     }
 
     #[test]

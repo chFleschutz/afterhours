@@ -19,11 +19,17 @@ repo = "owner/aegis-engine"
 # How often the driver reads the launched milestone from GitHub, in seconds.
 poll_seconds = 120
 
+# Hard timeout of one claude session, in minutes: when it passes, the session and every
+# process it started are ended.
+step_timeout_minutes = 120
+
+# The claude executable. Leave it out to use the first claude.exe or claude.cmd on PATH.
+# claude = "C:/Users/me/.local/bin/claude.exe"
+
 # Added with the features that read them:
 # path            = "C:/Workspace/repos/aegis-engine"
 # skill           = "/implement {issue} auto"
 # new_worktree    = "tools/new-worktree.sh"
 # remove_worktree = "tools/remove-worktree.sh"
 # git_bash        = "C:/Program Files/Git/bin/bash.exe"
-# step_timeout_minutes = 120
 # ntfy_url        = "https://ntfy.sh/<long-random-topic>"
