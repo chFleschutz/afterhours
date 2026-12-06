@@ -37,7 +37,7 @@ enum Cmd {
     Pause,
     /// Kill the running session now; its issue goes to "needs you".
     Stop,
-    /// Follow a session's output (not implemented yet).
+    /// Without an issue, the recent steps; with one, its latest transcript as text.
     Logs { issue: Option<u64> },
 }
 
@@ -56,12 +56,20 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Start { milestone } => client.start(&milestone).await,
         Cmd::Pause => client.pause().await,
         Cmd::Stop => client.stop().await,
-        Cmd::Logs { issue } => {
-            let which = issue.map_or_else(
-                || "the running session".to_owned(),
-                |n| format!("issue #{n}"),
-            );
-            bail!("`afterhours logs` is not implemented yet (asked for {which})")
+        Cmd::Logs { issue: None } => {
+            let steps = client.steps(None, api::DEFAULT_STEPS).await?;
+            print!("{}", client::render_steps(&steps, client::now_unix()));
+            Ok(())
+        }
+        Cmd::Logs { issue: Some(issue) } => {
+            let steps = client.steps(Some(issue), 200).await?;
+            let Some(path) = steps.iter().find_map(|step| step.transcript.as_deref()) else {
+                bail!("issue #{issue} has no session transcript yet");
+            };
+            let text = client.text(path).await?;
+            println!("{path}\n");
+            print!("{}", client::render_transcript(&text));
+            Ok(())
         }
     }
 }
