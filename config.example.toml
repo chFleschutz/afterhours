@@ -8,6 +8,13 @@ port = 7400
 # GitHub repository the driver works on, as owner/name.
 repo = "owner/aegis-engine"
 
+# GitHub login of the owner: only their issues are picked, and a comment from anyone else
+# is flagged. Leave it out to use the `gh` login (`gh api user`).
+# owner = "your-github-login"
+
+# How often the driver reads the launched milestone from GitHub, in seconds.
+poll_seconds = 120
+
 # Added with the features that read them:
 # path            = "C:/Workspace/repos/aegis-engine"
 # skill           = "/implement {issue} auto"

@@ -64,6 +64,10 @@
 {#snippet issueLine(issue: IssueRef)}
   <a href={issue.url} target="_blank" rel="noreferrer">#{issue.number}</a>
   {issue.title}
+  {#if issue.pr}
+    <a class="pr" href={issue.pr.url} target="_blank" rel="noreferrer">PR #{issue.pr.number}</a>
+  {/if}
+  {#if issue.note}<span class="note">{issue.note}</span>{/if}
 {/snippet}
 
 <main>
@@ -75,7 +79,13 @@
   {#if dash}
     <p class="summary">
       Milestone <strong>{dash.milestone ?? 'none'}</strong> · {dash.run_state.replace('_', ' ')}
+      {#if dash.synced_at !== null}
+        · read from GitHub {minutesSince(dash.synced_at)} min ago
+      {/if}
     </p>
+    {#if dash.github_error}
+      <p class="error" role="alert">GitHub read failed: {dash.github_error}</p>
+    {/if}
 
     <section class="controls">
       {#if canStart}
@@ -93,7 +103,7 @@
 
     <section class="group needs-you">
       <h2>Needs you <span class="count">{dash.needs_you.length}</span></h2>
-      {#each dash.needs_you as item (item.issue.number)}
+      {#each dash.needs_you as item (`${item.issue.number}:${item.reason}`)}
         <p>{@render issueLine(item.issue)} <span class="note">{item.reason}</span></p>
       {:else}
         <p class="empty">Nothing waiting for you.</p>
@@ -207,5 +217,8 @@
   }
   .note::before {
     content: '· ';
+  }
+  .pr {
+    margin-left: 4px;
   }
 </style>

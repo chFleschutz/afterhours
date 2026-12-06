@@ -88,10 +88,17 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
     };
     let milestone = state.milestone.as_deref().unwrap_or("none");
     let _ = writeln!(out, "Milestone: {milestone} ({run_state})");
+    if let Some(error) = &state.github_error {
+        let _ = writeln!(out, "GitHub read failed: {error}");
+    }
+    if let Some(synced_at) = state.synced_at {
+        let minutes = now.saturating_sub(synced_at) / 60;
+        let _ = writeln!(out, "Read from GitHub {minutes} min ago");
+    }
 
     let _ = writeln!(out, "\nNeeds you ({})", state.needs_you.len());
     for item in &state.needs_you {
-        let _ = writeln!(out, "  {} - {}", issue_line(&item.issue), item.reason);
+        let _ = writeln!(out, "  {}", issue_line(&item.issue, Some(&item.reason)));
     }
 
     let _ = writeln!(out, "\nRunning now");
@@ -103,11 +110,8 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
                 Step::Ci => "CI",
             };
             let minutes = now.saturating_sub(running.step_started_at) / 60;
-            let _ = writeln!(
-                out,
-                "  {} - {step}, {minutes} min",
-                issue_line(&running.issue)
-            );
+            let detail = format!("{step}, {minutes} min");
+            let _ = writeln!(out, "  {}", issue_line(&running.issue, Some(&detail)));
         }
         None => {
             let _ = writeln!(out, "  nothing");
@@ -122,27 +126,38 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
     ] {
         let _ = writeln!(out, "\n{name} ({})", issues.len());
         for issue in issues {
-            let _ = writeln!(out, "  {}", issue_line(issue));
+            let _ = writeln!(out, "  {}", issue_line(issue, None));
         }
     }
     out
 }
 
-fn issue_line(issue: &IssueRef) -> String {
-    format!("#{} {}", issue.number, issue.title)
+/// One issue: number, title, its PR, note and `detail`, then its link (the PR's when there
+/// is one), so the terminal can open it.
+fn issue_line(issue: &IssueRef, detail: Option<&str>) -> String {
+    let mut line = format!("#{} {}", issue.number, issue.title);
+    if let Some(pr) = &issue.pr {
+        let _ = write!(line, " - PR #{}", pr.number);
+    }
+    for text in issue.note.as_deref().into_iter().chain(detail) {
+        let _ = write!(line, " - {text}");
+    }
+    let url = issue.pr.as_ref().map_or(&issue.url, |pr| &pr.url);
+    let _ = write!(line, "  {url}");
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{NeedsYouItem, RunningIssue};
+    use crate::model::{NeedsYouItem, PrLink, RunningIssue};
 
     fn issue(number: u64, title: &str) -> IssueRef {
-        IssueRef {
+        IssueRef::new(
             number,
-            title: title.to_owned(),
-            url: format!("https://github.com/o/r/issues/{number}"),
-        }
+            title,
+            format!("https://github.com/o/r/issues/{number}"),
+        )
     }
 
     #[test]
@@ -164,9 +179,15 @@ mod tests {
         };
         let text = render_status(&state, 1_000 + 4 * 60);
         assert!(text.starts_with("Milestone: M1 (running)\n"));
-        assert!(text.contains("  #3 Fix the build - question asked\n"));
-        assert!(text.contains("  #5 Add the picker - review, 4 min\n"));
-        assert!(text.contains("Ready next (1)\n  #6 Add the store\n"));
+        assert!(
+            text.contains("  #3 Fix the build - question asked  https://github.com/o/r/issues/3\n")
+        );
+        assert!(
+            text.contains("  #5 Add the picker - review, 4 min  https://github.com/o/r/issues/5\n")
+        );
+        assert!(
+            text.contains("Ready next (1)\n  #6 Add the store  https://github.com/o/r/issues/6\n")
+        );
         let order = [
             "Needs you",
             "Running now",
@@ -177,6 +198,34 @@ mod tests {
         ];
         let positions: Vec<usize> = order.iter().map(|name| text.find(name).unwrap()).collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn status_shows_prs_notes_and_the_github_read() {
+        let state = DashboardState {
+            milestone: Some("M1".to_owned()),
+            waiting_for_merge: vec![IssueRef {
+                pr: Some(PrLink {
+                    number: 9,
+                    url: "https://github.com/o/r/pull/9".to_owned(),
+                }),
+                ..issue(2, "Add the reader")
+            }],
+            blocked: vec![IssueRef {
+                note: Some("blocked by #2".to_owned()),
+                ..issue(5, "Run issues")
+            }],
+            synced_at: Some(100),
+            github_error: Some("GitHub answered 502".to_owned()),
+            ..DashboardState::default()
+        };
+        let text = render_status(&state, 100 + 3 * 60);
+        assert!(text.contains("GitHub read failed: GitHub answered 502\n"));
+        assert!(text.contains("Read from GitHub 3 min ago\n"));
+        assert!(text.contains("  #2 Add the reader - PR #9  https://github.com/o/r/pull/9\n"));
+        assert!(
+            text.contains("  #5 Run issues - blocked by #2  https://github.com/o/r/issues/5\n")
+        );
     }
 
     #[test]
