@@ -130,7 +130,7 @@ impl KillSignal {
     }
 
     /// Resolves once a kill is requested; never when the switch is gone.
-    async fn requested(&mut self) {
+    pub async fn requested(&mut self) {
         if let Some(signal) = &mut self.0
             && signal.wait_for(|kill| *kill).await.is_ok()
         {
@@ -219,6 +219,38 @@ fn find_on_path(path: Option<OsString>) -> Option<PathBuf> {
     env::split_paths(&path?)
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| candidate.is_file())
+}
+
+/// How a plain command run by [`run_command`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandEnd {
+    /// It exited; `stderr` is the tail of what it wrote there.
+    Exited {
+        code: Option<i32>,
+        stderr: String,
+    },
+    TimedOut,
+    Killed,
+}
+
+/// Runs a command that is not a session (a worktree's setup) the way sessions run: in its
+/// own Job Object, ended with its whole process tree on the timeout or a kill. Its stdout is
+/// appended to `log`.
+pub async fn run_command(
+    command: Command,
+    log: &Path,
+    timeout: Duration,
+    kill: KillSignal,
+) -> anyhow::Result<CommandEnd> {
+    let session = run_process(command, None, log, timeout, kill).await?;
+    Ok(match session.end {
+        ProcessEnd::Exited(code) => CommandEnd::Exited {
+            code,
+            stderr: session.stderr,
+        },
+        ProcessEnd::TimedOut => CommandEnd::TimedOut,
+        ProcessEnd::Killed => CommandEnd::Killed,
+    })
 }
 
 /// How the process ended, before its output is read.
@@ -692,17 +724,34 @@ pub mod fake {
         pub transcript: PathBuf,
     }
 
-    /// Answers each call with the next scripted outcome, and records the calls.
+    /// What the session does to the world (GitHub, mostly) before it ends.
+    pub type Effect = Box<dyn FnOnce() + Send>;
+
+    /// One scripted answer.
+    pub enum Script {
+        /// End with this outcome.
+        Outcome(Outcome),
+        /// Run the effect, then end with the outcome.
+        Then(Outcome, Effect),
+        /// Run until the kill signal fires, then end as killed with this session id.
+        UntilKilled { session_id: String },
+    }
+
+    /// Answers each call with the next scripted answer, and records the calls.
     #[derive(Default)]
     pub struct FakeRunner {
-        outcomes: Mutex<VecDeque<Outcome>>,
+        scripts: Mutex<VecDeque<Script>>,
         calls: Mutex<Vec<Call>>,
     }
 
     impl FakeRunner {
         pub fn new(outcomes: impl IntoIterator<Item = Outcome>) -> Self {
+            Self::scripted(outcomes.into_iter().map(Script::Outcome))
+        }
+
+        pub fn scripted(scripts: impl IntoIterator<Item = Script>) -> Self {
             Self {
-                outcomes: Mutex::new(outcomes.into_iter().collect()),
+                scripts: Mutex::new(scripts.into_iter().collect()),
                 calls: Mutex::default(),
             }
         }
@@ -711,28 +760,40 @@ pub mod fake {
             self.calls.lock().unwrap().clone()
         }
 
-        fn answer(&self, resume: Option<&str>, spec: RunSpec) -> anyhow::Result<Outcome> {
+        async fn answer(&self, resume: Option<&str>, spec: RunSpec) -> anyhow::Result<Outcome> {
             self.calls.lock().unwrap().push(Call {
                 resume: resume.map(str::to_owned),
                 cwd: spec.cwd,
                 prompt: spec.prompt,
                 transcript: spec.transcript,
             });
-            self.outcomes
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or_else(|| anyhow!("the fake runner has no scripted outcome left"))
+            let script = self.scripts.lock().unwrap().pop_front();
+            match script {
+                None => Err(anyhow!("the fake runner has no scripted outcome left")),
+                Some(Script::Outcome(outcome)) => Ok(outcome),
+                Some(Script::Then(outcome, effect)) => {
+                    effect();
+                    Ok(outcome)
+                }
+                Some(Script::UntilKilled { session_id }) => {
+                    let mut kill = spec.kill;
+                    kill.requested().await;
+                    Ok(Outcome {
+                        session_id: Some(session_id),
+                        end: End::Killed,
+                    })
+                }
+            }
         }
     }
 
     impl Runner for FakeRunner {
         async fn run(&self, spec: RunSpec) -> anyhow::Result<Outcome> {
-            self.answer(None, spec)
+            self.answer(None, spec).await
         }
 
         async fn resume(&self, session_id: &str, spec: RunSpec) -> anyhow::Result<Outcome> {
-            self.answer(Some(session_id), spec)
+            self.answer(Some(session_id), spec).await
         }
     }
 }

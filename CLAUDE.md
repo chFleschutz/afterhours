@@ -28,12 +28,13 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 |---|---|
 | `src/main.rs` | CLI: `serve`, `status`, `start`, `pause`, `stop`, `logs` |
 | `src/model.rs` | Types shared with the dashboard; exported to TypeScript by ts-rs |
-| `src/pipeline.rs` | Driver task and GitHub poller; `apply` / `apply_read` are the pure state transitions |
+| `src/pipeline.rs` | Driver task, GitHub poller and the worker that takes each issue through worktree, implement, review and CI; `apply` / `apply_read` / `apply_event`, `implement_outcome` and `ci_next` are the pure rules |
 | `src/api.rs` | HTTP routes, SSE stream, embedded dashboard files |
 | `src/client.rs` | CLI's API client and the terminal status view |
 | `src/config.rs` | `config.toml` (see `config.example.toml`) |
-| `src/github.rs` | GitHub reads behind the `Github` trait (GraphQL, fake for tests); the driver's own writes (planned) |
-| `src/picker.rs` | Pure ready rule, pick order and the dashboard groups GitHub decides |
+| `src/github.rs` | GitHub reads and the driver's own writes (the `needs-design` label) behind the `Github` trait (GraphQL and REST, fake for tests) |
+| `src/picker.rs` | Pure ready rule, pick order, stacking on a waiting PR and the dashboard groups GitHub decides |
+| `src/worktree.rs` | Branch names, `<checkout>.worktrees/` paths, `git worktree add` and the setup command behind the `Workspace` trait (fake for tests) |
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait (fake for tests): transcripts, Job Object timeouts and kills, resume; recorded streams in `tests/fixtures/stream-json/` |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
 | `src/notify.rs` | ntfy pushes (planned) |

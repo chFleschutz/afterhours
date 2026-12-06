@@ -1,9 +1,10 @@
 //! GitHub access: the milestone's issues, "Blocked by" relations, labels, linked PRs and CI
-//! status. The driver's own writes (merge, update branch) come later.
+//! status, and the driver's own writes: the `needs-design` label of its safety net. Merging
+//! and updating a branch come with the merge gate.
 //!
 //! The pipeline depends on the [`Github`] trait only. [`GraphqlGithub`] is the real
-//! implementation: one paginated GraphQL query per poll, with the token from
-//! `gh auth token`. Tests use [`fake::FakeGithub`] and never call the network.
+//! implementation: one paginated GraphQL query per poll and REST for writes, with the token
+//! from `gh auth token`. Tests use [`fake::FakeGithub`] and never call the network.
 //! Design doc: "Picking issues", "Stack and structure" (GitHub row).
 
 use std::collections::HashMap;
@@ -22,6 +23,8 @@ pub struct Issue {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// The issue's text; its `Branch` line names the branch (see `ISSUE-FORMAT.md`).
+    pub body: String,
     pub open: bool,
     /// Title of the issue's milestone.
     pub milestone: Option<String>,
@@ -29,8 +32,11 @@ pub struct Issue {
     pub author: Option<String>,
     pub assignees: Vec<String>,
     pub labels: Vec<String>,
-    /// Logins of the comments' authors, oldest first (`ghost` for deleted accounts).
+    /// Logins of the comments' authors, oldest first (`ghost` for deleted accounts); the
+    /// last 100 at most.
     pub comment_authors: Vec<String>,
+    /// How many comments the issue has, all of them.
+    pub comment_count: u32,
     /// GitHub's native "Blocked by" relations of this issue.
     pub blocked_by: Vec<Relation>,
     /// The issues this one blocks (the other side of their "Blocked by").
@@ -63,6 +69,8 @@ pub struct PullRequest {
     pub draft: bool,
     pub head_branch: String,
     pub head_commit: String,
+    /// The branch the PR merges into.
+    pub base_branch: String,
     /// CI on the head commit.
     pub ci: CiStatus,
     pub resolved_threads: u32,
@@ -100,13 +108,17 @@ pub enum MergeState {
     Unknown,
 }
 
-/// The reads the pipeline needs from GitHub.
+/// What the pipeline reads from and writes to GitHub.
 pub trait Github: Send + Sync + 'static {
     /// All issues of the milestone with this title, open and closed.
     fn milestone_issues(
         &self,
         milestone: &str,
     ) -> impl Future<Output = anyhow::Result<Vec<Issue>>> + Send;
+
+    /// Adds a label to an issue; a label it already has is fine.
+    fn add_label(&self, issue: u64, label: &str)
+    -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// The login `gh` is signed in as: the default owner.
@@ -139,6 +151,7 @@ async fn gh(args: &[&str]) -> anyhow::Result<String> {
 }
 
 const GRAPHQL_URL: &str = "https://api.github.com/graphql";
+const REST_URL: &str = "https://api.github.com";
 
 /// The real [`Github`]: GraphQL over `reqwest`, token from `gh auth token`.
 pub struct GraphqlGithub {
@@ -168,21 +181,33 @@ impl GraphqlGithub {
         })
     }
 
-    /// Runs one GraphQL query. On a 401 it reads the token again and retries once.
+    /// Runs one GraphQL query.
     async fn query<T: serde::de::DeserializeOwned>(
         &self,
         query: &str,
         variables: serde_json::Value,
     ) -> anyhow::Result<T> {
         let body = json!({ "query": query, "variables": variables });
+        let response = self.post(GRAPHQL_URL, &body).await?;
+        let reply: GraphqlReply<T> = response.json().await?;
+        if let Some(error) = reply.errors.first() {
+            bail!("GitHub GraphQL error: {}", error.message);
+        }
+        reply.data.ok_or_else(|| anyhow!("GitHub returned no data"))
+    }
+
+    /// Posts `body` as JSON. On a 401 it reads the token again and retries once; any other
+    /// answer but a success is an error.
+    async fn post(&self, url: &str, body: &serde_json::Value) -> anyhow::Result<reqwest::Response> {
         let mut retried = false;
         loop {
             let token = self.token.lock().await.clone();
             let response = self
                 .http
-                .post(GRAPHQL_URL)
+                .post(url)
                 .bearer_auth(&token)
-                .json(&body)
+                .header("accept", "application/vnd.github+json")
+                .json(body)
                 .send()
                 .await
                 .context("cannot reach GitHub")?;
@@ -196,11 +221,7 @@ impl GraphqlGithub {
                 let text = response.text().await.unwrap_or_default();
                 bail!("GitHub answered {status}: {text}");
             }
-            let reply: GraphqlReply<T> = response.json().await?;
-            if let Some(error) = reply.errors.first() {
-                bail!("GitHub GraphQL error: {}", error.message);
-            }
-            return reply.data.ok_or_else(|| anyhow!("GitHub returned no data"));
+            return Ok(response);
         }
     }
 
@@ -276,6 +297,17 @@ impl Github for GraphqlGithub {
             after = page.page_info.end_cursor;
         }
     }
+
+    async fn add_label(&self, issue: u64, label: &str) -> anyhow::Result<()> {
+        let url = format!(
+            "{REST_URL}/repos/{}/{}/issues/{issue}/labels",
+            self.owner, self.name
+        );
+        self.post(&url, &json!({ "labels": [label] }))
+            .await
+            .with_context(|| format!("cannot add the label {label:?} to #{issue}"))?;
+        Ok(())
+    }
 }
 
 const MILESTONES_QUERY: &str = r"
@@ -295,16 +327,16 @@ query($owner: String!, $name: String!, $milestone: Int!, $after: String) {
       issues(first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          number title url state
+          number title url state body
           author { login }
           assignees(first: 10) { nodes { login } }
           labels(first: 50) { nodes { name } }
-          comments(last: 100) { nodes { author { login } } }
+          comments(last: 100) { totalCount nodes { author { login } } }
           blockedBy(first: 50) { nodes { number state } }
           blocking(first: 50) { nodes { number state } }
           closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
             nodes {
-              number url state isDraft headRefName headRefOid mergeStateStatus
+              number url state isDraft headRefName headRefOid baseRefName mergeStateStatus
               reviewThreads(first: 100) { nodes { isResolved } }
               commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
             }
@@ -394,6 +426,13 @@ struct Comment {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Comments {
+    total_count: u32,
+    nodes: Vec<Comment>,
+}
+
+#[derive(Deserialize)]
 struct RelationNode {
     number: u64,
     state: String,
@@ -415,10 +454,12 @@ struct IssueNode {
     title: String,
     url: String,
     state: String,
+    #[serde(default)]
+    body: String,
     author: Option<Actor>,
     assignees: Nodes<Actor>,
     labels: Option<Nodes<Label>>,
-    comments: Nodes<Comment>,
+    comments: Comments,
     blocked_by: Nodes<RelationNode>,
     blocking: Nodes<RelationNode>,
     closed_by_pull_requests_references: Option<Nodes<PullRequestNode>>,
@@ -430,6 +471,7 @@ impl IssueNode {
             number: self.number,
             title: self.title,
             url: self.url,
+            body: self.body,
             open: self.state == "OPEN",
             milestone: Some(milestone.to_owned()),
             author: self.author.map(|actor| actor.login),
@@ -448,6 +490,7 @@ impl IssueNode {
                         .map_or_else(|| "ghost".to_owned(), |a| a.login)
                 })
                 .collect(),
+            comment_count: self.comments.total_count,
             blocked_by: self.blocked_by.nodes.into_iter().map(Into::into).collect(),
             blocking: self.blocking.nodes.into_iter().map(Into::into).collect(),
             pull_requests: self
@@ -467,6 +510,7 @@ struct PullRequestNode {
     is_draft: bool,
     head_ref_name: String,
     head_ref_oid: String,
+    base_ref_name: String,
     merge_state_status: String,
     review_threads: Nodes<ReviewThread>,
     commits: Nodes<CommitNode>,
@@ -520,6 +564,7 @@ impl From<PullRequestNode> for PullRequest {
             draft: node.is_draft,
             head_branch: node.head_ref_name,
             head_commit: node.head_ref_oid,
+            base_branch: node.base_ref_name,
             ci: match rollup.as_ref().map(|rollup| rollup.state.as_str()) {
                 None => CiStatus::None,
                 Some("SUCCESS") => CiStatus::Success,
@@ -548,9 +593,11 @@ pub mod fake {
     use super::*;
 
     /// Serves the issues set per milestone; an unknown milestone is an error, like GitHub's.
+    /// Labels added go onto the issue and into [`FakeGithub::labels_added`].
     #[derive(Default)]
     pub struct FakeGithub {
         milestones: Mutex<HashMap<String, Vec<Issue>>>,
+        labels_added: Mutex<Vec<(u64, String)>>,
     }
 
     impl FakeGithub {
@@ -566,6 +613,22 @@ pub mod fake {
                 .unwrap()
                 .insert(milestone.to_owned(), issues);
         }
+
+        /// Changes issue `number` wherever it is, as GitHub would after a session's work.
+        pub fn edit(&self, number: u64, change: impl FnOnce(&mut Issue)) {
+            let mut milestones = self.milestones.lock().unwrap();
+            let issue = milestones
+                .values_mut()
+                .flat_map(|issues| issues.iter_mut())
+                .find(|issue| issue.number == number)
+                .unwrap_or_else(|| panic!("the fake has no issue #{number}"));
+            change(issue);
+        }
+
+        /// The labels the driver added, in order.
+        pub fn labels_added(&self) -> Vec<(u64, String)> {
+            self.labels_added.lock().unwrap().clone()
+        }
     }
 
     impl Github for FakeGithub {
@@ -577,6 +640,19 @@ pub mod fake {
                 .cloned()
                 .ok_or_else(|| anyhow!("no milestone titled {milestone:?}"))
         }
+
+        async fn add_label(&self, issue: u64, label: &str) -> anyhow::Result<()> {
+            self.labels_added
+                .lock()
+                .unwrap()
+                .push((issue, label.to_owned()));
+            self.edit(issue, |issue| {
+                if !issue.has_label(label) {
+                    issue.labels.push(label.to_owned());
+                }
+            });
+            Ok(())
+        }
     }
 
     /// An open, unassigned issue by `owner` in milestone `M1`, without labels, comments,
@@ -586,12 +662,14 @@ pub mod fake {
             number,
             title: format!("Issue {number}"),
             url: format!("https://github.com/o/r/issues/{number}"),
+            body: String::new(),
             open: true,
             milestone: Some("M1".to_owned()),
             author: Some(owner.to_owned()),
             assignees: Vec::new(),
             labels: Vec::new(),
             comment_authors: Vec::new(),
+            comment_count: 0,
             blocked_by: Vec::new(),
             blocking: Vec::new(),
             pull_requests: Vec::new(),
@@ -607,6 +685,7 @@ pub mod fake {
             draft: false,
             head_branch: format!("issue/{number}"),
             head_commit: "abc123".to_owned(),
+            base_branch: "main".to_owned(),
             ci: CiStatus::Success,
             resolved_threads: 0,
             unresolved_threads: 0,
@@ -626,15 +705,17 @@ mod tests {
       "nodes":[{
         "number":5,"title":"Take each issue through the steps",
         "url":"https://github.com/o/r/issues/5","state":"OPEN",
+        "body":"Branch `feat/issue-steps` · size L",
         "author":{"login":"owner"},
         "assignees":{"nodes":[{"login":"owner"}]},
         "labels":{"nodes":[{"name":"auto-merge"}]},
-        "comments":{"nodes":[{"author":{"login":"alice"}},{"author":null}]},
+        "comments":{"totalCount":102,"nodes":[{"author":{"login":"alice"}},{"author":null}]},
         "blockedBy":{"nodes":[{"number":1,"state":"OPEN"},{"number":2,"state":"CLOSED"}]},
         "blocking":{"nodes":[{"number":6,"state":"OPEN"}]},
         "closedByPullRequestsReferences":{"nodes":[{
           "number":9,"url":"https://github.com/o/r/pull/9","state":"OPEN","isDraft":false,
-          "headRefName":"issue/5-steps","headRefOid":"deadbeef","mergeStateStatus":"BEHIND",
+          "headRefName":"issue/5-steps","headRefOid":"deadbeef","baseRefName":"main",
+          "mergeStateStatus":"BEHIND",
           "reviewThreads":{"nodes":[{"isResolved":true},{"isResolved":false}]},
           "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"ERROR"}}}]}
         }]}
@@ -662,6 +743,8 @@ mod tests {
         assert_eq!(issue.assignees, ["owner"]);
         assert!(issue.has_label("Auto-Merge"));
         assert_eq!(issue.comment_authors, ["alice", "ghost"]);
+        assert_eq!(issue.comment_count, 102);
+        assert!(issue.body.starts_with("Branch `feat/issue-steps`"));
         assert_eq!(
             issue.blocked_by,
             [
@@ -682,6 +765,7 @@ mod tests {
         assert_eq!(pr.state, PrState::Open);
         assert_eq!(pr.head_branch, "issue/5-steps");
         assert_eq!(pr.head_commit, "deadbeef");
+        assert_eq!(pr.base_branch, "main");
         assert_eq!(pr.ci, CiStatus::Failure);
         assert_eq!((pr.resolved_threads, pr.unresolved_threads), (1, 1));
         assert_eq!(pr.merge_state, MergeState::Behind);
@@ -700,5 +784,16 @@ mod tests {
         let github = FakeGithub::with("M1", vec![issue(1, "owner")]);
         assert_eq!(github.milestone_issues("M1").await.unwrap().len(), 1);
         assert!(github.milestone_issues("M2").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_fake_adds_a_label_once_and_records_it() {
+        use fake::{FakeGithub, issue};
+        let github = FakeGithub::with("M1", vec![issue(1, "owner")]);
+        github.add_label(1, "needs-design").await.unwrap();
+        github.add_label(1, "needs-design").await.unwrap();
+        let issues = github.milestone_issues("M1").await.unwrap();
+        assert_eq!(issues[0].labels, ["needs-design"]);
+        assert_eq!(github.labels_added().len(), 2);
     }
 }

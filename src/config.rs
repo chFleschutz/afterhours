@@ -52,7 +52,17 @@ pub struct ProjectConfig {
     pub step_timeout_minutes: u64,
     /// The `claude` executable. When unset, the first `claude.exe` or `claude.cmd` on `PATH`.
     pub claude: Option<PathBuf>,
+    /// The project's main checkout. Issue worktrees go next to it, in `<path>.worktrees/`.
+    pub path: Option<PathBuf>,
+    /// The command that makes a new worktree ready to build, run through Git Bash in it
+    /// under the step timeout. When unset, a new worktree needs no setup.
+    pub setup: Option<String>,
+    /// Git Bash, which runs `setup`. When unset, [`DEFAULT_GIT_BASH`].
+    pub git_bash: Option<PathBuf>,
 }
+
+/// Where Git for Windows installs Git Bash.
+pub const DEFAULT_GIT_BASH: &str = "C:/Program Files/Git/bin/bash.exe";
 
 impl Default for ProjectConfig {
     fn default() -> Self {
@@ -62,6 +72,9 @@ impl Default for ProjectConfig {
             poll_seconds: 120,
             step_timeout_minutes: 120,
             claude: None,
+            path: None,
+            setup: None,
+            git_bash: None,
         }
     }
 }
@@ -69,6 +82,13 @@ impl Default for ProjectConfig {
 impl ProjectConfig {
     pub fn step_timeout(&self) -> Duration {
         Duration::from_secs(self.step_timeout_minutes.saturating_mul(60))
+    }
+
+    /// Git Bash: `git_bash` when set, else [`DEFAULT_GIT_BASH`].
+    pub fn git_bash(&self) -> PathBuf {
+        self.git_bash
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_GIT_BASH))
     }
 }
 
@@ -127,6 +147,29 @@ mod tests {
             Duration::from_secs(2 * 60 * 60)
         );
         assert_eq!(config.project.claude, None);
+        assert!(config.project.path.is_some());
+        assert_eq!(config.project.git_bash(), Path::new(DEFAULT_GIT_BASH));
+    }
+
+    #[test]
+    fn path_setup_and_git_bash_can_be_set() {
+        let config = Config::parse(
+            "[project]
+path = 'C:/Work Space/aegis-engine'
+setup = 'scripts/setup-worktree.sh'
+git_bash = 'D:/Git/bin/bash.exe'
+",
+        )
+        .unwrap();
+        assert_eq!(
+            config.project.path.as_deref(),
+            Some(Path::new("C:/Work Space/aegis-engine"))
+        );
+        assert_eq!(
+            config.project.setup.as_deref(),
+            Some("scripts/setup-worktree.sh")
+        );
+        assert_eq!(config.project.git_bash(), Path::new("D:/Git/bin/bash.exe"));
     }
 
     #[test]

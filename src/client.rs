@@ -110,7 +110,11 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
                 Step::Ci => "CI",
             };
             let minutes = now.saturating_sub(running.step_started_at) / 60;
-            let detail = format!("{step}, {minutes} min");
+            let mut detail = format!("{step}, {minutes} min");
+            if let Some(until) = running.waiting_for_limit_until {
+                let left = until.saturating_sub(now).div_ceil(60);
+                let _ = write!(detail, ", waiting for limit reset ({left} min)");
+            }
             let _ = writeln!(out, "  {}", issue_line(&running.issue, Some(&detail)));
         }
         None => {
@@ -173,6 +177,8 @@ mod tests {
                 issue: issue(5, "Add the picker"),
                 step: Step::Review,
                 step_started_at: 1_000,
+                transcript: None,
+                waiting_for_limit_until: None,
             }),
             ready_next: vec![issue(6, "Add the store")],
             ..DashboardState::default()
@@ -225,6 +231,25 @@ mod tests {
         assert!(text.contains("  #2 Add the reader - PR #9  https://github.com/o/r/pull/9\n"));
         assert!(
             text.contains("  #5 Run issues - blocked by #2  https://github.com/o/r/issues/5\n")
+        );
+    }
+
+    #[test]
+    fn status_shows_a_wait_for_the_usage_limit() {
+        let state = DashboardState {
+            running: Some(RunningIssue {
+                issue: issue(5, "Add the picker"),
+                step: Step::Implement,
+                step_started_at: 0,
+                transcript: Some("/api/transcripts/5/implement-1.jsonl".to_owned()),
+                waiting_for_limit_until: Some(600 + 20 * 60),
+            }),
+            ..DashboardState::default()
+        };
+        let text = render_status(&state, 600);
+        assert!(
+            text.contains("implement, 10 min, waiting for limit reset (20 min)"),
+            "{text}"
         );
     }
 

@@ -9,4 +9,13 @@ export type RunningIssue = { issue: IssueRef, step: Step,
 /**
  * When the current step started, in Unix seconds.
  */
-step_started_at: number, };
+step_started_at: number, 
+/**
+ * The API path of the step's session transcript, once a session runs.
+ */
+transcript: string | null, 
+/**
+ * Set while the step waits for the Claude usage limit to reset: when it resets, in
+ * Unix seconds.
+ */
+waiting_for_limit_until: number | null, };

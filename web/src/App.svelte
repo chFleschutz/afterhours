@@ -59,6 +59,10 @@
   function minutesSince(unixSeconds: number): number {
     return Math.max(0, Math.floor((now / 1000 - unixSeconds) / 60));
   }
+
+  function minutesUntil(unixSeconds: number): number {
+    return Math.max(0, Math.ceil((unixSeconds - now / 1000) / 60));
+  }
 </script>
 
 {#snippet issueLine(issue: IssueRef)}
@@ -116,6 +120,12 @@
         <p>
           {@render issueLine(dash.running.issue)}
           <span class="note">{dash.running.step} · {minutesSince(dash.running.step_started_at)} min</span>
+          {#if dash.running.waiting_for_limit_until !== null}
+            <span class="note">waiting for limit reset ({minutesUntil(dash.running.waiting_for_limit_until)} min)</span>
+          {/if}
+          {#if dash.running.transcript}
+            <a class="pr" href={dash.running.transcript} target="_blank" rel="noreferrer">transcript</a>
+          {/if}
         </p>
       {:else}
         <p class="empty">Nothing running.</p>

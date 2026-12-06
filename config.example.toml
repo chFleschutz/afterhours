@@ -26,7 +26,17 @@ step_timeout_minutes = 120
 # The claude executable. Leave it out to use the first claude.exe or claude.cmd on PATH.
 # claude = "C:/Users/me/.local/bin/claude.exe"
 
+# The project's main checkout. Each issue gets a worktree next to it, in
+# <path>.worktrees/<branch with / as ->, branched from origin/main (or from the waiting PR's
+# branch when the issue is stacked on it).
+path = "C:/Workspace/repos/aegis-engine"
+
+# The command that makes a new worktree ready to build, run through Git Bash inside it under
+# the step timeout. Leave it out when a fresh worktree needs nothing.
+# setup = "scripts/setup-worktree.sh"
+
+# Git Bash, which runs `setup`. Leave it out for C:/Program Files/Git/bin/bash.exe.
+# git_bash = "C:/Program Files/Git/bin/bash.exe"
+
 # Added with the features that read them:
-# path            = "C:/Workspace/repos/aegis-engine"
-# git_bash        = "C:/Program Files/Git/bin/bash.exe"
 # ntfy_url        = "https://ntfy.sh/<long-random-topic>"
