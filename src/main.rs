@@ -7,7 +7,7 @@ use afterhours::client::{self, Client};
 use afterhours::config::Config;
 use afterhours::github::{self, GraphqlGithub};
 use afterhours::store::Store;
-use afterhours::{api, pipeline};
+use afterhours::{api, pipeline, plugin};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -86,6 +86,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         tokio::task::spawn_blocking(move || Store::open_data_dir(&data_dir)).await??
     };
     tracing::info!("run log in {}", data_dir.display());
+    let plugin_dir = plugin::install(&data_dir)?;
+    tracing::info!("skills in {}", plugin_dir.display());
     let github = GraphqlGithub::connect(&config.project.repo).await?;
     let poll = pipeline::PollConfig {
         owner: owner.clone(),

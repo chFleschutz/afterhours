@@ -37,6 +37,8 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait (fake for tests): transcripts, Job Object timeouts and kills, resume; recorded streams in `tests/fixtures/stream-json/` |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
 | `src/notify.rs` | ntfy pushes (planned) |
+| `src/plugin.rs` | Embeds `plugin/` in release builds and writes it to `<data_dir>/plugin/<version>/`; debug builds use the source folder |
+| `plugin/` | The Claude Code plugin every session loads with `--plugin-dir`: the `implement`, `review` and `fix-ci` skills (`/afterhours:<skill>`) and `skills/implement/ISSUE-FORMAT.md`, the issue body they expect |
 
 ## Conventions
 
@@ -52,6 +54,8 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 - Svelte 5 runes only (`$state`, `$derived`, `$effect`, `$props`, snippets, `onclick=`).
   The compiler runs in runes mode, so `export let`, `$:` and `on:click` fail to build.
 - Add a dependency only when a feature needs it, with `cargo add` / `npm install -D`.
+- The skills in `plugin/` are project-neutral: a target project's own `CLAUDE.md` / `AGENTS.md`
+  says how to build and test it. No skill merges a PR (`gh pr merge`) or renames the branch.
 - Windows first: process trees are killed through Job Objects, worktree scripts run through
   the configured Git Bash, paths may contain spaces.
 - Config fields are added with the feature that reads them, in `config.rs` and

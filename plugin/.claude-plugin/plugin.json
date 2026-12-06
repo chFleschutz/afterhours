@@ -1,0 +1,5 @@
+{
+  "name": "afterhours",
+  "version": "0.1.0",
+  "description": "The skills afterhours runs in its unattended claude sessions: implement an issue, review its PR, fix its CI."
+}
