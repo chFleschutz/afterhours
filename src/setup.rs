@@ -107,7 +107,7 @@ pub fn this_task(config: &Path) -> anyhow::Result<TaskSpec> {
         .with_context(|| format!("cannot resolve {}", config.display()))?;
     if !config.is_file() {
         bail!(
-            "no config file at {}: `serve` needs one (see config.example.toml)",
+            "no config file at {}: run `afterhours init` in the project's checkout first",
             config.display()
         );
     }

@@ -1,4 +1,6 @@
-# Copy to config.toml (not committed) and fill in.
+# Every setting. `afterhours init`, run inside a project's checkout, writes the config file
+# with repo and path filled in, at %LOCALAPPDATA%\afterhours\config.toml where every command
+# finds it; `--config <file>` names another one.
 
 # Where the daemon keeps its run log (afterhours.db) and session transcripts (transcripts/).
 # Leave it out for the default, %LOCALAPPDATA%\afterhours.

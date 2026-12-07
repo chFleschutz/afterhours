@@ -16,6 +16,7 @@ The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6q
 | Rust tests (also regenerates `web/src/lib/types`) | `cargo test` |
 | Run the daemon | `cargo run -- serve` (dashboard at http://127.0.0.1:7400) |
 | CLI against a running daemon | `cargo run -- status`, `start <milestone>`, `pause`, `stop`, `logs [issue]` |
+| Point afterhours at a project (run in its checkout) | `afterhours init [--force]` |
 | Set up the PC and a project | `afterhours install` / `uninstall` (logon task), `afterhours labels` |
 | Dashboard dev server (forwards `/api` to the daemon) | `cd web && npm run dev` |
 | Dashboard type check / build | `cd web && npm run check` / `npm run build` |
@@ -27,13 +28,14 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 
 | Module | Job |
 |---|---|
-| `src/main.rs` | CLI: `serve`, `status`, `start`, `pause`, `stop`, `logs`, `install`, `uninstall`, `labels` |
+| `src/main.rs` | CLI: `init`, `serve`, `status`, `start`, `pause`, `stop`, `logs`, `install`, `uninstall`, `labels` |
+| `src/init.rs` | `init`: repository from the `origin` remote (`github_repo`), the config file it writes (`render_config`), labels and the checks it reports |
 | `src/model.rs` | Types shared with the dashboard; exported to TypeScript by ts-rs |
 | `src/pipeline.rs` | Driver task, GitHub poller and the worker that takes each issue through worktree, implement, review, CI and merge or hand over, and between issues merges what the gate lets through and removes merged PRs' worktrees; `apply` / `apply_read` / `apply_event`, `implement_outcome`, `ci_next` and `merge_gate` are the pure rules |
 | `src/api.rs` | HTTP routes, SSE stream, embedded dashboard files |
 | `src/client.rs` | CLI's API client, the terminal status view and `logs`' step list and transcript text |
 | `src/setup.rs` | `install` / `uninstall`: the hidden Task Scheduler task that runs `serve` at logon (`task_xml`, `schtasks`); `labels`: the pipeline's labels a repository lacks |
-| `src/config.rs` | `config.toml` (see `config.example.toml`) |
+| `src/config.rs` | `config.toml` (see `config.example.toml`), by default at `%LOCALAPPDATA%\afterhours\config.toml` |
 | `src/github.rs` | GitHub reads and the driver's own writes (the `needs-design` label, update-branch, merge), and the repository labels `labels` creates behind the `Github` trait (GraphQL and REST, fake for tests) |
 | `src/picker.rs` | Pure ready rule, pick order, stacking on a waiting PR and the dashboard groups GitHub decides |
 | `src/worktree.rs` | Branch names, `<checkout>.worktrees/` paths, `git worktree add` and the setup command, and removal after the merge (refused on uncommitted or unpushed work) behind the `Workspace` trait (fake for tests) |

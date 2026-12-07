@@ -8,6 +8,7 @@ pub mod api;
 pub mod client;
 pub mod config;
 pub mod github;
+pub mod init;
 pub mod model;
 pub mod notify;
 pub mod picker;
