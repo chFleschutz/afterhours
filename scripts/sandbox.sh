@@ -6,10 +6,13 @@
 #       Creates the private repository (default <gh login>/afterhours-sandbox), pushes a tiny
 #       Python project with CI, creates the pipeline's labels and milestone "trial-1" with
 #       three issues, and writes a config of its own (data directory included) next to the
-#       default one, at %LOCALAPPDATA%/afterhours-sandbox/config.toml.
+#       default one, at %LOCALAPPDATA%/afterhours-sandbox/config.toml, with port 7401 so the
+#       sandbox daemon can run next to the usual one.
 #   scripts/sandbox.sh issues [owner/name]
 #       Creates the three issues again in an existing sandbox's milestone, for another trial.
-#   scripts/sandbox.sh break-main [checkout]
+#       Close the earlier trial's PRs and delete their branches and worktrees first: the issues
+#       name the same branches.
+#   scripts/sandbox.sh break-main [checkout]   (checkout default: C:/Workspace/repos/afterhours-sandbox)
 #       Pushes a commit to the sandbox's main that makes `tokens` return (word, offset) pairs.
 #       Run it while issue 1's PR is in review: the PR still merges cleanly, its CI turns red
 #       and the driver's fix-ci path runs.
@@ -245,9 +248,10 @@ create() {
   local dir; dir="$(config_dir)"
   mkdir -p "$dir"
   (cd "$checkout" && afterhours --config "$dir/config.toml" init --force)
-  # Its own run log and transcripts, apart from the default data directory.
+  # Its own run log, transcripts and port, apart from the usual daemon's.
   local data; data="$(cygpath -m "$dir" 2>/dev/null || echo "$dir")"
-  printf 'data_dir = "%s"\n\n%s\n' "$data" "$(cat "$dir/config.toml")" > "$dir/config.toml"
+  printf 'data_dir = "%s"\n\n%s\n\n[server]\nport = 7401\n' "$data" "$(cat "$dir/config.toml")" \
+    > "$dir/config.toml"
 
   gh api "repos/$repo/milestones" -f title="$MILESTONE" \
     -f description="afterhours trial: one merge, one question, one PR waiting for the owner" >/dev/null
@@ -272,7 +276,7 @@ create_issues() {
     -F issue_id="$id_one" >/dev/null
 
   echo
-  echo "Created $repo with $one, $two and $three (blocked by ${one##*/})."
+  echo "Created $one, $two and $three (blocked by ${one##*/}) in milestone $MILESTONE."
   echo "Config: $(config_dir)/config.toml"
 }
 
@@ -307,7 +311,6 @@ EOF
 
 case "${1:-}" in
   create) shift; create "$@" ;;
-  issues) shift; create_issues "${1:-$(default_repo)}" ;;
   issues) shift; create_issues "${1:-$(default_repo)}" ;;
   break-main) shift; break_main "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
