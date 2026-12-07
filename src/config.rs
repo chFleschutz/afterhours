@@ -1,5 +1,7 @@
 //! The config file (`config.toml`; see `config.example.toml`). Everything specific to the
 //! project the pipeline works on lives here, so the pipeline itself stays project-neutral.
+//! It sits in one place, `%LOCALAPPDATA%\afterhours\config.toml` ([`default_path`]), so every
+//! command works from any folder; `--config` names another. `afterhours init` writes it.
 //!
 //! Fields are added with the features that read them.
 
@@ -141,6 +143,24 @@ impl Config {
     }
 }
 
+/// The config file's name in the afterhours folder.
+pub const CONFIG_FILE: &str = "config.toml";
+
+/// Where the config file is when `--config` is not given:
+/// `%LOCALAPPDATA%\afterhours\config.toml`, next to the default data directory.
+pub fn default_path() -> anyhow::Result<PathBuf> {
+    resolve_default_path(env::var_os("LOCALAPPDATA"))
+}
+
+fn resolve_default_path(local_app_data: Option<OsString>) -> anyhow::Result<PathBuf> {
+    match local_app_data {
+        Some(base) if !base.is_empty() => {
+            Ok(PathBuf::from(base).join("afterhours").join(CONFIG_FILE))
+        }
+        _ => bail!("LOCALAPPDATA is not set: pass the config file with --config"),
+    }
+}
+
 fn resolve_data_dir(
     configured: Option<&Path>,
     local_app_data: Option<OsString>,
@@ -273,6 +293,15 @@ poll_seconds = 30
         let dir = resolve_data_dir(None, Some(base.into())).unwrap();
         assert_eq!(dir, Path::new(base).join("afterhours"));
         assert!(resolve_data_dir(None, None).is_err());
+    }
+
+    #[test]
+    fn the_config_file_defaults_to_the_afterhours_folder() {
+        let base = r"C:\Users\me\AppData\Local";
+        let path = resolve_default_path(Some(base.into())).unwrap();
+        assert_eq!(path, Path::new(base).join("afterhours").join("config.toml"));
+        assert!(resolve_default_path(None).is_err());
+        assert!(resolve_default_path(Some("".into())).is_err());
     }
 
     #[test]

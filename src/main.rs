@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use afterhours::client::{self, Client};
-use afterhours::config::Config;
+use afterhours::config::{self, Config};
 use afterhours::github::{self, GraphqlGithub};
 use afterhours::runner::ClaudeRunner;
 use afterhours::store::{self, Store};
 use afterhours::worktree::GitWorkspace;
-use afterhours::{api, notify, pipeline, plugin, setup};
+use afterhours::{api, init, notify, pipeline, plugin, setup};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -18,15 +18,25 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(name = "afterhours", version)]
 struct Cli {
-    /// Path to the config file.
-    #[arg(long, global = true, default_value = "config.toml")]
-    config: PathBuf,
+    /// Path to the config file. Default: %LOCALAPPDATA%\afterhours\config.toml.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Point afterhours at the project checked out here: write the config, create the
+    /// labels and check what sessions need.
+    Init {
+        /// A folder inside the project's checkout.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Replace an existing config file, which points at another project.
+        #[arg(long)]
+        force: bool,
+    },
     /// Run the daemon: the driver loop plus the API and dashboard on 127.0.0.1.
     Serve,
     /// Show the dashboard groups in the terminal.
@@ -51,9 +61,17 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
+    let config_path = match cli.config {
+        Some(path) => path,
+        None => config::default_path()?,
+    };
+    if let Cmd::Init { path, force } = &cli.command {
+        return init::run(path, &config_path, *force).await;
+    }
+    let config = Config::load(&config_path)?;
     let client = Client::new(config.api_base());
     match cli.command {
+        Cmd::Init { .. } => unreachable!("handled before the config is loaded"),
         Cmd::Serve => serve(config).await,
         Cmd::Status => {
             let state = client.state().await?;
@@ -64,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Pause => client.pause().await,
         Cmd::Stop => client.stop().await,
         Cmd::Install => {
-            let spec = setup::this_task(&cli.config)?;
+            let spec = setup::this_task(&config_path)?;
             setup::register_task(setup::TASK_NAME, &setup::task_xml(&spec))?;
             println!(
                 "Registered the Task Scheduler task {:?}: at {}'s logon it runs",
@@ -95,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Labels => {
             if config.project.repo.trim().is_empty() {
-                bail!("set `[project] repo` in the config file (see config.example.toml)");
+                bail!("no project set up: run `afterhours init` in the project's checkout");
             }
             let github = GraphqlGithub::connect(&config.project.repo).await?;
             let created = setup::create_labels(&github).await?;
@@ -132,7 +150,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .init();
 
     if config.project.repo.trim().is_empty() {
-        bail!("set `[project] repo` in the config file (see config.example.toml)");
+        bail!("no project set up: run `afterhours init` in the project's checkout");
     }
     let Some(checkout) = config.project.path.clone() else {
         bail!("set `[project] path` to the project's checkout (see config.example.toml)");
