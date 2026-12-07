@@ -7,6 +7,8 @@
 #       Python project with CI, creates the pipeline's labels and milestone "trial-1" with
 #       three issues, and writes a config of its own (data directory included) next to the
 #       default one, at %LOCALAPPDATA%/afterhours-sandbox/config.toml.
+#   scripts/sandbox.sh issues [owner/name]
+#       Creates the three issues again in an existing sandbox's milestone, for another trial.
 #   scripts/sandbox.sh break-main [checkout]
 #       Pushes a commit to the sandbox's main that makes `tokens` return (word, offset) pairs.
 #       Run it while issue 1's PR is in review: the PR still merges cleanly, its CI turns red
@@ -249,20 +251,29 @@ create() {
 
   gh api "repos/$repo/milestones" -f title="$MILESTONE" \
     -f description="afterhours trial: one merge, one question, one PR waiting for the owner" >/dev/null
-  local one two three
-  one=$(gh issue create -R "$repo" -m "$MILESTONE" -l auto-merge \
-    -t "Add \`top_words\`" -F <(issue_top_words))
-  two=$(gh issue create -R "$repo" -m "$MILESTONE" \
-    -t "Publish version 0.2.0" -F <(issue_publish))
+  create_issues "$repo"
+}
+
+# The milestone's three issues, issue 3 blocked by issue 1.
+create_issues() {
+  local repo="$1" body one two three id_one
+  # gh.exe cannot read bash's <(...) on Windows, so each body goes through a file.
+  body="$(mktemp)"
+  issue_top_words > "$body"
+  one=$(gh issue create -R "$repo" -m "$MILESTONE" -l auto-merge -t "Add \`top_words\`" -F "$body")
+  issue_publish > "$body"
+  two=$(gh issue create -R "$repo" -m "$MILESTONE" -t "Publish version 0.2.0" -F "$body")
+  issue_cli_top > "$body"
   three=$(gh issue create -R "$repo" -m "$MILESTONE" \
-    -t "Add a \`--top\` option to the command line" -F <(issue_cli_top))
-  local id_one; id_one=$(gh api "repos/$repo/issues/${one##*/}" --jq .id)
+    -t "Add a \`--top\` option to the command line" -F "$body")
+  rm -f "$body"
+  id_one=$(gh api "repos/$repo/issues/${one##*/}" --jq .id)
   gh api -X POST "repos/$repo/issues/${three##*/}/dependencies/blocked_by" \
     -F issue_id="$id_one" >/dev/null
 
   echo
   echo "Created $repo with $one, $two and $three (blocked by ${one##*/})."
-  echo "Config: $dir/config.toml"
+  echo "Config: $(config_dir)/config.toml"
 }
 
 # Changes only `tokens` and its test, away from the ends of both files where issue 1 adds its
@@ -296,6 +307,8 @@ EOF
 
 case "${1:-}" in
   create) shift; create "$@" ;;
+  issues) shift; create_issues "${1:-$(default_repo)}" ;;
+  issues) shift; create_issues "${1:-$(default_repo)}" ;;
   break-main) shift; break_main "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac
