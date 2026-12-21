@@ -1,0 +1,246 @@
+<script lang="ts">
+  import { ago, duration, stepName } from './format';
+  import { live } from './live.svelte';
+  import Transcript from './Transcript.svelte';
+  import type { DashboardState } from './types/DashboardState';
+  import type { IssueRef } from './types/IssueRef';
+  import type { StepEntry } from './types/StepEntry';
+
+  let { number, dash }: { number: number; dash: DashboardState } = $props();
+
+  const running = $derived(dash.running?.issue.number === number ? dash.running : null);
+  const needs = $derived(dash.needs_you.filter((item) => item.issue.number === number));
+
+  /** The issue as its group lists it, and the group's name. */
+  const found = $derived.by((): { issue: IssueRef; group: string } | null => {
+    if (running) return { issue: running.issue, group: 'Running now' };
+    const groups: [string, IssueRef[]][] = [
+      ['Waiting for your merge', dash.waiting_for_merge],
+      ['Ready next', dash.ready_next],
+      ['Blocked', dash.blocked],
+      ['Not queued', dash.not_queued],
+      ['Done', dash.done],
+      ['Needs you', needs.map((item) => item.issue)],
+    ];
+    for (const [group, issues] of groups) {
+      const issue = issues.find((other) => other.number === number);
+      if (issue) return { issue, group };
+    }
+    return null;
+  });
+
+  let steps = $state.raw<StepEntry[] | null>(null);
+  let stepsError = $state<string | null>(null);
+  $effect(() => {
+    // Every new state may have ended a step or started one.
+    void dash;
+    let stale = false;
+    (async () => {
+      try {
+        const response = await fetch(`/api/steps?issue=${number}&limit=200`);
+        if (!response.ok) throw new Error(await response.text());
+        const list = (await response.json()) as StepEntry[];
+        if (!stale) {
+          steps = list;
+          stepsError = null;
+        }
+      } catch {
+        if (!stale) stepsError = 'Cannot read the steps from the daemon.';
+      }
+    })();
+    return () => (stale = true);
+  });
+
+  /** The session shown: the one picked, else the running one, else the newest. */
+  let picked = $state<string | null>(null);
+  $effect(() => {
+    void number;
+    return () => (picked = null);
+  });
+  const shown = $derived(
+    picked ?? running?.transcript ?? steps?.find((step) => step.transcript)?.transcript ?? null,
+  );
+
+  function outcome(step: StepEntry): { text: string; tone: string } {
+    switch (step.outcome) {
+      case 'done':
+        return { text: 'Done', tone: 'good' };
+      case 'stopped':
+        return { text: 'Asked a question', tone: 'warn' };
+      case 'failed':
+        return { text: 'Failed', tone: 'bad' };
+      case 'killed':
+        return { text: 'Stopped', tone: 'warn' };
+      default:
+        return running && step === steps?.[0]
+          ? { text: 'Running', tone: 'now' }
+          : { text: 'Interrupted', tone: 'warn' };
+    }
+  }
+
+  const canHandBack = $derived(needs.some((item) => ['question', 'stopped', 'failed'].includes(item.kind)));
+</script>
+
+<nav><a class="button quiet" href="#/">← Dashboard</a></nav>
+
+<header>
+  <h1><span class="muted">#{number}</span> {found?.issue.title ?? ''}</h1>
+  <p class="small muted">
+    {#if found}
+      {found.group}{#if found.issue.note}: {found.issue.note}{/if}
+    {:else}
+      Not in the launched milestone.
+    {/if}
+  </p>
+  {#each needs as item (`${item.kind}:${item.reason}`)}
+    <p class="needs small">{item.reason}</p>
+  {/each}
+  <div class="actions">
+    {#if canHandBack}
+      <button
+        class="primary"
+        onclick={() => live.handBack(number, `#${number} is back in the queue.`)}
+        disabled={live.busy[`/api/issues/${number}/hand-back`]}
+      >
+        Hand back to afterhours
+      </button>
+    {/if}
+    {#if found?.issue.pr}
+      <a class="button" href={found.issue.pr.url} target="_blank" rel="noreferrer">PR #{found.issue.pr.number}</a>
+    {/if}
+    {#if found}
+      <a class="button" href={found.issue.url} target="_blank" rel="noreferrer">Issue on GitHub</a>
+    {/if}
+  </div>
+</header>
+
+<section class="card">
+  <h2>Steps</h2>
+  {#if stepsError}
+    <p class="empty small muted">{stepsError}</p>
+  {:else if steps === null}
+    <p class="empty small muted">Loading…</p>
+  {:else if steps.length === 0 && !running}
+    <p class="empty small muted">afterhours has not worked on this issue yet.</p>
+  {:else}
+    <ul>
+      {#if running?.transcript?.endsWith('/setup.log')}
+        <li>
+          <button class="step" aria-pressed={shown === running.transcript} onclick={() => (picked = null)}>
+            <span class="name">Prepare the worktree</span>
+            <span class="outcome now">Running</span>
+          </button>
+        </li>
+      {/if}
+      {#each steps as step (`${step.step}-${step.attempt}-${step.started_at}`)}
+        {@const end = outcome(step)}
+        <li>
+          <button
+            class="step"
+            aria-pressed={step.transcript !== null && shown === step.transcript}
+            disabled={step.transcript === null}
+            title={step.transcript === null ? 'No session ran in this step' : undefined}
+            onclick={() => (picked = step.transcript)}
+          >
+            <span class="name">
+              {stepName[step.step]}{#if step.attempt > 1}&nbsp;<span class="muted">{step.attempt}</span>{/if}
+            </span>
+            <span class="outcome {end.tone}">{end.text}</span>
+            <span class="time small muted">
+              {#if end.tone === 'now'}
+                {duration(live.now - step.started_at)}
+              {:else if step.ended_at !== null}
+                {duration(step.ended_at - step.started_at)}, {ago(live.now - step.ended_at)}
+              {:else}
+                {ago(live.now - step.started_at)}
+              {/if}
+            </span>
+          </button>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if shown}
+    {#key shown}
+      <Transcript path={shown} live={running?.transcript === shown} />
+    {/key}
+  {/if}
+</section>
+
+<style>
+  nav {
+    margin: 0 0 4px -14px;
+  }
+  header {
+    margin-bottom: 16px;
+  }
+  h1 {
+    font-size: 1.375rem;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+  .needs {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--warn-soft);
+    overflow-wrap: anywhere;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  h2 {
+    font-size: 1rem;
+    font-weight: 650;
+    padding: 12px 16px 8px;
+  }
+  .empty {
+    padding: 0 16px 14px;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0 8px 8px;
+    max-height: 264px;
+    overflow: auto;
+  }
+  .step {
+    display: grid;
+    grid-template-columns: minmax(84px, auto) 1fr auto;
+    justify-items: start;
+    gap: 10px;
+    width: 100%;
+    padding: 0 10px;
+    border-color: transparent;
+    background: none;
+    font-weight: 500;
+  }
+  .step:disabled {
+    opacity: 1;
+  }
+  .step[aria-pressed='true'] {
+    background: var(--accent-soft);
+  }
+  .outcome {
+    font-size: 0.875rem;
+  }
+  .good {
+    color: var(--good);
+  }
+  .warn {
+    color: var(--warn);
+  }
+  .bad {
+    color: var(--bad);
+  }
+  .now {
+    color: var(--accent);
+  }
+  .time {
+    text-align: right;
+    font-weight: 400;
+  }
+</style>

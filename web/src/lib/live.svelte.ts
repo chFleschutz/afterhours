@@ -1,0 +1,199 @@
+import type { DashboardState } from './types/DashboardState';
+import type { DismissRequest } from './types/DismissRequest';
+import type { IssueRef } from './types/IssueRef';
+import type { MilestoneInfo } from './types/MilestoneInfo';
+import type { NeedsYouKind } from './types/NeedsYouKind';
+import type { ProjectInfo } from './types/ProjectInfo';
+import type { StartRequest } from './types/StartRequest';
+
+/** A question the owner has to confirm before a command goes out. */
+export interface Question {
+  title: string;
+  text: string;
+  yes: string;
+  danger?: boolean;
+  run: () => void;
+}
+
+export interface Notice {
+  text: string;
+  error: boolean;
+}
+
+const RECONNECT_MS = 3_000;
+const NOTICE_MS = 6_000;
+
+/** Everything the page knows about the daemon, and the commands it can send. */
+class Live {
+  dash = $state.raw<DashboardState | null>(null);
+  project = $state.raw<ProjectInfo | null>(null);
+  milestones = $state.raw<MilestoneInfo[] | null>(null);
+  milestonesError = $state<string | null>(null);
+  connected = $state(false);
+  /** Unix seconds, ticking. */
+  now = $state(Date.now() / 1000);
+  notice = $state.raw<Notice | null>(null);
+  question = $state.raw<Question | null>(null);
+  /** The commands under way, by path, so their buttons wait. */
+  busy = $state<Record<string, boolean>>({});
+
+  #events: EventSource | null = null;
+  #retry: ReturnType<typeof setTimeout> | undefined;
+  #noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Follows the daemon until the returned function is called. */
+  connect(): () => void {
+    this.#open();
+    this.loadMilestones();
+    const clock = setInterval(() => (this.now = Date.now() / 1000), 5_000);
+    // A phone suspends the page and drops its connection without telling it.
+    const wake = () => {
+      if (document.visibilityState !== 'visible') return;
+      this.now = Date.now() / 1000;
+      this.#open();
+    };
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      clearInterval(clock);
+      clearTimeout(this.#retry);
+      this.#events?.close();
+    };
+  }
+
+  #open() {
+    clearTimeout(this.#retry);
+    this.#events?.close();
+    const events = new EventSource('/api/events');
+    this.#events = events;
+    events.onopen = () => {
+      this.connected = true;
+      this.#loadProject();
+    };
+    events.onmessage = (event: MessageEvent<string>) => {
+      this.connected = true;
+      this.now = Date.now() / 1000;
+      this.dash = JSON.parse(event.data) as DashboardState;
+    };
+    events.onerror = () => {
+      this.connected = false;
+      // The browser tries again on its own unless it gave up.
+      if (events.readyState === EventSource.CLOSED) {
+        clearTimeout(this.#retry);
+        this.#retry = setTimeout(() => this.#open(), RECONNECT_MS);
+      }
+    };
+  }
+
+  async #loadProject() {
+    try {
+      const response = await fetch('/api/project');
+      if (response.ok) this.project = (await response.json()) as ProjectInfo;
+    } catch {
+      // The header does without the repository's name.
+    }
+  }
+
+  async loadMilestones() {
+    try {
+      const response = await fetch('/api/milestones');
+      if (!response.ok) throw new Error(await response.text());
+      this.milestones = (await response.json()) as MilestoneInfo[];
+      this.milestonesError = null;
+    } catch (error) {
+      this.milestonesError =
+        error instanceof TypeError ? 'Cannot reach the daemon.' : String((error as Error).message);
+    }
+  }
+
+  start(milestone: string) {
+    const body: StartRequest = { milestone };
+    return this.#post('/api/start', body);
+  }
+
+  pause() {
+    return this.#post('/api/pause');
+  }
+
+  refresh() {
+    this.loadMilestones();
+    return this.#post('/api/refresh');
+  }
+
+  askStop() {
+    const running = this.dash?.running;
+    if (!running) {
+      this.#post('/api/stop');
+      return;
+    }
+    const number = running.issue.number;
+    this.question = {
+      title: `Stop #${number} now?`,
+      text:
+        'Its session ends at once and the issue moves to Needs you. The work so far stays in its ' +
+        'worktree, so you can continue it later. To let it finish first, use Pause.',
+      yes: 'Stop now',
+      danger: true,
+      run: () => this.#post('/api/stop'),
+    };
+  }
+
+  async handBack(issue: number, done: string) {
+    const waits = this.dash?.run_state !== 'running';
+    if (await this.#post(`/api/issues/${issue}/hand-back`)) {
+      this.say(waits ? `${done} It goes on once the pipeline runs.` : done);
+    }
+  }
+
+  askSendBack(issue: IssueRef) {
+    this.question = {
+      title: `Send PR #${issue.pr?.number} back?`,
+      text:
+        'A new review session takes up your comments on the PR, pushes fixes and waits for CI. ' +
+        'Write the comments on GitHub first.',
+      yes: 'Send back',
+      run: () => this.handBack(issue.number, `#${issue.number} is back in the queue.`),
+    };
+  }
+
+  dismiss(issue: number, kind: NeedsYouKind) {
+    const body: DismissRequest = { kind };
+    return this.#post(`/api/issues/${issue}/dismiss`, body);
+  }
+
+  say(text: string, error = false) {
+    this.notice = { text, error };
+    clearTimeout(this.#noticeTimer);
+    // An error stays until it is read.
+    if (!error) this.#noticeTimer = setTimeout(() => (this.notice = null), NOTICE_MS);
+  }
+
+  /** Sends a command; the state it leads to arrives through the event stream. */
+  async #post(path: string, body?: StartRequest | DismissRequest): Promise<boolean> {
+    if (this.busy[path]) return false;
+    this.busy[path] = true;
+    this.notice = null;
+    try {
+      const response = await fetch(path, {
+        method: 'POST',
+        headers: body ? { 'content-type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (response.ok) return true;
+      const reason = await response.text();
+      this.say(sentence(reason || `The daemon answered ${response.status}.`), true);
+    } catch {
+      this.say('Cannot reach the daemon. Is afterhours running on the PC?', true);
+    } finally {
+      this.busy[path] = false;
+    }
+    return false;
+  }
+}
+
+function sentence(text: string): string {
+  const upper = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(upper) ? upper : `${upper}.`;
+}
+
+export const live = new Live();
