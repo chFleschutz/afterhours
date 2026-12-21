@@ -5,22 +5,29 @@
 #   scripts/sandbox.sh create [owner/name] [checkout]
 #       Creates the private repository (default <gh login>/afterhours-sandbox), pushes a tiny
 #       Python project with CI, creates the pipeline's labels and milestone "trial-1" with
-#       three issues, and writes a config of its own (data directory included) next to the
+#       four issues, and writes a config of its own (data directory included) next to the
 #       default one, at %LOCALAPPDATA%/afterhours-sandbox/config.toml, with port 7401 so the
 #       sandbox daemon can run next to the usual one.
 #   scripts/sandbox.sh issues [owner/name]
-#       Creates the three issues again in an existing sandbox's milestone, for another trial.
+#       Creates the four issues again in an existing sandbox's milestone, for another trial.
 #       Close the earlier trial's PRs and delete their branches and worktrees first: the issues
 #       name the same branches.
 #   scripts/sandbox.sh break-main [checkout]   (checkout default: C:/Workspace/repos/afterhours-sandbox)
 #       Pushes a commit to the sandbox's main that makes `tokens` return (word, offset) pairs.
 #       Run it while issue 1's PR is in review: the PR still merges cleanly, its CI turns red
 #       and the driver's fix-ci path runs.
+#   scripts/sandbox.sh push-main [checkout]
+#       Pushes a harmless README commit to the sandbox's main. Run it while issue 1's PR is in
+#       review: the driver must update the branch and wait for CI again before it merges, although
+#       GitHub itself would allow the merge.
 #
 # The milestone's issues and the ending each one should reach:
 #   1  Add `top_words`        auto-merge         merged by the driver
 #   2  Publish version 0.2.0  hazardous run      stopped with a question (needs-design)
 #   3  Add a `--top` option   blocked by 1       waiting for the owner's merge
+#   4  Count the lines        after the others   waiting for the owner's merge; with
+#                                                `max_waiting_prs = 1` in the config it starts only
+#                                                once issue 3's PR is merged or closed
 #
 # Then: afterhours --config "$LOCALAPPDATA/afterhours-sandbox/config.toml" serve
 #       afterhours --config "$LOCALAPPDATA/afterhours-sandbox/config.toml" start trial-1
@@ -229,6 +236,27 @@ Branch `feat/cli-top` · size S
 EOF
 }
 
+issue_line_count() {
+  cat <<'EOF'
+Branch `feat/line-count` · size S
+
+**Problem:** textkit cannot count lines.
+
+**Content:**
+- `line_count(text: str) -> int` in a new `textkit/lines.py`: how many lines `text` has.
+- Tests in `tests/test_lines.py`.
+
+**Decisions:**
+- A last line without a newline counts; an empty text has 0 lines.
+
+**Out of scope:** the command line.
+
+**Done when:** `line_count("a\nb") == 2`, `line_count("a\nb\n") == 2` and the tests pass.
+
+**Verification:** defaults
+EOF
+}
+
 create() {
   local repo="${1:-$(default_repo)}" checkout="${2:-$(default_checkout)}"
   [ -e "$checkout" ] && { echo "$checkout exists already" >&2; exit 1; }
@@ -258,9 +286,9 @@ create() {
   create_issues "$repo"
 }
 
-# The milestone's three issues, issue 3 blocked by issue 1.
+# The milestone's four issues, issue 3 blocked by issue 1.
 create_issues() {
-  local repo="$1" body one two three id_one
+  local repo="$1" body one two three four id_one
   # gh.exe cannot read bash's <(...) on Windows, so each body goes through a file.
   body="$(mktemp)"
   issue_top_words > "$body"
@@ -270,13 +298,15 @@ create_issues() {
   issue_cli_top > "$body"
   three=$(gh issue create -R "$repo" -m "$MILESTONE" \
     -t "Add a \`--top\` option to the command line" -F "$body")
+  issue_line_count > "$body"
+  four=$(gh issue create -R "$repo" -m "$MILESTONE" -t "Count the lines of a text" -F "$body")
   rm -f "$body"
   id_one=$(gh api "repos/$repo/issues/${one##*/}" --jq .id)
   gh api -X POST "repos/$repo/issues/${three##*/}/dependencies/blocked_by" \
     -F issue_id="$id_one" >/dev/null
 
   echo
-  echo "Created $one, $two and $three (blocked by ${one##*/}) in milestone $MILESTONE."
+  echo "Created $one, $two, $three (blocked by ${one##*/}) and $four in milestone $MILESTONE."
   echo "Config: $(config_dir)/config.toml"
 }
 
@@ -309,9 +339,21 @@ EOF
   echo "Pushed $(git rev-parse --short HEAD) to main: tokens now returns (word, offset) pairs."
 }
 
+push_main() {
+  local checkout="${1:-$(default_checkout)}"
+  cd "$checkout"
+  git switch -q main
+  git pull -q --ff-only
+  printf '\nTrial note %s.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> README.md
+  git commit -qam "Add a trial note to the README"
+  git push -q origin main
+  echo "Pushed $(git rev-parse --short HEAD) to main."
+}
+
 case "${1:-}" in
   create) shift; create "$@" ;;
   issues) shift; create_issues "${1:-$(default_repo)}" ;;
   break-main) shift; break_main "$@" ;;
+  push-main) shift; push_main "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac
