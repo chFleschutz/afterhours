@@ -37,6 +37,8 @@ pub struct IssueRef {
     pub pr: Option<PrLink>,
     /// Why the issue is in its group when the group name does not say, e.g. its blockers.
     pub note: Option<String>,
+    /// The owner approved merging it without them (the `auto-merge` label).
+    pub auto_merge: bool,
 }
 
 impl IssueRef {
@@ -48,6 +50,7 @@ impl IssueRef {
             url: url.into(),
             pr: None,
             note: None,
+            auto_merge: false,
         }
     }
 }
@@ -61,11 +64,33 @@ pub struct PrLink {
     pub url: String,
 }
 
+/// Why an issue needs the owner, which decides what they can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NeedsYouKind {
+    /// The implement session stopped with a question.
+    Question,
+    /// The owner's Stop ended its session.
+    Stopped,
+    /// A step failed.
+    Failed,
+    /// The pipeline paused after failures in a row; this issue was the last of them.
+    Paused,
+    /// Someone else commented on the issue. The one kind GitHub decides, not the driver.
+    Comment,
+    /// GitHub refused to merge its PR.
+    MergeRefused,
+    /// Its PR merged, but the worktree holds work the PR does not.
+    WorktreeKept,
+}
+
 /// An issue in the "needs you" group, with what the owner has to do about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NeedsYouItem {
     pub issue: IssueRef,
+    pub kind: NeedsYouKind,
     pub reason: String,
 }
 
@@ -96,6 +121,24 @@ pub struct RunningIssue {
     pub waiting_for_limit_until: Option<u64>,
 }
 
+/// The driver starts no new issue: as many PRs as the limit allows wait for the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReviewHold {
+    pub waiting: u32,
+    pub limit: u32,
+}
+
+impl ReviewHold {
+    /// "3 PRs wait for your review", the reason every view gives.
+    pub fn reason(&self) -> String {
+        match self.waiting {
+            1 => "1 PR waits for your review".to_owned(),
+            n => format!("{n} PRs wait for your review"),
+        }
+    }
+}
+
 /// Everything the dashboard shows. The groups follow the design doc's Dashboard section,
 /// with the items that need the owner first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -109,6 +152,10 @@ pub struct DashboardState {
     pub waiting_for_merge: Vec<IssueRef>,
     pub blocked: Vec<IssueRef>,
     pub done: Vec<IssueRef>,
+    /// Open issues of the milestone the driver will not take as they are, with why.
+    pub not_queued: Vec<IssueRef>,
+    /// Set while a ready issue waits only because too many PRs wait for the owner.
+    pub hold: Option<ReviewHold>,
     /// When the driver last read the milestone from GitHub, in Unix seconds.
     #[ts(type = "number | null")]
     pub synced_at: Option<u64>,
@@ -148,6 +195,75 @@ pub struct StepEntry {
     pub outcome: Option<StepOutcome>,
     /// The API path of the step's session transcript, when it has one.
     pub transcript: Option<String>,
+}
+
+/// One entry of a session transcript, ready to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TranscriptEntry {
+    pub kind: TranscriptKind,
+    pub text: String,
+    /// Written by a sub-agent the session started.
+    pub nested: bool,
+}
+
+/// What a [`TranscriptEntry`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TranscriptKind {
+    /// The session started, resumed or hit the usage limit.
+    Session,
+    /// The assistant's words.
+    Say,
+    /// A tool call with its main argument.
+    Tool,
+    /// The first line of a tool's output.
+    Output,
+    /// The first line of a tool's error.
+    Error,
+    /// The session's final message.
+    Result,
+    /// A line that is no session event, such as the setup command's output.
+    Plain,
+}
+
+/// Part of a transcript, as `GET /api/transcripts/{issue}/{file}/entries` answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TranscriptPage {
+    pub entries: Vec<TranscriptEntry>,
+    /// Pass it as `after` to get only what was written since.
+    #[ts(type = "number")]
+    pub next: u64,
+    /// Whether older entries were left out.
+    pub truncated: bool,
+}
+
+/// An open milestone, as `GET /api/milestones` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MilestoneInfo {
+    pub title: String,
+    pub open_issues: u32,
+    pub closed_issues: u32,
+}
+
+/// What the daemon works on, as `GET /api/project` answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectInfo {
+    /// `owner/name` on GitHub.
+    pub repo: String,
+    /// The daemon's version.
+    pub version: String,
+}
+
+/// Body of `POST /api/issues/{issue}/dismiss`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DismissRequest {
+    pub kind: NeedsYouKind,
 }
 
 /// Body of `POST /api/start`.

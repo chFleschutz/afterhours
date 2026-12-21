@@ -1,14 +1,14 @@
 //! The driver: it handles the owner's commands and takes the launched milestone's issues,
 //! one at a time, through their steps (worktree, implement, review, CI, merge or hand over)
 //! as the design doc's "Picking issues", "Each issue", "Merging" and "Safety and failures"
-//! sections describe. Between issues it merges what the merge gate lets through and removes
-//! the worktrees of merged PRs.
+//! sections describe. Between issues it merges what the merge gate lets through, retargets
+//! PRs whose base PR merged and removes the worktrees of merged PRs.
 //!
 //! Three tasks share the work. The driver task owns the state and the run log and applies
 //! commands, reads and the worker's events. The poller reads the launched milestone from
-//! GitHub every `interval` (and at once when the launched milestone changes). The worker picks
-//! the next issue, runs its sessions through the [`Runner`] and reports each step; it idles
-//! until the next read when nothing is ready.
+//! GitHub every `interval`, and at once when the launched milestone changes, an issue ends or
+//! the owner asks. The worker picks the next issue, runs its sessions through the [`Runner`]
+//! and reports each step; it idles until the next read when nothing is ready.
 //!
 //! [`apply`], [`apply_read`], [`apply_event`], [`implement_outcome`], [`ci_next`] and
 //! [`merge_gate`] are the pure rules. The driver task writes the effect of every command and
@@ -20,16 +20,22 @@
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task;
 
 use crate::client::now_unix;
+use crate::config::ISSUE_PLACEHOLDER;
 use crate::github::{CiStatus, Github, Issue, MergeMethod, MergeState, PrState, PullRequest};
-use crate::model::{DashboardState, IssueRef, NeedsYouItem, RunState, RunningIssue, Step};
-use crate::picker::{self, Base, Groups};
+use crate::model::{
+    DashboardState, IssueRef, MilestoneInfo, NeedsYouItem, NeedsYouKind, PrLink, ReviewHold,
+    RunState, RunningIssue, Step,
+};
+use crate::picker::{self, Base, Choice, Groups, LastSteps, issue_ref, open_pr, pr_link};
 use crate::plugin;
 use crate::runner::{self, End, KillSignal, KillSwitch, RunSpec, Runner, StreamParser};
 use crate::store::{self, NewStep, StepRecord, Store};
@@ -38,12 +44,17 @@ use crate::worktree::{self, Prepared, Removal, Workspace};
 /// A command from the owner, sent by the dashboard or the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Launch the pipeline on a milestone.
+    /// Launch the pipeline on a milestone, or take back a pause that has not come into
+    /// effect yet.
     Start { milestone: String },
     /// Let the current issue finish, then wait.
     Pause,
     /// Kill the running session now and put its issue in "needs you".
     Stop,
+    /// Take an item off "needs you": the owner has dealt with it.
+    Dismiss { issue: u64, kind: NeedsYouKind },
+    /// The owner handed the issue back: what it needed them for is settled.
+    HandedBack { issue: u64 },
 }
 
 /// Why a command was not carried out.
@@ -53,6 +64,8 @@ pub enum CommandError {
     Rejected(String),
     /// The run log could not record the command's effect, so the state is unchanged.
     Storage(String),
+    /// GitHub did not carry out the command's write.
+    Github(String),
     /// The driver task has ended, so nothing can be carried out.
     DriverGone,
 }
@@ -62,6 +75,7 @@ impl fmt::Display for CommandError {
         match self {
             Self::Rejected(reason) => f.write_str(reason),
             Self::Storage(error) => write!(f, "the run log failed: {error}"),
+            Self::Github(error) => f.write_str(error),
             Self::DriverGone => f.write_str("the driver has stopped"),
         }
     }
@@ -82,6 +96,10 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
                 return rejected("the milestone must not be empty");
             }
             match state.run_state {
+                RunState::Pausing if state.milestone.as_deref() == Some(milestone) => {
+                    state.run_state = RunState::Running;
+                    Ok(())
+                }
                 RunState::Running | RunState::Pausing => rejected(format!(
                     "already running on milestone {}",
                     state.milestone.as_deref().unwrap_or("?")
@@ -93,9 +111,12 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
                         state.waiting_for_merge.clear();
                         state.blocked.clear();
                         state.done.clear();
+                        state.not_queued.clear();
+                        state.needs_you.retain(|i| i.kind != NeedsYouKind::Comment);
                         state.synced_at = None;
                         state.github_error = None;
                     }
+                    state.needs_you.retain(|i| i.kind != NeedsYouKind::Paused);
                     state.milestone = Some(milestone.to_owned());
                     state.run_state = RunState::Running;
                     Ok(())
@@ -109,24 +130,66 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
                 } else {
                     RunState::Paused
                 };
+                state.hold = None;
                 Ok(())
             }
-            other => rejected(format!("cannot pause while {other:?}")),
+            other => rejected(format!("cannot pause while {}", state_word(other))),
         },
         Command::Stop => match state.run_state {
             RunState::Running | RunState::Pausing => {
                 if let Some(running) = state.running.take() {
                     state.needs_you.push(NeedsYouItem {
                         issue: running.issue,
+                        kind: NeedsYouKind::Stopped,
                         reason: STOPPED_BY_OWNER.to_owned(),
                     });
                 }
+                state.hold = None;
                 state.run_state = RunState::Stopped;
                 Ok(())
             }
-            other => rejected(format!("cannot stop while {other:?}")),
+            other => rejected(format!("cannot stop while {}", state_word(other))),
         },
+        Command::Dismiss { issue, kind } => {
+            if kind == NeedsYouKind::Comment {
+                return rejected("GitHub decides which comments are flagged");
+            }
+            let before = state.needs_you.len();
+            state
+                .needs_you
+                .retain(|item| item.issue.number != issue || item.kind != kind);
+            if state.needs_you.len() == before {
+                return rejected(format!("#{issue} has no such item any more"));
+            }
+            Ok(())
+        }
+        Command::HandedBack { issue } => {
+            settle(state, issue);
+            Ok(())
+        }
     }
+}
+
+fn state_word(state: RunState) -> &'static str {
+    match state {
+        RunState::Idle => "nothing is launched",
+        RunState::Running => "running",
+        RunState::Pausing => "pausing",
+        RunState::Paused => "paused",
+        RunState::Stopped => "stopped",
+    }
+}
+
+/// Takes the driver's items about `issue` off "needs you": it runs again, or it is back in
+/// the queue. A kept worktree still needs the owner, and flagged comments are GitHub's.
+fn settle(state: &mut DashboardState, issue: u64) {
+    state.needs_you.retain(|item| {
+        item.issue.number != issue
+            || matches!(
+                item.kind,
+                NeedsYouKind::Comment | NeedsYouKind::WorktreeKept
+            )
+    });
 }
 
 /// One read of a milestone from GitHub: its groups, or why the read failed.
@@ -136,14 +199,17 @@ pub struct Read {
     pub result: Result<Groups, String>,
     /// When the read finished, in Unix seconds.
     pub at: u64,
+    /// The driver's changes to GitHub that the read can have seen (see `Reads`).
+    pub epoch: u64,
 }
 
-/// Publishes a read from GitHub. `shown` holds the groups of the last good read, so the
-/// "needs you" items GitHub decided can be replaced without touching the driver's own.
+/// Publishes a read from GitHub. It replaces the groups and the "needs you" items GitHub
+/// decides; the driver's own items stay until their issue closes or, for a question, the
+/// owner removed `needs-design`. The running issue shows under Running now only.
 ///
 /// A read of a milestone that is no longer launched is dropped. A failed read keeps the last
 /// good groups and sets `github_error`. Returns whether the state changed.
-pub fn apply_read(state: &mut DashboardState, shown: &mut Groups, read: Read) -> bool {
+pub fn apply_read(state: &mut DashboardState, read: Read) -> bool {
     if state.milestone.as_deref() != Some(read.milestone.as_str()) {
         return false;
     }
@@ -155,29 +221,71 @@ pub fn apply_read(state: &mut DashboardState, shown: &mut Groups, read: Read) ->
             state.github_error = Some(error);
         }
         Ok(groups) => {
+            let known: HashSet<u64> = [
+                &groups.ready_next,
+                &groups.waiting_for_merge,
+                &groups.blocked,
+                &groups.not_queued,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|issue| issue.number)
+            .collect();
+            let closed: HashSet<u64> = groups.done.iter().map(|issue| issue.number).collect();
+            state.needs_you.retain(|item| {
+                let number = item.issue.number;
+                match item.kind {
+                    NeedsYouKind::Comment => false,
+                    NeedsYouKind::WorktreeKept | NeedsYouKind::Paused => true,
+                    NeedsYouKind::Question => {
+                        !closed.contains(&number)
+                            && (!known.contains(&number) || groups.asking.contains(&number))
+                    }
+                    NeedsYouKind::Stopped | NeedsYouKind::Failed | NeedsYouKind::MergeRefused => {
+                        !closed.contains(&number)
+                    }
+                }
+            });
+            state.needs_you.extend(groups.needs_you);
+            state.ready_next = groups.ready_next;
+            state.waiting_for_merge = groups.waiting_for_merge;
+            state.blocked = groups.blocked;
+            state.done = groups.done;
+            state.not_queued = groups.not_queued;
+            if let Some(running) = state.running.as_ref().map(|r| r.issue.number) {
+                leave_groups(state, running);
+            }
+            // One the driver already lists in "needs you" is not lost.
+            let listed: HashSet<u64> = state.needs_you.iter().map(|i| i.issue.number).collect();
             state
-                .needs_you
-                .retain(|item| !shown.needs_you.contains(item));
-            state.needs_you.extend(groups.needs_you.iter().cloned());
-            state.ready_next.clone_from(&groups.ready_next);
-            state
-                .waiting_for_merge
-                .clone_from(&groups.waiting_for_merge);
-            state.blocked.clone_from(&groups.blocked);
-            state.done.clone_from(&groups.done);
+                .not_queued
+                .retain(|issue| !listed.contains(&issue.number));
             state.synced_at = Some(read.at);
             state.github_error = None;
-            *shown = groups;
         }
     }
     true
 }
 
+/// Takes an issue out of the groups GitHub gives, because it runs.
+fn leave_groups(state: &mut DashboardState, number: u64) {
+    for group in [
+        &mut state.ready_next,
+        &mut state.waiting_for_merge,
+        &mut state.blocked,
+        &mut state.done,
+        &mut state.not_queued,
+    ] {
+        group.retain(|issue| issue.number != number);
+    }
+}
+
 /// The part of `state` the run log keeps: everything but the "needs you" items GitHub
-/// decided in the last good read (`shown`), which the next read brings back.
-fn drivers_own(state: &DashboardState, shown: &Groups) -> DashboardState {
+/// decides, which the next read brings back.
+fn drivers_own(state: &DashboardState) -> DashboardState {
     let mut own = state.clone();
-    own.needs_you.retain(|item| !shown.needs_you.contains(item));
+    own.needs_you
+        .retain(|item| item.kind != NeedsYouKind::Comment);
     own
 }
 
@@ -202,6 +310,10 @@ pub struct DriverConfig {
     pub no_auto_merge_labels: Vec<String>,
     /// How the driver merges.
     pub merge_method: MergeMethod,
+    /// The project's implement command, with `{issue}` for the issue's number.
+    pub implement: String,
+    /// With this many PRs waiting for the owner no new issue starts; 0 means no limit.
+    pub max_waiting_prs: u32,
 }
 
 /// Fix-ci sessions per issue before red CI ends it in "needs you".
@@ -213,6 +325,10 @@ pub const MAX_UPDATES: u32 = 3;
 /// Reads that may find GitHub undecided about whether a PR can merge before the gate's
 /// answer (wait) stands.
 const MAX_UNDECIDED_READS: u32 = 3;
+/// Tries to add `needs-design` before an issue that stopped with a question counts as failed.
+const LABEL_TRIES: u32 = 3;
+/// The least wait before a session that hit the usage limit again right after its reset.
+const LIMIT_AGAIN_SECONDS: u64 = 5 * 60;
 /// How long the driver waits for a usage limit that reported no reset time.
 const LIMIT_RETRY_SECONDS: u64 = 30 * 60;
 /// The prompt that resumes a session after a usage limit reset.
@@ -222,6 +338,21 @@ pub const LIMIT_RESET_PROMPT: &str =
 pub const INTERRUPTED_PROMPT: &str = "This session was interrupted: the afterhours driver \
      restarted. Check the worktree's and the PR's state, then carry on with your task where \
      you left off.";
+
+/// The prompt that resumes the session of an issue the owner stopped and handed back.
+pub const STOPPED_PROMPT: &str = "The owner stopped this session and has now handed the issue \
+     back to you. Read what they changed or commented since, on the issue and on its PR if \
+     there is one. Check the worktree's state, then carry on with your task where you left off.";
+/// The prompt that resumes the session of an issue that stopped with a question.
+pub const ANSWERED_PROMPT: &str = "The owner has handed the issue back after your question. Read \
+     the issue's body, labels and the owner's comments again for the answer, and check the \
+     worktree's state and whether its base branch moved on. Then claim the issue again and carry \
+     on with your task. If the answer leaves something open, stop with a new question.";
+/// Added to the review prompt when the owner handed back a PR that was waiting for them.
+pub const HANDED_BACK_NOTE: &str = "The owner handed this PR back: first do what their \
+     unresolved review threads and their PR comments ask, then review.";
+/// What `claude --resume` answers for a session it no longer has.
+const NO_CONVERSATION: &str = "No conversation found";
 
 /// "Needs you" reasons the driver gives.
 pub const STOPPED_BY_OWNER: &str = "stopped by the owner";
@@ -249,8 +380,14 @@ pub enum Event {
     IssueEnded { issue: IssueRef, ending: Ending },
     /// The driver kept a merged PR's worktree, for `reason`.
     WorktreeKept { issue: IssueRef, reason: String },
+    /// A merged PR's worktree is gone, whoever removed it.
+    WorktreeGone { issue: u64 },
     /// GitHub refused a merge the gate let through, outside the issue's own run.
     MergeRefused { issue: IssueRef, reason: String },
+    /// Whether an issue that could start waits because too many PRs wait for the owner.
+    Hold(Option<ReviewHold>),
+    /// The interrupted issue a restart was to go on with needs no more work.
+    NothingToResume,
 }
 
 /// How an issue ended.
@@ -280,6 +417,9 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
         } => {
             // After a Stop the worker may still report a step it is about to give up.
             if matches!(state.run_state, RunState::Running | RunState::Pausing) {
+                settle(state, issue.number);
+                leave_groups(state, issue.number);
+                state.hold = None;
                 state.running = Some(RunningIssue {
                     issue,
                     step,
@@ -298,27 +438,50 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
             state,
             NeedsYouItem {
                 issue,
+                kind: NeedsYouKind::WorktreeKept,
                 reason: format!("{WORKTREE_KEPT}: {reason}"),
             },
         ),
-        Event::MergeRefused { issue, reason } => flag_once(state, NeedsYouItem { issue, reason }),
+        Event::WorktreeGone { issue } => state
+            .needs_you
+            .retain(|item| item.issue.number != issue || item.kind != NeedsYouKind::WorktreeKept),
+        Event::MergeRefused { issue, reason } => flag_once(
+            state,
+            NeedsYouItem {
+                issue,
+                kind: NeedsYouKind::MergeRefused,
+                reason,
+            },
+        ),
+        Event::NothingToResume => {
+            if state.run_state == RunState::Pausing {
+                state.run_state = RunState::Paused;
+            }
+        }
+        Event::Hold(hold) => {
+            if state.run_state == RunState::Running {
+                state.hold = hold;
+            }
+        }
         Event::IssueEnded { issue, ending } => {
             state.running = None;
             match ending {
                 Ending::Done => *failures = 0,
                 Ending::Stopped => state.needs_you.push(NeedsYouItem {
                     issue,
+                    kind: NeedsYouKind::Question,
                     reason: STOPPED_WITH_QUESTION.to_owned(),
                 }),
                 Ending::Killed => {
                     // Stop put the running issue in "needs you"; one killed before it showed
                     // as running gets its item here.
                     let listed = state.needs_you.iter().any(|item| {
-                        item.issue.number == issue.number && item.reason == STOPPED_BY_OWNER
+                        item.issue.number == issue.number && item.kind == NeedsYouKind::Stopped
                     });
                     if !listed {
                         state.needs_you.push(NeedsYouItem {
                             issue,
+                            kind: NeedsYouKind::Stopped,
                             reason: STOPPED_BY_OWNER.to_owned(),
                         });
                     }
@@ -326,6 +489,7 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                 Ending::Failed(reason) => {
                     state.needs_you.push(NeedsYouItem {
                         issue: issue.clone(),
+                        kind: NeedsYouKind::Failed,
                         reason,
                     });
                     *failures += 1;
@@ -335,6 +499,7 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                             state.run_state = RunState::Paused;
                             state.needs_you.push(NeedsYouItem {
                                 issue,
+                                kind: NeedsYouKind::Paused,
                                 reason: PAUSED_AFTER_FAILURES.to_owned(),
                             });
                         }
@@ -356,6 +521,8 @@ pub enum MergeDecision {
     /// Every condition holds but the PR is behind its base: the driver updates the branch,
     /// and CI must pass again before the merge.
     UpdateBranch,
+    /// Every condition holds as far as GitHub knows yet: ask again.
+    Undecided,
     /// The PR waits for the owner, for this reason.
     Wait(String),
 }
@@ -364,7 +531,8 @@ pub enum MergeDecision {
 /// the `never` labels, no one but `owner` commented on the issue, `owner` opened the PR
 /// (anyone can open one that closes the issue), it is open, not a draft, targets `main`,
 /// has no unresolved review thread, CI is green on its head commit, and GitHub reports it
-/// mergeable. A PR GitHub reports behind `main` is updated first.
+/// mergeable. A PR that lacks commits of `main` is updated first: by the driver's own
+/// comparison, since GitHub reports it only when branch protection asks for it.
 pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]) -> MergeDecision {
     let wait = |reason: String| MergeDecision::Wait(reason);
     if !issue.has_label(picker::AUTO_MERGE) {
@@ -409,14 +577,15 @@ pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]
     if pr.ci != CiStatus::Success {
         return wait("CI is not green on the head commit".to_owned());
     }
-    match pr.merge_state {
-        MergeState::Clean | MergeState::HasHooks => MergeDecision::Merge,
-        MergeState::Behind => MergeDecision::UpdateBranch,
-        MergeState::Dirty => wait("conflicts with its base branch".to_owned()),
-        MergeState::Blocked => wait("GitHub blocks the merge (branch protection)".to_owned()),
-        MergeState::Unstable => wait("GitHub reports failing checks".to_owned()),
-        MergeState::Draft => wait("the PR is a draft".to_owned()),
-        MergeState::Unknown => wait("GitHub has not decided whether it can merge".to_owned()),
+    match (pr.merge_state, pr.behind) {
+        // Updating the branch would fail on these.
+        (MergeState::Dirty, _) => wait("conflicts with its base branch".to_owned()),
+        (MergeState::Draft, _) => wait("the PR is a draft".to_owned()),
+        (MergeState::Behind, _) | (_, Some(1..)) => MergeDecision::UpdateBranch,
+        (MergeState::Blocked, _) => wait("GitHub blocks the merge (branch protection)".to_owned()),
+        (MergeState::Unstable, _) => wait("GitHub reports failing checks".to_owned()),
+        (MergeState::Unknown, _) | (_, None) => MergeDecision::Undecided,
+        (MergeState::Clean | MergeState::HasHooks, Some(0)) => MergeDecision::Merge,
     }
 }
 
@@ -429,15 +598,13 @@ fn flag_once(state: &mut DashboardState, item: NeedsYouItem) {
 
 /// The implement step's outcome as GitHub shows it after the session: an open PR that
 /// closes the issue means done; the issue unassigned with more comments than
-/// `comments_before` means stopped; neither means failed.
+/// `comments_before`, or with `needs-design`, means stopped; neither means failed.
 pub fn implement_outcome(comments_before: u32, after: &Issue) -> store::Outcome {
-    if after
-        .pull_requests
-        .iter()
-        .any(|pr| pr.state == PrState::Open)
-    {
+    if open_pr(after).is_some() {
         store::Outcome::Done
-    } else if after.assignees.is_empty() && after.comment_count > comments_before {
+    } else if after.assignees.is_empty()
+        && (after.comment_count > comments_before || after.has_label(picker::NEEDS_DESIGN))
+    {
         store::Outcome::Stopped
     } else {
         store::Outcome::Failed
@@ -474,12 +641,12 @@ pub enum CiNext {
 }
 
 /// The CI rule: green (or no CI at all) is done; red starts a fix-ci session until
-/// [`MAX_FIX_CI`] attempts were made, then fails. `attempt` counts the CI waits of this
-/// round so far, this one included.
-pub fn ci_next(wait: CiWait, attempt: u32) -> CiNext {
+/// [`MAX_FIX_CI`] attempts were made, then fails. `waits` counts the CI waits of this round
+/// so far, this one included.
+pub fn ci_next(wait: CiWait, waits: u32) -> CiNext {
     match wait {
         CiWait::Green | CiWait::NoChecks | CiWait::Merged => CiNext::Done,
-        CiWait::Red { .. } if attempt > MAX_FIX_CI => CiNext::Fail(format!(
+        CiWait::Red { .. } if waits > MAX_FIX_CI => CiNext::Fail(format!(
             "CI is still red after {MAX_FIX_CI} fix-ci attempts"
         )),
         CiWait::Red { head } => CiNext::Fix { head },
@@ -489,9 +656,30 @@ pub fn ci_next(wait: CiWait, attempt: u32) -> CiNext {
     }
 }
 
-/// The implement prompt: the skill call, then the base the driver branched from.
-pub fn implement_prompt(number: u64, branch: &str, base: Option<&Base>) -> String {
-    let mut prompt = format!("/{}:implement {number} auto\n\n", plugin::NAME);
+/// Which CI wait of its round step `id` is, counted from the run log (`steps`, oldest
+/// first): the CI steps right before it that ended done, each with its fix-ci session,
+/// belong to the same round. So a restart gives no new fix-ci sessions, but an issue handed
+/// back after its CI failed or was stopped gets a full round.
+pub fn ci_waits(steps: &[StepRecord], id: i64) -> u32 {
+    let before = steps
+        .iter()
+        .rev()
+        .skip_while(|step| step.id != id)
+        .skip(1)
+        .take_while(|step| {
+            step.step == Step::Ci
+                && step.outcome == Some(store::Outcome::Done)
+                && step.session_id.is_some()
+        })
+        .count();
+    u32::try_from(before).unwrap_or(u32::MAX - 1) + 1
+}
+
+/// The implement prompt: the project's implement command with the issue's number, then the
+/// worktree and the base the driver branched from.
+pub fn implement_prompt(command: &str, number: u64, branch: &str, base: Option<&Base>) -> String {
+    let mut prompt = command.replace(ISSUE_PLACEHOLDER, &number.to_string());
+    prompt.push_str("\n\n");
     match base {
         Some(base) => {
             let _ = write!(
@@ -533,6 +721,58 @@ type Request = (Command, oneshot::Sender<Result<(), CommandError>>);
 type Report = (Event, oneshot::Sender<()>);
 type SharedStore = Arc<Mutex<Store>>;
 type KillSlot = Arc<Mutex<Option<KillSwitch>>>;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What the API asks of GitHub on the owner's behalf, for a [`Handle`] that does not name
+/// the [`Github`] it was built with.
+trait Remote: Send + Sync {
+    fn milestones(&self) -> BoxFuture<'_, anyhow::Result<Vec<MilestoneInfo>>>;
+    /// Removes `needs-design`, then the owner's assignment, which makes the issue pickable.
+    fn hand_back<'a>(&'a self, issue: u64, owner: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
+}
+
+impl<G: Github> Remote for G {
+    fn milestones(&self) -> BoxFuture<'_, anyhow::Result<Vec<MilestoneInfo>>> {
+        Box::pin(Github::milestones(self))
+    }
+
+    fn hand_back<'a>(&'a self, issue: u64, owner: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.remove_label(issue, picker::NEEDS_DESIGN).await?;
+            self.unassign(issue, owner).await
+        })
+    }
+}
+
+/// How the driver, its poller and its worker tell each other about reads of GitHub.
+#[derive(Debug)]
+struct Reads {
+    /// Wakes the poller for a read right away.
+    refresh: Notify,
+    /// Counts the times the driver changed GitHub. A read that began before the newest
+    /// change is out of date and dropped.
+    epoch: AtomicU64,
+    /// Counts the reads that arrived; the idle worker waits for the next.
+    arrived: watch::Sender<u64>,
+}
+
+impl Default for Reads {
+    fn default() -> Self {
+        Self {
+            refresh: Notify::new(),
+            epoch: AtomicU64::new(0),
+            arrived: watch::channel(0).0,
+        }
+    }
+}
+
+impl Reads {
+    /// GitHub changed: reads under way no longer count, and a new one starts now.
+    fn outdated(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.refresh.notify_one();
+    }
+}
 
 /// Runs `work` on the store off the async runtime.
 async fn with_store<T: Send + 'static>(
@@ -551,9 +791,37 @@ pub struct Handle {
     commands: mpsc::Sender<Request>,
     state: watch::Receiver<DashboardState>,
     store: SharedStore,
+    remote: Arc<dyn Remote>,
+    reads: Arc<Reads>,
+    owner: String,
 }
 
 impl Handle {
+    /// The repository's open milestones.
+    pub async fn milestones(&self) -> anyhow::Result<Vec<MilestoneInfo>> {
+        self.remote.milestones().await
+    }
+
+    /// Reads the milestone from GitHub now instead of at the next interval.
+    pub fn refresh(&self) {
+        self.reads.refresh.notify_one();
+    }
+
+    /// Gives an issue back to the driver: removes `needs-design` and the owner's assignment
+    /// on GitHub, and clears what the issue needed the owner for.
+    pub async fn hand_back(&self, issue: u64) -> Result<(), CommandError> {
+        let state = self.state();
+        if state.running.is_some_and(|r| r.issue.number == issue) {
+            return rejected(format!("#{issue} is running"));
+        }
+        self.remote
+            .hand_back(issue, &self.owner)
+            .await
+            .map_err(|error| CommandError::Github(format!("{error:#}")))?;
+        self.reads.outdated();
+        self.send(Command::HandedBack { issue }).await
+    }
+
     /// Sends a command and waits until the driver has applied or rejected it.
     pub async fn send(&self, command: Command) -> Result<(), CommandError> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -588,12 +856,34 @@ impl Handle {
 struct Loaded {
     state: DashboardState,
     failures: u32,
-    /// The step a restart resumes.
+    /// The step a restart goes on from.
     resume: Option<StepRecord>,
 }
 
-/// Loads the state from the run log and starts the driver on it (see [`spawn`]). A step
-/// the run log shows unfinished while the pipeline was running is resumed.
+/// The step a restart goes on from, if the daemon died while an issue ran: the `newest` one
+/// in the run log, unless its issue had ended. It is unfinished, or it was done and the
+/// issue's next step had not started.
+fn to_resume(state: &DashboardState, newest: Option<StepRecord>) -> Option<StepRecord> {
+    let step = newest?;
+    let running = matches!(state.run_state, RunState::Running | RunState::Pausing);
+    let ended = state.needs_you.iter().any(|item| {
+        item.issue.number == step.issue
+            && matches!(
+                item.kind,
+                NeedsYouKind::Question | NeedsYouKind::Stopped | NeedsYouKind::Failed
+            )
+    });
+    let goes_on = match step.outcome {
+        None => true,
+        // Green CI ends the issue; a CI step with a session pushed a fix, and CI runs again.
+        Some(store::Outcome::Done) => step.step != Step::Ci || step.session_id.is_some(),
+        Some(_) => false,
+    };
+    (running && !ended && goes_on).then_some(step)
+}
+
+/// Loads the state from the run log and starts the driver on it (see [`spawn`]). An issue
+/// the run log shows unfinished while the pipeline was running goes on.
 pub async fn start<G: Github, R: Runner, W: Workspace>(
     store: Store,
     github: Arc<G>,
@@ -602,11 +892,13 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
     config: DriverConfig,
 ) -> anyhow::Result<Handle> {
     let (store, loaded) = task::spawn_blocking(move || {
-        let state = store.load_state()?;
+        let mut state = store.load_state()?;
         let failures = store.load_run()?.consecutive_failures;
-        let resume = store
-            .unfinished_step()?
-            .filter(|_| matches!(state.run_state, RunState::Running | RunState::Pausing));
+        let resume = to_resume(&state, store.recent_steps(None, 1)?.pop());
+        if state.run_state == RunState::Pausing && resume.is_none() {
+            // The issue the pause waited for had ended.
+            state.run_state = RunState::Paused;
+        }
         anyhow::Ok((
             store,
             Loaded {
@@ -654,11 +946,21 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
     let (events_tx, mut events) = mpsc::channel::<Report>(16);
     let (state_tx, state_rx) = watch::channel(loaded.state);
     let store: SharedStore = Arc::new(Mutex::new(store));
-    let handle_store = Arc::clone(&store);
     let kill: KillSlot = Arc::default();
+    let shared_reads = Arc::new(Reads::default());
+    let handle = Handle {
+        commands,
+        state: state_rx.clone(),
+        store: Arc::clone(&store),
+        remote: Arc::clone(&github) as Arc<dyn Remote>,
+        reads: Arc::clone(&shared_reads),
+        owner: config.owner.clone(),
+    };
     tokio::spawn(poll_loop(
         Arc::clone(&github),
         config.clone(),
+        Arc::clone(&store),
+        Arc::clone(&shared_reads),
         state_rx.clone(),
         reads_tx,
     ));
@@ -669,13 +971,13 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
         store: Arc::clone(&store),
         config,
         events: events_tx,
+        reads: Arc::clone(&shared_reads),
         kill: Arc::clone(&kill),
     };
-    tokio::spawn(worker.work(state_rx.clone(), loaded.resume));
+    tokio::spawn(worker.work(state_rx, loaded.resume));
 
     let mut failures = loaded.failures;
     tokio::spawn(async move {
-        let mut shown = Groups::default();
         loop {
             tokio::select! {
                 request = requests.recv() => {
@@ -684,7 +986,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
                     let mut next = state_tx.borrow().clone();
                     let mut result = apply(&mut next, command);
                     if result.is_ok() {
-                        let to_save = drivers_own(&next, &shown);
+                        let to_save = drivers_own(&next);
                         match with_store(&store, move |store| store.save_state(&to_save)).await {
                             Ok(()) => {
                                 state_tx.send_replace(next);
@@ -702,41 +1004,60 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
                     let _ = reply.send(result);
                 }
                 Some(read) = reads.recv() => {
-                    state_tx.send_if_modified(|state| apply_read(state, &mut shown, read));
+                    if read.epoch == shared_reads.epoch.load(Ordering::SeqCst) {
+                        let before = drivers_own(&state_tx.borrow());
+                        state_tx.send_if_modified(|state| apply_read(state, read));
+                        let to_save = drivers_own(&state_tx.borrow());
+                        // An issue that closed took its "needs you" items with it.
+                        if before.needs_you != to_save.needs_you
+                            && let Err(error) =
+                                with_store(&store, move |store| store.save_state(&to_save)).await
+                        {
+                            tracing::error!("cannot write the run log: {error:#}");
+                        }
+                    }
+                    shared_reads.arrived.send_modify(|count| *count += 1);
                 }
                 Some((event, applied)) = events.recv() => {
                     let mut next = state_tx.borrow().clone();
                     let mut next_failures = failures;
+                    let ended = matches!(event, Event::IssueEnded { .. });
                     apply_event(&mut next, &mut next_failures, event);
-                    let to_save = drivers_own(&next, &shown);
-                    let saved = with_store(&store, move |store| {
-                        store.save_state(&to_save)?;
-                        store.save_failures(next_failures)
-                    })
-                    .await;
-                    if let Err(error) = saved {
-                        // What happened, happened: show it even if the run log missed it.
-                        tracing::error!("cannot write the run log: {error:#}");
+                    let changed = *state_tx.borrow() != next;
+                    if changed || failures != next_failures {
+                        let to_save = drivers_own(&next);
+                        let saved = with_store(&store, move |store| {
+                            store.save_state(&to_save)?;
+                            store.save_failures(next_failures)
+                        })
+                        .await;
+                        if let Err(error) = saved {
+                            // What happened, happened: show it even if the run log missed it.
+                            tracing::error!("cannot write the run log: {error:#}");
+                        }
                     }
                     failures = next_failures;
-                    state_tx.send_replace(next);
+                    if ended {
+                        shared_reads.outdated();
+                    }
+                    if changed {
+                        state_tx.send_replace(next);
+                    }
                     let _ = applied.send(());
                 }
             }
         }
     });
-    Handle {
-        commands,
-        state: state_rx,
-        store: handle_store,
-    }
+    handle
 }
 
 /// Reads the launched milestone from GitHub every `interval`, and at once when the launched
-/// milestone changes. Ends when the driver task has ended.
+/// milestone changes or a refresh is asked for. Ends when the driver task has ended.
 async fn poll_loop<G: Github>(
     github: Arc<G>,
     config: DriverConfig,
+    store: SharedStore,
+    shared: Arc<Reads>,
     mut state: watch::Receiver<DashboardState>,
     reads: mpsc::Sender<Read>,
 ) {
@@ -748,12 +1069,20 @@ async fn poll_loop<G: Github>(
             }
             continue;
         };
-        let result = match github.milestone_issues(&milestone).await {
-            Ok(issues) => Ok(picker::groups(
+        let epoch = shared.epoch.load(Ordering::SeqCst);
+        let read = match github.milestone_issues(&milestone).await {
+            Ok(issues) => with_store(&store, |store| store.last_steps())
+                .await
+                .map(|log| (issues, log)),
+            Err(error) => Err(error),
+        };
+        let result = match read {
+            Ok((issues, log)) => Ok(picker::groups(
                 &issues,
                 &milestone,
                 &config.owner,
                 &config.no_auto_merge_labels,
+                &log,
             )),
             Err(error) => {
                 tracing::warn!(%milestone, "cannot read the milestone from GitHub: {error:#}");
@@ -764,12 +1093,14 @@ async fn poll_loop<G: Github>(
             milestone: milestone.clone(),
             result,
             at: now_unix(),
+            epoch,
         };
         if reads.send(read).await.is_err() {
             return;
         }
         tokio::select! {
             () = tokio::time::sleep(config.interval) => {}
+            () = shared.refresh.notified() => {}
             changed = state.wait_for(|s| s.milestone.as_deref() != Some(milestone.as_str())) => {
                 if changed.is_err() {
                     return;
@@ -779,22 +1110,52 @@ async fn poll_loop<G: Github>(
     }
 }
 
-/// An issue the worker takes, with where its branch starts.
+/// Where an issue's run begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Implement,
+    Review,
+    Ci,
+    /// Only the merge is left; the branch may have to be updated and CI to pass again.
+    Merge,
+}
+
+impl From<Step> for Stage {
+    fn from(step: Step) -> Self {
+        match step {
+            Step::Implement => Self::Implement,
+            Step::Review => Self::Review,
+            Step::Ci => Self::Ci,
+        }
+    }
+}
+
+/// An issue the worker takes, and where its run begins.
 struct Job {
     issue: Issue,
     branch: String,
-    /// `None` when a restart resumes the issue and the base is no longer known.
+    /// What the worktree starts from, when it has to be made.
+    from: String,
+    /// `None` when a PR is there already, or a restart no longer knows it.
     base: Option<Base>,
-    /// The worktree, when a restart resumes the issue.
-    worktree: Option<PathBuf>,
-    /// The interrupted step a restart resumes.
-    resume: Option<StepRecord>,
+    begin: Stage,
+    /// The unfinished step a restart goes on with, in the same row of the run log.
+    interrupted: Option<StepRecord>,
+    /// The session to go on with instead of starting a fresh one, and what to tell it.
+    session: Option<(String, &'static str)>,
+    /// What a fresh implement session has to know about earlier work on the issue.
+    note: Option<String>,
+    /// The owner handed back the issue's PR: its review begins with their comments.
+    handed_back: bool,
+    /// The driver assigns the issue itself, because no fresh implement session will.
+    claim: bool,
 }
 
 /// What every step of one issue needs.
 struct IssueCtx {
     milestone: String,
     number: u64,
+    /// With the PR once there is one.
     issue: IssueRef,
     branch: String,
     worktree: PathBuf,
@@ -804,16 +1165,32 @@ struct IssueCtx {
 /// How a session starts.
 enum Start {
     Fresh(String),
-    Resume { session_id: String, prompt: String },
+    /// `fresh` starts a new session when `claude` no longer has this one.
+    Resume {
+        session_id: String,
+        prompt: String,
+        fresh: String,
+    },
 }
 
 /// What the between-issues pass remembers from one read to the next.
 #[derive(Default)]
 struct Tidy {
-    /// Branches of merged PRs whose worktree was kept, so each is reported once.
-    kept: HashSet<String>,
-    /// `(PR, head)` of merges GitHub refused.
-    failed_merges: HashSet<(u64, String)>,
+    /// Branches of merged PRs whose worktree is gone.
+    removed: HashSet<String>,
+    /// `(PR, head)` the driver merged, or tried to, or updated: once per head.
+    taken: HashSet<(u64, String)>,
+    /// `(PR, base)` the driver moved to a new base.
+    retargeted: HashSet<(u64, String)>,
+}
+
+/// What the between-issues pass leaves to do.
+enum Between {
+    Nothing,
+    /// It changed the milestone: read it again before the pick.
+    Changed,
+    /// An approved PR has to be updated and pass CI again before its merge.
+    Finish(Box<Job>),
 }
 
 /// The task that picks issues and takes each through its steps, one at a time.
@@ -824,20 +1201,22 @@ struct Worker<G, R, W> {
     store: SharedStore,
     config: DriverConfig,
     events: mpsc::Sender<Report>,
+    reads: Arc<Reads>,
     /// Where the driver task finds the running issue's kill switch for Stop.
     kill: KillSlot,
 }
 
 impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
-    /// While the pipeline runs: pick the next issue (or resume the interrupted one), take it
-    /// through its steps, report how it ended; idle until GitHub changes when nothing is
-    /// ready. Ends when the driver task has ended.
+    /// While the pipeline runs: pick the next issue (or go on with the interrupted one), take
+    /// it through its steps, report how it ended; idle until the next read of GitHub when
+    /// nothing is ready. Ends when the driver task has ended.
     async fn work(
         self,
         mut state: watch::Receiver<DashboardState>,
         mut resume: Option<StepRecord>,
     ) {
         let mut tidy = Tidy::default();
+        let mut reads = self.reads.arrived.subscribe();
         loop {
             let resuming = resume.is_some();
             let milestone = match state
@@ -850,67 +1229,55 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 Ok(current) => current.milestone.clone(),
                 Err(_) => return,
             };
-            let Some(milestone) = milestone else {
-                if !idle(&mut state).await {
+            let switch = KillSwitch::default();
+            *self.kill.lock().expect("kill lock poisoned") = Some(switch.clone());
+            reads.borrow_and_update();
+            let job = match milestone.as_deref() {
+                Some(milestone) => match self.next_job(milestone, &mut resume, &mut tidy).await {
+                    Ok(Some(job)) => Some(job),
+                    Ok(None) => continue,
+                    Err(Idle) => None,
+                },
+                None => None,
+            };
+            let (Some(milestone), Some(job)) = (milestone, job) else {
+                if !idle(&mut state, &mut reads).await {
                     return;
                 }
                 continue;
             };
-            let switch = KillSwitch::default();
-            *self.kill.lock().expect("kill lock poisoned") = Some(switch.clone());
-            let issues = match self.github.milestone_issues(&milestone).await {
-                Ok(issues) => issues,
-                Err(error) => {
-                    tracing::warn!(%milestone, "cannot read the milestone: {error:#}");
-                    if !idle(&mut state).await {
-                        return;
-                    }
-                    continue;
-                }
+            // Show the issue as running before any work on it, so a Pause from now on lets it
+            // finish. A state that drops the step was paused or stopped while GitHub was
+            // read: skip the issue.
+            let number = job.issue.number;
+            let mut issue = issue_ref(&job.issue);
+            issue.pr = open_pr(&job.issue).map(pr_link);
+            let (step, log) = match job.begin {
+                Stage::Implement => (
+                    Step::Implement,
+                    Some(format!("/api/transcripts/{number}/setup.log")),
+                ),
+                Stage::Review => (Step::Review, None),
+                Stage::Ci | Stage::Merge => (Step::Ci, None),
             };
-            let job = match resume.take() {
-                Some(step) => match self.resume_job(step, &issues).await {
-                    Some(job) => job,
-                    None => continue,
-                },
-                None => {
-                    if self.between_issues(&issues, &mut tidy).await {
-                        // A merge changed the milestone: read it again before the pick.
-                        continue;
-                    }
-                    let Some(pick) = picker::next(&issues, &milestone, &self.config.owner) else {
-                        if !idle(&mut state).await {
-                            return;
-                        }
-                        continue;
-                    };
-                    // Show the issue as running before any work on it, so a Pause from
-                    // now on lets it finish. A state that drops the step was paused or
-                    // stopped while GitHub was read: skip the pick.
-                    let number = pick.issue.number;
-                    let setup_log = format!("/api/transcripts/{number}/setup.log");
-                    self.started(&issue_ref(pick.issue), Step::Implement, Some(setup_log))
-                        .await;
-                    if state
-                        .borrow()
-                        .running
-                        .as_ref()
-                        .is_none_or(|running| running.issue.number != number)
-                    {
-                        continue;
-                    }
-                    Job {
-                        branch: worktree::branch_name(pick.issue),
-                        issue: pick.issue.clone(),
-                        base: Some(pick.base),
-                        worktree: None,
-                        resume: None,
-                    }
+            self.started(&issue, step, log).await;
+            if state
+                .borrow()
+                .running
+                .as_ref()
+                .is_none_or(|running| running.issue.number != number)
+            {
+                if let Some(step) = job.interrupted {
+                    self.end_row(step.id, store::Outcome::Killed).await;
                 }
-            };
-            let issue = issue_ref(&job.issue);
+                continue;
+            }
             let ending = self.run_issue(&milestone, job, switch.signal()).await;
             self.kill.lock().expect("kill lock poisoned").take();
+            tracing::info!(issue = number, ?ending, "the issue ended");
+            if matches!(ending, Ending::Failed(_) | Ending::Killed) {
+                self.keep_claimed(&milestone, number).await;
+            }
             // The next pick waits until the state shows how this issue ended (a pause).
             if !self.publish(Event::IssueEnded { issue, ending }).await {
                 return;
@@ -918,72 +1285,165 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         }
     }
 
-    /// The job that resumes an interrupted step, or `None` (with the step ended as failed)
-    /// when its issue is no longer open in the milestone or its worktree is unknown.
+    /// The job to run now. `Ok(None)`: look again at once. `Err`: wait for the next read of
+    /// GitHub.
+    async fn next_job(
+        &self,
+        milestone: &str,
+        resume: &mut Option<StepRecord>,
+        tidy: &mut Tidy,
+    ) -> Result<Option<Job>, Idle> {
+        let issues = match self.github.milestone_issues(milestone).await {
+            Ok(issues) => issues,
+            Err(error) => {
+                tracing::warn!(%milestone, "cannot read the milestone: {error:#}");
+                return Err(Idle);
+            }
+        };
+        if let Some(step) = resume.take() {
+            let job = self.resume_job(step, &issues).await;
+            if job.is_none() {
+                self.publish(Event::NothingToResume).await;
+            }
+            return Ok(job);
+        }
+        let log = match with_store(&self.store, |store| store.last_steps()).await {
+            Ok(log) => log,
+            Err(error) => {
+                tracing::error!("cannot read the run log: {error:#}");
+                return Err(Idle);
+            }
+        };
+        match self.between_issues(&issues, &log, tidy).await {
+            Between::Nothing => {}
+            Between::Changed => {
+                self.reads.outdated();
+                return Ok(None);
+            }
+            Between::Finish(job) => return Ok(Some(*job)),
+        }
+        let choice = picker::choose(
+            &issues,
+            milestone,
+            &self.config.owner,
+            self.config.max_waiting_prs,
+            &log,
+        );
+        match choice {
+            Choice::Start(pick) => {
+                let last = log.get(&pick.issue.number);
+                Ok(Some(start_job(pick.issue, pick.base, last, |step| {
+                    self.session_id_of(step)
+                })))
+            }
+            Choice::Continue { issue, step } => {
+                let last = log.get(&issue.number);
+                Ok(continue_job(issue, step, last, |step| {
+                    self.session_id_of(step)
+                }))
+            }
+            Choice::Hold(hold) => {
+                self.publish(Event::Hold(Some(hold))).await;
+                Err(Idle)
+            }
+            Choice::Idle => {
+                self.publish(Event::Hold(None)).await;
+                Err(Idle)
+            }
+        }
+    }
+
+    /// The job that goes on with the issue a restart interrupted, or `None` (with the step
+    /// ended) when its issue is no longer open in the milestone.
     async fn resume_job(&self, step: StepRecord, issues: &[Issue]) -> Option<Job> {
-        let issue = issues
-            .iter()
-            .find(|issue| issue.number == step.issue && issue.open);
-        let (Some(issue), Some(worktree)) = (issue, step.worktree.clone()) else {
-            tracing::warn!(issue = step.issue, "cannot resume the interrupted step");
-            self.end_row(step.id, store::Outcome::Failed).await;
+        let found = issues.iter().find(|issue| issue.number == step.issue);
+        let Some(issue) = found.filter(|issue| issue.open) else {
+            tracing::info!(issue = step.issue, "the interrupted issue is over");
+            if step.outcome.is_none() {
+                let outcome = match found {
+                    Some(_) => store::Outcome::Done,
+                    None => store::Outcome::Failed,
+                };
+                self.end_row(step.id, outcome).await;
+            }
             return None;
         };
+        let interrupted = step.outcome.is_none();
+        let begin = match step.step {
+            step if interrupted => step.into(),
+            Step::Implement => Stage::Review,
+            Step::Review | Step::Ci => Stage::Ci,
+        };
+        let branch = step
+            .branch
+            .clone()
+            .unwrap_or_else(|| worktree::branch_name(issue));
         Some(Job {
-            branch: step
-                .branch
-                .clone()
-                .unwrap_or_else(|| worktree::branch_name(issue)),
+            from: format!("origin/{}", start_point(issue, &branch, begin)),
+            branch,
             issue: issue.clone(),
             base: None,
-            worktree: Some(worktree),
-            resume: Some(step),
+            begin,
+            interrupted: interrupted.then_some(step),
+            session: None,
+            note: None,
+            handed_back: false,
+            claim: false,
         })
     }
 
-    /// Takes one issue through its worktree, implement, review and CI.
+    /// Takes one issue through its worktree, implement, review, CI and the merge, from where
+    /// its job begins.
     async fn run_issue(&self, milestone: &str, job: Job, kill: KillSignal) -> Ending {
         let number = job.issue.number;
-        let issue = issue_ref(&job.issue);
-        let worktree = match job.worktree {
-            Some(worktree) => worktree,
-            None => {
-                let base = job.base.as_ref().map_or(picker::MAIN, Base::branch);
-                let prepared = self
-                    .workspace
-                    .prepare(number, &job.branch, &format!("origin/{base}"), kill.clone())
-                    .await;
-                match prepared {
-                    Ok(Prepared::Ready(worktree)) => worktree,
-                    Ok(Prepared::Killed) => return Ending::Killed,
-                    Err(error) => {
-                        return Ending::Failed(format!("cannot create the worktree: {error:#}"));
-                    }
+        if job.claim
+            && let Err(error) = self.github.assign(number, &self.config.owner).await
+        {
+            return Ending::Failed(format!("cannot assign #{number} on GitHub: {error:#}"));
+        }
+        let prepared = self
+            .workspace
+            .prepare(number, &job.branch, &job.from, kill.clone())
+            .await;
+        let worktree = match prepared {
+            Ok(Prepared::Ready(worktree)) => worktree,
+            Ok(Prepared::Killed) => {
+                if let Some(step) = job.interrupted {
+                    self.end_row(step.id, store::Outcome::Killed).await;
                 }
+                return Ending::Killed;
+            }
+            Err(error) => {
+                if let Some(step) = job.interrupted {
+                    self.end_row(step.id, store::Outcome::Failed).await;
+                }
+                return Ending::Failed(format!("cannot create the worktree: {error:#}"));
             }
         };
-        let ctx = IssueCtx {
+        let mut ctx = IssueCtx {
             milestone: milestone.to_owned(),
             number,
-            issue,
-            branch: job.branch,
+            issue: issue_ref(&job.issue),
+            branch: job.branch.clone(),
             worktree,
             kill,
         };
-        let mut resume = job.resume;
-        let resumed_step = resume.as_ref().map(|step| step.step);
+        let mut interrupted = job.interrupted;
+        let mut session = job.session;
 
-        if resumed_step.is_none() || resumed_step == Some(Step::Implement) {
-            let start = match resume.take() {
-                Some(step) => self
-                    .resume_start(&step, || {
-                        implement_prompt(number, &ctx.branch, job.base.as_ref())
-                    })
-                    .map(|start| (step.id, start)),
-                None => None,
-            };
+        if job.begin == Stage::Implement {
+            let mut fresh = implement_prompt(
+                &self.config.implement,
+                number,
+                &ctx.branch,
+                job.base.as_ref(),
+            );
+            if let Some(note) = &job.note {
+                let _ = write!(fresh, "\n\n{note}");
+            }
+            let (row, start) = self.begin(interrupted.take(), session.take(), fresh);
             if let Err(ending) = self
-                .implement(&ctx, job.issue.comment_count, job.base.as_ref(), start)
+                .implement(&ctx, job.issue.comment_count, row, start)
                 .await
             {
                 return ending;
@@ -991,95 +1451,205 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         }
         let pr = match self.open_pr(&ctx).await {
             Ok(pr) => pr,
-            Err(ending) => return ending,
+            Err(ending) => {
+                if let Some(step) = interrupted {
+                    self.end_row(step.id, store::Outcome::Failed).await;
+                }
+                return ending;
+            }
         };
-        if resumed_step != Some(Step::Ci) {
-            let start = match resume.take() {
-                Some(step) => self
-                    .resume_start(&step, || review_prompt(pr))
-                    .map(|start| (step.id, start)),
-                None => None,
-            };
-            if let Err(ending) = self.review(&ctx, pr, start).await {
+        ctx.issue.pr = Some(pr.clone());
+        let pr = pr.number;
+        if job.begin <= Stage::Review {
+            let fresh = review_prompt(pr, job.handed_back);
+            let (row, start) = self.begin(interrupted.take(), session.take(), fresh);
+            if let Err(ending) = self.review(&ctx, row, start).await {
                 return ending;
             }
         }
-        let (ending, attempt) = self.ci(&ctx, pr, resume.take(), 1, None).await;
-        if ending != Ending::Done {
-            return ending;
+        if job.begin <= Stage::Ci {
+            let ending = self.ci(&ctx, pr, interrupted.take(), None).await;
+            if ending != Ending::Done {
+                return ending;
+            }
         }
-        self.merge_or_hand_over(&ctx, pr, attempt).await
+        self.merge_or_hand_over(&ctx, pr).await
+    }
+
+    /// How a step's session begins: the interrupted step goes on in its own row, resuming its
+    /// session when its id is known (from the run log, else from its transcript); a session
+    /// the owner handed back goes on in a new row; else `fresh` starts one.
+    fn begin(
+        &self,
+        interrupted: Option<StepRecord>,
+        session: Option<(String, &'static str)>,
+        fresh: String,
+    ) -> (Option<(i64, u32)>, Start) {
+        let row = interrupted.as_ref().map(|step| (step.id, step.attempt));
+        let session = match interrupted {
+            Some(step) => self
+                .session_id_of(&step)
+                .map(|session_id| (session_id, INTERRUPTED_PROMPT)),
+            None => session,
+        };
+        let start = match session {
+            Some((session_id, prompt)) => Start::Resume {
+                session_id,
+                prompt: prompt.to_owned(),
+                fresh,
+            },
+            None => Start::Fresh(fresh),
+        };
+        (row, start)
+    }
+
+    /// An issue that stopped or failed stays assigned, so the driver does not take it again
+    /// before the owner hands it back, even when it ended before its session claimed it.
+    async fn keep_claimed(&self, milestone: &str, number: u64) {
+        let unassigned = match self.github.milestone_issues(milestone).await {
+            Ok(issues) => issues
+                .iter()
+                .any(|issue| issue.number == number && issue.open && issue.assignees.is_empty()),
+            Err(_) => true,
+        };
+        if unassigned && let Err(error) = self.github.assign(number, &self.config.owner).await {
+            tracing::warn!(issue = number, "cannot assign the issue: {error:#}");
+        }
     }
 
     /// Between issues: merges every PR of the milestone the gate lets through (an
-    /// interrupted merge step, or `auto-merge` added after the hand-over), and removes the
-    /// worktree and local branch of every merged PR, whoever merged it. A worktree it must
-    /// keep goes to "needs you", once per branch; a merge GitHub refused is not tried again
-    /// at the same head. Returns whether it merged a PR.
-    async fn between_issues(&self, issues: &[Issue], tidy: &mut Tidy) -> bool {
-        let mut merged_any = false;
+    /// interrupted merge step, or `auto-merge` added after the hand-over), points a PR whose
+    /// base PR merged at that one's base, and removes the worktree and local branch of every
+    /// merged PR, whoever merged it. A worktree it must keep is in "needs you" until it is
+    /// gone; a merge GitHub refused is not tried again at the same head.
+    async fn between_issues(&self, issues: &[Issue], log: &LastSteps, tidy: &mut Tidy) -> Between {
+        let mut changed = false;
+        let mut finish = None;
         for issue in issues {
             for pr in &issue.pull_requests {
                 match pr.state {
-                    PrState::Open if issue.open => {
-                        let decision = merge_gate(
+                    PrState::Open
+                        if issue.open
+                            && picker::back_at(issue, &self.config.owner, log).is_none() =>
+                    {
+                        if let Some(base) = new_base(issues, pr) {
+                            if tidy.retargeted.insert((pr.number, base.to_owned())) {
+                                changed |= self.retarget(issue.number, pr, base).await;
+                            }
+                            continue;
+                        }
+                        let taken = (pr.number, pr.head_commit.clone());
+                        if tidy.taken.contains(&taken) {
+                            continue;
+                        }
+                        let decision = picker::merge_decision(
                             issue,
                             pr,
                             &self.config.owner,
                             &self.config.no_auto_merge_labels,
+                            log,
                         );
-                        let attempt = (pr.number, pr.head_commit.clone());
-                        if decision == MergeDecision::Merge
-                            && !tidy.failed_merges.contains(&attempt)
-                        {
-                            match self.merge(issue.number, pr).await {
-                                Ok(()) => merged_any = true,
-                                Err(error) => {
-                                    tidy.failed_merges.insert(attempt);
-                                    self.publish(Event::MergeRefused {
-                                        issue: issue_ref(issue),
-                                        reason: format!(
-                                            "cannot merge PR #{}: {error:#}",
-                                            pr.number
-                                        ),
-                                    })
-                                    .await;
+                        match decision {
+                            MergeDecision::Merge => {
+                                tidy.taken.insert(taken);
+                                match self.merge(issue.number, pr).await {
+                                    Ok(()) => changed = true,
+                                    Err(error) => {
+                                        self.publish(Event::MergeRefused {
+                                            issue: IssueRef {
+                                                pr: Some(pr_link(pr)),
+                                                ..issue_ref(issue)
+                                            },
+                                            reason: format!(
+                                                "cannot merge PR #{}: {error:#}",
+                                                pr.number
+                                            ),
+                                        })
+                                        .await;
+                                    }
                                 }
                             }
+                            MergeDecision::UpdateBranch if finish.is_none() => {
+                                finish = Some((taken, finish_job(issue, pr)));
+                            }
+                            MergeDecision::UpdateBranch
+                            | MergeDecision::Undecided
+                            | MergeDecision::Wait(_) => {}
                         }
                     }
-                    PrState::Merged if !tidy.kept.contains(&pr.head_branch) => {
-                        match self
-                            .workspace
-                            .remove(&pr.head_branch, &pr.head_commit)
-                            .await
-                        {
-                            Ok(Removal::Removed) => tracing::info!(
-                                issue = issue.number,
-                                branch = %pr.head_branch,
-                                "removed the merged PR's worktree"
-                            ),
-                            Ok(Removal::Absent) => {}
-                            Ok(Removal::Refused(reason)) => {
-                                tidy.kept.insert(pr.head_branch.clone());
-                                self.publish(Event::WorktreeKept {
-                                    issue: issue_ref(issue),
-                                    reason,
-                                })
-                                .await;
-                            }
-                            Err(error) => tracing::warn!(
-                                issue = issue.number,
-                                branch = %pr.head_branch,
-                                "cannot remove the merged PR's worktree: {error:#}"
-                            ),
-                        }
+                    PrState::Merged if !tidy.removed.contains(&pr.head_branch) => {
+                        self.remove_worktree(issue, pr, tidy).await;
                     }
                     _ => {}
                 }
             }
         }
-        merged_any
+        match finish {
+            // After a merge the milestone is read again first: the PR may be further behind.
+            _ if changed => Between::Changed,
+            Some((taken, job)) => {
+                tidy.taken.insert(taken);
+                Between::Finish(Box::new(job))
+            }
+            None => Between::Nothing,
+        }
+    }
+
+    async fn remove_worktree(&self, issue: &Issue, pr: &PullRequest, tidy: &mut Tidy) {
+        match self
+            .workspace
+            .remove(&pr.head_branch, &pr.head_commit)
+            .await
+        {
+            Ok(Removal::Removed) => {
+                tracing::info!(
+                    issue = issue.number,
+                    branch = %pr.head_branch,
+                    "removed the merged PR's worktree"
+                );
+                tidy.removed.insert(pr.head_branch.clone());
+                self.publish(Event::WorktreeGone {
+                    issue: issue.number,
+                })
+                .await;
+            }
+            Ok(Removal::Absent) => {
+                tidy.removed.insert(pr.head_branch.clone());
+                self.publish(Event::WorktreeGone {
+                    issue: issue.number,
+                })
+                .await;
+            }
+            Ok(Removal::Refused(reason)) => {
+                self.publish(Event::WorktreeKept {
+                    issue: IssueRef {
+                        pr: Some(pr_link(pr)),
+                        ..issue_ref(issue)
+                    },
+                    reason,
+                })
+                .await;
+            }
+            Err(error) => tracing::warn!(
+                issue = issue.number,
+                branch = %pr.head_branch,
+                "cannot remove the merged PR's worktree: {error:#}"
+            ),
+        }
+    }
+
+    /// Points `pr` at `base`, now that the PR it was stacked on merged there.
+    async fn retarget(&self, number: u64, pr: &PullRequest, base: &str) -> bool {
+        match self.github.retarget(pr.number, base).await {
+            Ok(()) => {
+                tracing::info!(issue = number, pr = pr.number, %base, "retargeted");
+                true
+            }
+            Err(error) => {
+                tracing::warn!(issue = number, pr = pr.number, "cannot retarget: {error:#}");
+                false
+            }
+        }
     }
 
     /// Merges `pr` of issue `number` at the head the gate saw, through the GitHub API.
@@ -1097,15 +1667,14 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
 
     /// Merge or hand over: merges the PR when the gate lets it through, updating a branch
     /// behind main first (CI, with its fix-ci sessions, must pass again), and otherwise
-    /// leaves it to the owner, whose "waiting for your merge" group shows it. `attempt` is
-    /// the last CI step's.
-    async fn merge_or_hand_over(&self, ctx: &IssueCtx, pr: u64, mut attempt: u32) -> Ending {
+    /// leaves it to the owner, whose "waiting for your merge" group shows it.
+    async fn merge_or_hand_over(&self, ctx: &IssueCtx, pr: u64) -> Ending {
         let mut updates = 0;
         let mut undecided = 0;
         let mut kill = ctx.kill.clone();
         loop {
             if kill.is_requested() {
-                return Ending::Killed;
+                return self.stopped_before_the_merge(ctx).await;
             }
             let issue = match self.read_issue(ctx).await {
                 Ok(issue) => issue,
@@ -1122,14 +1691,6 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             if found.state == PrState::Merged {
                 return Ending::Done;
             }
-            if found.merge_state == MergeState::Unknown && undecided < MAX_UNDECIDED_READS {
-                undecided += 1;
-                tokio::select! {
-                    () = tokio::time::sleep(self.config.interval) => {}
-                    () = kill.requested() => return Ending::Killed,
-                }
-                continue;
-            }
             match merge_gate(
                 &issue,
                 found,
@@ -1139,6 +1700,22 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 MergeDecision::Wait(reason) => {
                     tracing::info!(issue = ctx.number, pr, %reason, "waits for the owner's merge");
                     return Ending::Done;
+                }
+                // The between-issues pass asks again at every later read.
+                MergeDecision::Undecided if undecided >= MAX_UNDECIDED_READS => {
+                    tracing::info!(
+                        issue = ctx.number,
+                        pr,
+                        "GitHub has not decided on the merge"
+                    );
+                    return Ending::Done;
+                }
+                MergeDecision::Undecided => {
+                    undecided += 1;
+                    tokio::select! {
+                        () = tokio::time::sleep(self.config.interval) => {}
+                        () = kill.requested() => {}
+                    }
                 }
                 MergeDecision::Merge => {
                     return match self.merge(ctx.number, found).await {
@@ -1162,29 +1739,25 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     tracing::info!(issue = ctx.number, pr, "updated with main");
                     updates += 1;
                     undecided = 0;
-                    let (ending, last) = self.ci(ctx, pr, None, attempt + 1, Some(old_head)).await;
+                    let ending = self.ci(ctx, pr, None, Some(old_head)).await;
                     if ending != Ending::Done {
                         return ending;
                     }
-                    attempt = last;
                 }
             }
         }
     }
 
-    /// How an interrupted step's session starts again: resumed when its id is known (from
-    /// the run log, else from its transcript), else afresh with `fresh`'s prompt.
-    fn resume_start(&self, step: &StepRecord, fresh: impl FnOnce() -> String) -> Option<Start> {
-        Some(match self.session_id_of(step) {
-            Some(session_id) => Start::Resume {
-                session_id,
-                prompt: INTERRUPTED_PROMPT.to_owned(),
-            },
-            None => Start::Fresh(fresh()),
-        })
+    /// The owner's Stop came between two steps. The run log says so, or the next Start would
+    /// merge the PR they stopped.
+    async fn stopped_before_the_merge(&self, ctx: &IssueCtx) -> Ending {
+        if let Ok((row, _)) = self.open_row(ctx, Step::Ci).await {
+            self.end_row(row, store::Outcome::Killed).await;
+        }
+        Ending::Killed
     }
 
-    /// An interrupted step's session id: from the run log, else from its transcript.
+    /// A step's session id: from the run log, else from its transcript.
     fn session_id_of(&self, step: &StepRecord) -> Option<String> {
         step.session_id.clone().or_else(|| {
             let transcript = runner::transcript_path(
@@ -1197,23 +1770,22 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         })
     }
 
-    /// Implement: a fresh session runs the implement skill (or the interrupted one resumes),
-    /// then GitHub says how it went.
+    /// Implement: a session runs the project's implement command, then GitHub says how it
+    /// went. `row` is the step's row in the run log and its attempt, when it has one.
     async fn implement(
         &self,
         ctx: &IssueCtx,
         comments_before: u32,
-        base: Option<&Base>,
-        resumed: Option<(i64, Start)>,
+        row: Option<(i64, u32)>,
+        start: Start,
     ) -> Result<(), Ending> {
-        let (row, start) = match resumed {
-            Some(resumed) => resumed,
-            None => (
-                self.open_row(ctx, Step::Implement, 1).await?,
-                Start::Fresh(implement_prompt(ctx.number, &ctx.branch, base)),
-            ),
+        let (row, attempt) = match row {
+            Some(row) => row,
+            None => self.open_row(ctx, Step::Implement).await?,
         };
-        let outcome = self.session(ctx, Step::Implement, row, 1, start).await?;
+        let outcome = self
+            .session(ctx, Step::Implement, row, attempt, start)
+            .await?;
         let error = self.session_error(row, Step::Implement, &outcome).await?;
         let after = self.read_issue(ctx).await.map_err(|error| {
             Ending::Failed(format!(
@@ -1231,18 +1803,26 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         let outcome = implement_outcome(comments_before, &after);
         self.end_row(row, outcome).await;
         match outcome {
-            store::Outcome::Done => Ok(()),
-            store::Outcome::Stopped => {
-                if !after.has_label(picker::NEEDS_DESIGN)
-                    && let Err(error) = self
-                        .github
-                        .add_label(ctx.number, picker::NEEDS_DESIGN)
-                        .await
+            store::Outcome::Done => {
+                // The assignee says whose turn it is: without one, the owner has handed the
+                // issue back.
+                if after.assignees.is_empty()
+                    && let Err(error) = self.github.assign(ctx.number, &self.config.owner).await
                 {
-                    tracing::warn!(issue = ctx.number, "cannot add needs-design: {error:#}");
+                    tracing::warn!(issue = ctx.number, "cannot assign the issue: {error:#}");
                 }
+                Ok(())
+            }
+            store::Outcome::Stopped if after.has_label(picker::NEEDS_DESIGN) => {
                 Err(Ending::Stopped)
             }
+            store::Outcome::Stopped => Err(match self.add_needs_design(ctx).await {
+                Ok(()) => Ending::Stopped,
+                Err(error) => Ending::Failed(format!(
+                    "stopped with a question on the issue, but cannot add needs-design: \
+                     {error:#}"
+                )),
+            }),
             store::Outcome::Failed | store::Outcome::Killed => {
                 Err(Ending::Failed(error.unwrap_or_else(|| {
                     "the implement session ended without a PR or a question".to_owned()
@@ -1251,21 +1831,38 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         }
     }
 
-    /// Review: a fresh session runs the review skill on the PR.
+    /// Without the label the driver would take the issue again before its question is
+    /// answered.
+    async fn add_needs_design(&self, ctx: &IssueCtx) -> anyhow::Result<()> {
+        let mut tries = 1;
+        loop {
+            let added = self
+                .github
+                .add_label(ctx.number, picker::NEEDS_DESIGN)
+                .await;
+            match added {
+                Err(error) if tries < LABEL_TRIES => {
+                    tracing::warn!(issue = ctx.number, "cannot add needs-design: {error:#}");
+                    tries += 1;
+                    tokio::time::sleep(self.config.interval).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Review: a session runs the review skill on the PR.
     async fn review(
         &self,
         ctx: &IssueCtx,
-        pr: u64,
-        resumed: Option<(i64, Start)>,
+        row: Option<(i64, u32)>,
+        start: Start,
     ) -> Result<(), Ending> {
-        let (row, start) = match resumed {
-            Some(resumed) => resumed,
-            None => (
-                self.open_row(ctx, Step::Review, 1).await?,
-                Start::Fresh(review_prompt(pr)),
-            ),
+        let (row, attempt) = match row {
+            Some(row) => row,
+            None => self.open_row(ctx, Step::Review).await?,
         };
-        let outcome = self.session(ctx, Step::Review, row, 1, start).await?;
+        let outcome = self.session(ctx, Step::Review, row, attempt, start).await?;
         if let Some(error) = self.session_error(row, Step::Review, &outcome).await? {
             self.end_row(row, store::Outcome::Failed).await;
             return Err(Ending::Failed(format!(
@@ -1277,66 +1874,65 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 
     /// CI: wait for CI on the PR's head commit; red starts a fix-ci session, at most
-    /// [`MAX_FIX_CI`] times. Each wait (with its fix-ci session) is one `ci` step, numbered
-    /// from `first_attempt`. `old_head`, after an update-branch, is the head before it: the
-    /// first wait looks only at a newer one. Returns the ending and the last step's attempt.
+    /// [`MAX_FIX_CI`] times, counted from the run log, so a restart gives no new ones. Each
+    /// wait (with its fix-ci session) is one `ci` step. `old_head`, after an update-branch,
+    /// is the head before it: the first wait looks only at a newer one.
     async fn ci(
         &self,
         ctx: &IssueCtx,
         pr: u64,
         mut resumed: Option<StepRecord>,
-        first_attempt: u32,
         mut old_head: Option<String>,
-    ) -> (Ending, u32) {
-        // A resumed step keeps counting from the round's first attempt, so a restart gives
-        // no new fix-ci sessions.
-        let first = first_attempt;
-        let mut attempt = first_attempt;
+    ) -> Ending {
         loop {
-            let (row, interrupted_fix) = match resumed.take() {
+            let ((row, attempt), interrupted_fix) = match resumed.take() {
                 Some(step) => {
-                    attempt = step.attempt;
                     // A fix-ci session ran when the step has a session id, in the run log
                     // or its transcript; otherwise the driver was waiting for CI.
                     let start = self.session_id_of(&step).map(|session_id| Start::Resume {
                         session_id,
                         prompt: INTERRUPTED_PROMPT.to_owned(),
+                        fresh: fix_ci_prompt(pr),
                     });
-                    (step.id, start)
+                    ((step.id, step.attempt), start)
                 }
-                None => match self.open_row(ctx, Step::Ci, attempt).await {
+                None => match self.open_row(ctx, Step::Ci).await {
                     Ok(row) => (row, None),
-                    Err(ending) => return (ending, attempt),
+                    Err(ending) => return ending,
                 },
             };
             if let Some(start) = interrupted_fix {
                 if let Err(ending) = self.fix_ci(ctx, row, attempt, start, None).await {
-                    return (ending, attempt);
+                    return ending;
                 }
-                attempt += 1;
                 continue;
             }
             self.started(&ctx.issue, Step::Ci, None).await;
             let wait = self.wait_for_ci(ctx, pr, old_head.take().as_deref()).await;
-            match ci_next(wait, attempt - first + 1) {
+            let number = ctx.number;
+            let steps = with_store(&self.store, move |store| store.steps_for_issue(number)).await;
+            let waits = match steps {
+                Ok(steps) => ci_waits(&steps, row),
+                Err(error) => return Ending::Failed(format!("the run log failed: {error:#}")),
+            };
+            match ci_next(wait, waits) {
                 CiNext::Done => {
                     self.end_row(row, store::Outcome::Done).await;
-                    return (Ending::Done, attempt);
+                    return Ending::Done;
                 }
                 CiNext::Fail(reason) => {
                     self.end_row(row, store::Outcome::Failed).await;
-                    return (Ending::Failed(reason), attempt);
+                    return Ending::Failed(reason);
                 }
                 CiNext::Killed => {
                     self.end_row(row, store::Outcome::Killed).await;
-                    return (Ending::Killed, attempt);
+                    return Ending::Killed;
                 }
                 CiNext::Fix { head } => {
                     let start = Start::Fresh(fix_ci_prompt(pr));
                     if let Err(ending) = self.fix_ci(ctx, row, attempt, start, Some(&head)).await {
-                        return (ending, attempt);
+                        return ending;
                     }
-                    attempt += 1;
                 }
             }
         }
@@ -1425,8 +2021,8 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         }
     }
 
-    /// The number of the issue's open PR, read from GitHub.
-    async fn open_pr(&self, ctx: &IssueCtx) -> Result<u64, Ending> {
+    /// The issue's open PR, read from GitHub.
+    async fn open_pr(&self, ctx: &IssueCtx) -> Result<PrLink, Ending> {
         let issue = self.read_issue(ctx).await.map_err(|error| {
             Ending::Failed(format!(
                 "cannot read #{} from GitHub: {error:#}",
@@ -1434,7 +2030,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             ))
         })?;
         open_pr(&issue)
-            .map(|pr| pr.number)
+            .map(pr_link)
             .ok_or_else(|| Ending::Failed(format!("#{} has no open PR", ctx.number)))
     }
 
@@ -1473,10 +2069,28 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         };
         let (mut result, fresh_prompt) = match start {
             Start::Fresh(prompt) => (self.runner.run(spec(prompt.clone())).await, prompt),
-            Start::Resume { session_id, prompt } => {
+            Start::Resume {
+                session_id,
+                prompt,
+                fresh,
+            } => {
                 self.record_session(row, &session_id).await;
-                let fresh = prompt.clone();
-                (self.runner.resume(&session_id, spec(prompt)).await, fresh)
+                let result = self.runner.resume(&session_id, spec(prompt)).await;
+                let gone = matches!(
+                    &result,
+                    Ok(runner::Outcome { end: End::Failed { error, .. }, .. })
+                        if error.contains(NO_CONVERSATION)
+                );
+                if gone {
+                    tracing::warn!(
+                        issue = ctx.number,
+                        %session_id,
+                        "claude no longer has the session: starting a fresh one"
+                    );
+                    (self.runner.run(spec(fresh.clone())).await, fresh)
+                } else {
+                    (result, fresh)
+                }
             }
         };
         loop {
@@ -1494,7 +2108,12 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 return Ok(outcome);
             };
             let now = now_unix();
-            let until = resets_at.unwrap_or(now + LIMIT_RETRY_SECONDS).max(now);
+            let until = match resets_at {
+                Some(resets_at) if resets_at > now => resets_at,
+                // The reset has passed, yet the session is still refused.
+                Some(_) => now + LIMIT_AGAIN_SECONDS,
+                None => now + LIMIT_RETRY_SECONDS,
+            };
             self.publish(Event::WaitingForLimit { until }).await;
             let mut kill = ctx.kill.clone();
             tokio::select! {
@@ -1563,20 +2182,24 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         .await;
     }
 
-    /// Records a step as it starts; `Err` ends the issue when the run log fails.
-    async fn open_row(&self, ctx: &IssueCtx, step: Step, attempt: u32) -> Result<i64, Ending> {
-        let new = NewStep {
+    /// Records a step as it starts and returns its row and its attempt, which counts on from
+    /// the issue's earlier runs. `Err` ends the issue when the run log fails.
+    async fn open_row(&self, ctx: &IssueCtx, step: Step) -> Result<(i64, u32), Ending> {
+        let mut new = NewStep {
             issue: ctx.number,
             step,
-            attempt,
+            attempt: 1,
             session_id: None,
             worktree: Some(ctx.worktree.clone()),
             branch: Some(ctx.branch.clone()),
             started_at: now_unix(),
         };
-        with_store(&self.store, move |store| store.start_step(&new))
-            .await
-            .map_err(|error| Ending::Failed(format!("the run log failed: {error:#}")))
+        with_store(&self.store, move |store| {
+            new.attempt = store.next_attempt(new.issue, step)?;
+            Ok((store.start_step(&new)?, new.attempt))
+        })
+        .await
+        .map_err(|error| Ending::Failed(format!("the run log failed: {error:#}")))
     }
 
     async fn record_session(&self, row: i64, session_id: &str) {
@@ -1625,36 +2248,159 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 }
 
+/// Nothing to do until the next read of GitHub.
+struct Idle;
+
 /// Waits until GitHub was read again or the run state changed. `false` when the driver
 /// task has ended.
-async fn idle(state: &mut watch::Receiver<DashboardState>) -> bool {
-    let (synced_at, run_state) = {
-        let current = state.borrow_and_update();
-        (current.synced_at, current.run_state)
-    };
-    state
-        .wait_for(|s| s.synced_at != synced_at || s.run_state != run_state)
-        .await
-        .is_ok()
+async fn idle(
+    state: &mut watch::Receiver<DashboardState>,
+    reads: &mut watch::Receiver<u64>,
+) -> bool {
+    let run_state = state.borrow_and_update().run_state;
+    tokio::select! {
+        read = reads.changed() => read.is_ok(),
+        changed = state.wait_for(|s| s.run_state != run_state) => changed.is_ok(),
+    }
 }
 
-fn review_prompt(pr: u64) -> String {
-    format!("/{}:review {pr}", plugin::NAME)
+/// The job that takes a picked issue, which has no open PR. One that ran before keeps its
+/// branch; its session goes on when the owner stopped it or it stopped with a question.
+fn start_job(
+    issue: &Issue,
+    base: Base,
+    last: Option<&StepRecord>,
+    session_id: impl Fn(&StepRecord) -> Option<String>,
+) -> Job {
+    let closed = issue
+        .pull_requests
+        .iter()
+        .filter(|pr| pr.state == PrState::Closed)
+        .map(|pr| pr.number)
+        .max();
+    let session = last.and_then(|step| {
+        let prompt = match (step.step, step.outcome) {
+            (Step::Implement, Some(store::Outcome::Stopped)) => ANSWERED_PROMPT,
+            (Step::Implement, Some(store::Outcome::Killed) | None) if closed.is_none() => {
+                STOPPED_PROMPT
+            }
+            _ => return None,
+        };
+        Some((session_id(step)?, prompt))
+    });
+    let note = match (closed, last) {
+        (Some(pr), _) => Some(format!(
+            "The owner closed PR #{pr} of an earlier run without merging it. Read on the PR \
+             and the issue why, look at what the branch already holds, and open a new PR."
+        )),
+        (None, Some(_)) => Some(
+            "An earlier session worked on this issue here and did not finish. Look at the \
+             branch and the worktree first, and keep what is good."
+                .to_owned(),
+        ),
+        (None, None) => None,
+    };
+    Job {
+        issue: issue.clone(),
+        branch: last
+            .and_then(|step| step.branch.clone())
+            .unwrap_or_else(|| worktree::branch_name(issue)),
+        from: format!("origin/{}", base.branch()),
+        base: Some(base),
+        begin: Stage::Implement,
+        interrupted: None,
+        claim: session.is_some(),
+        session,
+        note,
+        handed_back: false,
+    }
+}
+
+/// The job that goes on with an issue whose open PR the owner handed back, at `step`.
+fn continue_job(
+    issue: &Issue,
+    step: Step,
+    last: Option<&StepRecord>,
+    session_id: impl Fn(&StepRecord) -> Option<String>,
+) -> Option<Job> {
+    let session = last
+        .filter(|last| {
+            step == Step::Review
+                && last.step == Step::Review
+                && matches!(last.outcome, Some(store::Outcome::Killed) | None)
+        })
+        .and_then(session_id)
+        .map(|session_id| (session_id, STOPPED_PROMPT));
+    Some(Job {
+        session,
+        handed_back: true,
+        claim: true,
+        ..pr_job(issue, open_pr(issue)?, step.into())
+    })
+}
+
+/// The job that updates an approved PR and merges it.
+fn finish_job(issue: &Issue, pr: &PullRequest) -> Job {
+    Job {
+        claim: issue.assignees.is_empty(),
+        ..pr_job(issue, pr, Stage::Merge)
+    }
+}
+
+fn pr_job(issue: &Issue, pr: &PullRequest, begin: Stage) -> Job {
+    Job {
+        issue: issue.clone(),
+        branch: pr.head_branch.clone(),
+        from: format!("origin/{}", pr.head_branch),
+        base: None,
+        begin,
+        interrupted: None,
+        session: None,
+        note: None,
+        handed_back: false,
+        claim: false,
+    }
+}
+
+/// The remote branch an interrupted issue's worktree starts from if it has to be made again.
+fn start_point<'a>(issue: &Issue, branch: &'a str, begin: Stage) -> &'a str {
+    if begin > Stage::Implement || open_pr(issue).is_some() {
+        branch
+    } else {
+        picker::MAIN
+    }
+}
+
+/// Where an open PR has to merge once the PR it was stacked on has merged: that one's base.
+/// `None` for one on `main`, and while the branch below still has an open PR.
+fn new_base<'a>(issues: &'a [Issue], pr: &PullRequest) -> Option<&'a str> {
+    if pr.base_branch == picker::MAIN {
+        return None;
+    }
+    let below: Vec<&PullRequest> = issues
+        .iter()
+        .flat_map(|issue| &issue.pull_requests)
+        .filter(|other| other.head_branch == pr.base_branch)
+        .collect();
+    if below.iter().any(|other| other.state == PrState::Open) {
+        return None;
+    }
+    below
+        .into_iter()
+        .find(|other| other.state == PrState::Merged)
+        .map(|other| other.base_branch.as_str())
+}
+
+fn review_prompt(pr: u64, handed_back: bool) -> String {
+    let mut prompt = format!("/{}:review {pr}", plugin::NAME);
+    if handed_back {
+        let _ = write!(prompt, "\n\n{HANDED_BACK_NOTE}");
+    }
+    prompt
 }
 
 fn fix_ci_prompt(pr: u64) -> String {
     format!("/{}:fix-ci {pr}", plugin::NAME)
-}
-
-fn open_pr(issue: &Issue) -> Option<&PullRequest> {
-    issue
-        .pull_requests
-        .iter()
-        .find(|pr| pr.state == PrState::Open)
-}
-
-fn issue_ref(issue: &Issue) -> IssueRef {
-    IssueRef::new(issue.number, issue.title.clone(), issue.url.clone())
 }
 
 /// The session id a transcript reports, if it has one.
@@ -1670,10 +2416,10 @@ fn session_id_in(transcript: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github::Relation;
     use crate::github::fake::{FakeGithub, Write, green_pr, issue};
-    use crate::github::{MergeState, Relation};
     use crate::runner::fake::{FakeRunner, Script};
-    use crate::store::{Outcome as StepOutcome, StepRecord};
+    use crate::store::Outcome as StepOutcome;
     use crate::worktree::fake::FakeWorkspace;
 
     fn start(milestone: &str) -> Command {
@@ -1770,6 +2516,7 @@ mod tests {
     fn flag(number: u64, login: &str) -> NeedsYouItem {
         NeedsYouItem {
             issue: issue_ref(number),
+            kind: NeedsYouKind::Comment,
             reason: format!("comment from {login}"),
         }
     }
@@ -1779,43 +2526,40 @@ mod tests {
             milestone: milestone.to_owned(),
             result: Ok(groups),
             at,
+            epoch: 0,
         }
     }
 
     #[test]
     fn a_read_publishes_the_groups() {
         let mut state = running_on("M1");
-        let mut shown = Groups::default();
         let groups = Groups {
             ready_next: vec![issue_ref(1)],
             waiting_for_merge: vec![issue_ref(2)],
             blocked: vec![issue_ref(3)],
             done: vec![issue_ref(4)],
             needs_you: vec![flag(1, "alice")],
+            not_queued: vec![issue_ref(5)],
+            asking: Vec::new(),
         };
-        assert!(apply_read(
-            &mut state,
-            &mut shown,
-            good_read("M1", groups.clone(), 50)
-        ));
+        assert!(apply_read(&mut state, good_read("M1", groups.clone(), 50)));
         assert_eq!(state.ready_next, groups.ready_next);
         assert_eq!(state.waiting_for_merge, groups.waiting_for_merge);
         assert_eq!(state.blocked, groups.blocked);
         assert_eq!(state.done, groups.done);
         assert_eq!(state.needs_you, groups.needs_you);
+        assert_eq!(state.not_queued, groups.not_queued);
         assert_eq!(state.synced_at, Some(50));
-        assert_eq!(shown, groups);
     }
 
     #[test]
     fn a_read_replaces_githubs_flags_and_keeps_the_drivers_own() {
         let mut state = with_running_issue(running_on("M1"));
-        let mut shown = Groups::default();
         let first = Groups {
             needs_you: vec![flag(1, "alice")],
             ..Groups::default()
         };
-        apply_read(&mut state, &mut shown, good_read("M1", first, 1));
+        apply_read(&mut state, good_read("M1", first, 1));
         apply(&mut state, Command::Stop).unwrap();
         assert_eq!(state.needs_you.len(), 2);
 
@@ -1823,7 +2567,7 @@ mod tests {
             needs_you: vec![flag(2, "bob")],
             ..Groups::default()
         };
-        apply_read(&mut state, &mut shown, good_read("M1", second, 2));
+        apply_read(&mut state, good_read("M1", second, 2));
         let reasons: Vec<&str> = state.needs_you.iter().map(|i| i.reason.as_str()).collect();
         assert_eq!(reasons, ["stopped by the owner", "comment from bob"]);
     }
@@ -1836,39 +2580,35 @@ mod tests {
             ready_next: vec![issue_ref(1)],
             ..Groups::default()
         };
-        assert!(!apply_read(
-            &mut state,
-            &mut Groups::default(),
-            good_read("M1", groups, 1)
-        ));
+        assert!(!apply_read(&mut state, good_read("M1", groups, 1)));
         assert_eq!(state, before);
     }
 
     #[test]
     fn a_failed_read_keeps_the_last_groups_until_a_good_one() {
         let mut state = running_on("M1");
-        let mut shown = Groups::default();
         let groups = Groups {
             ready_next: vec![issue_ref(1)],
             ..Groups::default()
         };
-        apply_read(&mut state, &mut shown, good_read("M1", groups.clone(), 1));
+        apply_read(&mut state, good_read("M1", groups.clone(), 1));
 
         let failed = Read {
             milestone: "M1".to_owned(),
             result: Err("GitHub answered 502".to_owned()),
             at: 2,
+            epoch: 0,
         };
-        assert!(apply_read(&mut state, &mut shown, failed.clone()));
+        assert!(apply_read(&mut state, failed.clone()));
         assert_eq!(state.github_error.as_deref(), Some("GitHub answered 502"));
         assert_eq!(state.ready_next, groups.ready_next);
         assert_eq!(state.synced_at, Some(1));
         assert!(
-            !apply_read(&mut state, &mut shown, failed),
+            !apply_read(&mut state, failed),
             "the same error again changes nothing"
         );
 
-        apply_read(&mut state, &mut shown, good_read("M1", groups, 3));
+        apply_read(&mut state, good_read("M1", groups, 3));
         assert_eq!(state.github_error, None);
         assert_eq!(state.synced_at, Some(3));
     }
@@ -1878,7 +2618,6 @@ mod tests {
         let mut state = running_on("M1");
         apply_read(
             &mut state,
-            &mut Groups::default(),
             good_read(
                 "M1",
                 Groups {
@@ -1912,6 +2651,8 @@ mod tests {
             no_checks_grace: Duration::from_millis(100),
             no_auto_merge_labels: vec!["needs-gpu".to_owned()],
             merge_method: MergeMethod::Squash,
+            implement: crate::config::DEFAULT_IMPLEMENT.to_owned(),
+            max_waiting_prs: 0,
         }
     }
 
@@ -1959,7 +2700,13 @@ mod tests {
             number: 1,
             open: true,
         }];
-        let (driver, github) = spawn_with(FakeGithub::with("M1", vec![issue(1, "owner"), blocked]));
+        // Neither is ready, so the worker leaves them where the read puts them.
+        let idea = |number| {
+            let mut idea = issue(number, "owner");
+            idea.labels = vec![picker::IDEA.to_owned()];
+            idea
+        };
+        let (driver, github) = spawn_with(FakeGithub::with("M1", vec![idea(1), blocked]));
         assert_eq!(
             driver.state().synced_at,
             None,
@@ -1969,14 +2716,14 @@ mod tests {
         driver.send(start("M1")).await.unwrap();
         wait_until(&driver, |state| state.synced_at.is_some()).await;
         let state = driver.state();
-        assert_eq!(state.ready_next[0].number, 1);
+        assert_eq!(state.not_queued[0].number, 1);
         assert_eq!(state.blocked[0].number, 2);
 
         let mut closed = issue(1, "owner");
         closed.open = false;
-        github.set("M1", vec![closed, issue(2, "owner")]);
+        github.set("M1", vec![closed, idea(2)]);
         wait_until(&driver, |state| state.done.len() == 1).await;
-        assert_eq!(driver.state().ready_next[0].number, 2);
+        assert_eq!(driver.state().not_queued[0].number, 2);
     }
 
     #[tokio::test]
@@ -2157,6 +2904,297 @@ mod tests {
     }
 
     #[test]
+    fn start_takes_back_a_pause_that_has_not_come_yet() {
+        let mut state = with_running_issue(running_on("M1"));
+        apply(&mut state, Command::Pause).unwrap();
+        assert!(apply(&mut state, start("M2")).is_err(), "M1 still runs");
+        apply(&mut state, start("M1")).unwrap();
+        assert_eq!(state.run_state, RunState::Running);
+        assert!(state.running.is_some());
+    }
+
+    #[test]
+    fn start_clears_the_pause_after_failures() {
+        let mut state = running_on("M1");
+        for number in [1, 2] {
+            apply_event(
+                &mut state,
+                &mut 1,
+                ended(number, Ending::Failed("x".to_owned())),
+            );
+        }
+        assert_eq!(state.run_state, RunState::Paused);
+        apply(&mut state, start("M1")).unwrap();
+        let kinds: Vec<NeedsYouKind> = state.needs_you.iter().map(|i| i.kind).collect();
+        assert!(!kinds.contains(&NeedsYouKind::Paused), "{kinds:?}");
+        assert!(kinds.contains(&NeedsYouKind::Failed), "{kinds:?}");
+    }
+
+    #[test]
+    fn an_item_can_be_dismissed_but_not_a_comment_github_shows() {
+        let mut state = running_on("M1");
+        apply_event(&mut state, &mut 0, ended(3, Ending::Failed("x".to_owned())));
+        state.needs_you.push(flag(3, "alice"));
+        let dismiss = |kind| Command::Dismiss { issue: 3, kind };
+        assert!(apply(&mut state, dismiss(NeedsYouKind::Comment)).is_err());
+        apply(&mut state, dismiss(NeedsYouKind::Failed)).unwrap();
+        assert_eq!(state.needs_you, [flag(3, "alice")]);
+        assert!(apply(&mut state, dismiss(NeedsYouKind::Failed)).is_err());
+    }
+
+    #[test]
+    fn the_running_issue_shows_under_running_now_only() {
+        let mut state = running_on("M1");
+        let groups = Groups {
+            ready_next: vec![issue_ref(7), issue_ref(8)],
+            ..Groups::default()
+        };
+        apply_read(&mut state, good_read("M1", groups.clone(), 1));
+        let started = Event::StepStarted {
+            issue: issue_ref(7),
+            step: Step::Implement,
+            at: 5,
+            transcript: None,
+        };
+        apply_event(&mut state, &mut 0, started);
+        assert_eq!(state.ready_next, [issue_ref(8)], "at once");
+
+        for groups in [
+            groups,
+            Groups {
+                waiting_for_merge: vec![issue_ref(7)],
+                ..Groups::default()
+            },
+            Groups {
+                not_queued: vec![issue_ref(7)],
+                ..Groups::default()
+            },
+        ] {
+            apply_read(&mut state, good_read("M1", groups, 2));
+            let listed = [
+                &state.ready_next,
+                &state.waiting_for_merge,
+                &state.not_queued,
+            ];
+            assert!(
+                listed
+                    .iter()
+                    .all(|group| group.iter().all(|i| i.number != 7)),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_item_goes_when_the_issue_closes_or_runs_again() {
+        let mut stopped = with_running_issue(running_on("M1"));
+        apply(&mut stopped, Command::Stop).unwrap();
+        apply(&mut stopped, start("M1")).unwrap();
+        assert_eq!(stopped.needs_you.len(), 1);
+
+        let open = Groups {
+            not_queued: vec![issue_ref(7)],
+            ..Groups::default()
+        };
+        let mut state = stopped.clone();
+        apply_read(&mut state, good_read("M1", open, 1));
+        assert_eq!(state.needs_you.len(), 1, "still open, still stopped");
+        assert!(state.not_queued.is_empty(), "listed once");
+
+        let closed = Groups {
+            done: vec![issue_ref(7)],
+            ..Groups::default()
+        };
+        apply_read(&mut state, good_read("M1", closed, 2));
+        assert!(state.needs_you.is_empty());
+
+        let started = Event::StepStarted {
+            issue: issue_ref(7),
+            step: Step::Review,
+            at: 5,
+            transcript: None,
+        };
+        apply_event(&mut stopped, &mut 0, started);
+        assert!(stopped.needs_you.is_empty());
+    }
+
+    #[test]
+    fn a_question_goes_once_needs_design_is_removed() {
+        let mut state = running_on("M1");
+        apply_event(&mut state, &mut 0, ended(7, Ending::Stopped));
+        let asking = Groups {
+            blocked: vec![issue_ref(7)],
+            asking: vec![7],
+            ..Groups::default()
+        };
+        apply_read(&mut state, good_read("M1", asking, 1));
+        assert_eq!(state.needs_you.len(), 1);
+        let answered = Groups {
+            ready_next: vec![issue_ref(7)],
+            ..Groups::default()
+        };
+        apply_read(&mut state, good_read("M1", answered, 2));
+        assert!(state.needs_you.is_empty());
+    }
+
+    #[test]
+    fn a_hold_ends_with_the_next_issue_or_a_pause() {
+        let hold = Event::Hold(Some(ReviewHold {
+            waiting: 3,
+            limit: 3,
+        }));
+        let mut held = running_on("M1");
+        apply_event(&mut held, &mut 0, hold.clone());
+        assert!(held.hold.is_some());
+
+        let mut paused = held.clone();
+        apply(&mut paused, Command::Pause).unwrap();
+        assert_eq!(paused.hold, None);
+        apply_event(&mut paused, &mut 0, hold);
+        assert_eq!(paused.hold, None, "nothing starts while paused anyway");
+
+        let started = Event::StepStarted {
+            issue: issue_ref(7),
+            step: Step::Implement,
+            at: 5,
+            transcript: None,
+        };
+        apply_event(&mut held, &mut 0, started);
+        assert_eq!(held.hold, None);
+    }
+
+    fn record(id: i64, step: Step, outcome: Option<StepOutcome>) -> StepRecord {
+        StepRecord {
+            id,
+            issue: 1,
+            step,
+            attempt: 1,
+            session_id: None,
+            worktree: None,
+            branch: Some("feat/recorded".to_owned()),
+            started_at: 1,
+            ended_at: None,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn a_ci_round_counts_only_its_own_fix_ci_sessions() {
+        let fixed = |id| StepRecord {
+            session_id: Some("s".to_owned()),
+            ..record(id, Step::Ci, Some(StepOutcome::Done))
+        };
+        let waiting = |id| record(id, Step::Ci, None);
+        let failed = record(3, Step::Ci, Some(StepOutcome::Failed));
+        let green = record(3, Step::Ci, Some(StepOutcome::Done));
+        for (steps, waits) in [
+            (vec![waiting(1)], 1),
+            (vec![fixed(1), fixed(2), waiting(4)], 3),
+            // Handed back after a failure, or updated after green CI: a new round.
+            (vec![fixed(1), fixed(2), failed, waiting(4)], 1),
+            (vec![fixed(1), fixed(2), green, waiting(4)], 1),
+            (
+                vec![
+                    fixed(1),
+                    record(2, Step::Review, Some(StepOutcome::Done)),
+                    waiting(4),
+                ],
+                1,
+            ),
+        ] {
+            assert_eq!(ci_waits(&steps, steps.last().unwrap().id), waits);
+        }
+    }
+
+    #[test]
+    fn a_restart_goes_on_only_with_an_issue_that_had_not_ended() {
+        let running = running_on("M1");
+        let done = Some(StepOutcome::Done);
+        for (step, outcome, goes_on) in [
+            (Step::Review, None, true),
+            (Step::Implement, done, true),
+            (Step::Review, done, true),
+            (Step::Ci, done, false),
+            (Step::Implement, Some(StepOutcome::Stopped), false),
+            (Step::Ci, Some(StepOutcome::Failed), false),
+        ] {
+            let step = record(1, step, outcome);
+            assert_eq!(
+                to_resume(&running, Some(step.clone())).is_some(),
+                goes_on,
+                "{step:?}"
+            );
+        }
+        let fix_pushed = StepRecord {
+            session_id: Some("s".to_owned()),
+            ..record(1, Step::Ci, done)
+        };
+        assert!(to_resume(&running, Some(fix_pushed)).is_some());
+
+        let review = record(1, Step::Review, None);
+        let mut stopped = running.clone();
+        apply(&mut stopped, Command::Stop).unwrap();
+        assert!(to_resume(&stopped, Some(review)).is_none());
+        // It ended as failed right after its implement step, with no step after it.
+        let mut failed = running.clone();
+        apply_event(
+            &mut failed,
+            &mut 0,
+            ended(1, Ending::Failed("no open PR".to_owned())),
+        );
+        assert!(to_resume(&failed, Some(record(1, Step::Implement, done))).is_none());
+        assert!(to_resume(&running, None).is_none());
+    }
+
+    #[test]
+    fn a_picked_issue_goes_on_with_its_session_unless_it_failed_or_its_pr_was_closed() {
+        let session = |_: &StepRecord| Some("s1".to_owned());
+        let plain = issue(1, "owner");
+        let mut closed = issue(1, "owner");
+        let mut pr = green_pr(9);
+        pr.state = PrState::Closed;
+        closed.pull_requests = vec![pr];
+        let start = |issue: &Issue, outcome| {
+            let last = record(1, Step::Implement, outcome);
+            start_job(issue, Base::Main, Some(&last), session)
+        };
+
+        let stopped = start(&plain, Some(StepOutcome::Killed));
+        assert_eq!(stopped.session, Some(("s1".to_owned(), STOPPED_PROMPT)));
+        assert_eq!(stopped.branch, "feat/recorded");
+        assert!(stopped.claim, "no fresh session claims it");
+        let answered = start(&plain, Some(StepOutcome::Stopped));
+        assert_eq!(answered.session, Some(("s1".to_owned(), ANSWERED_PROMPT)));
+
+        let failed = start(&plain, Some(StepOutcome::Failed));
+        assert_eq!(failed.session, None);
+        assert!(failed.note.unwrap().contains("earlier session"));
+        let closed = start(&closed, Some(StepOutcome::Killed));
+        assert_eq!(closed.session, None);
+        assert!(closed.note.unwrap().contains("closed PR #9"));
+
+        let new = start_job(&plain, Base::Main, None, session);
+        assert_eq!((new.session, new.note, new.claim), (None, None, false));
+        assert_eq!(new.branch, "issue/1-issue-1");
+    }
+
+    #[test]
+    fn a_stacked_pr_moves_to_the_base_of_the_one_that_merged() {
+        let mut below = issue(1, "owner");
+        let mut pr = green_pr(101);
+        pr.head_branch = "feat/one".to_owned();
+        below.pull_requests = vec![pr];
+        let mut stacked = green_pr(102);
+        stacked.base_branch = "feat/one".to_owned();
+        assert_eq!(new_base(std::slice::from_ref(&below), &stacked), None);
+        below.pull_requests[0].state = PrState::Closed;
+        assert_eq!(new_base(std::slice::from_ref(&below), &stacked), None);
+        below.pull_requests[0].state = PrState::Merged;
+        assert_eq!(new_base(&[below], &stacked), Some("main"));
+        assert_eq!(new_base(&[], &green_pr(1)), None);
+    }
+
+    #[test]
     fn implement_outcomes_come_from_github() {
         let mut done = issue(1, "owner");
         done.assignees = vec!["owner".to_owned()];
@@ -2166,6 +3204,10 @@ mod tests {
         let mut stopped = issue(1, "owner");
         stopped.comment_count = 3;
         assert_eq!(implement_outcome(2, &stopped), StepOutcome::Stopped);
+        // The label says so too, for a question that went into an earlier comment.
+        let mut labelled = stopped.clone();
+        labelled.labels = vec![picker::NEEDS_DESIGN.to_owned()];
+        assert_eq!(implement_outcome(3, &labelled), StepOutcome::Stopped);
 
         // No new comment, or still assigned, or only a closed PR: failed.
         assert_eq!(implement_outcome(3, &stopped), StepOutcome::Failed);
@@ -2297,12 +3339,18 @@ mod tests {
             (MergeState::Blocked, "blocks the merge"),
             (MergeState::Unstable, "failing checks"),
             (MergeState::Draft, "draft"),
-            (MergeState::Unknown, "has not decided"),
         ] {
             let (issue, mut pr) = approved();
             pr.merge_state = state;
             waits(gate(&issue, &pr), why);
         }
+        let (issue, mut pr) = approved();
+        pr.merge_state = MergeState::Unknown;
+        assert_eq!(gate(&issue, &pr), MergeDecision::Undecided);
+        // A comparison that failed says nothing about the PR either.
+        pr.merge_state = MergeState::Clean;
+        pr.behind = None;
+        assert_eq!(gate(&issue, &pr), MergeDecision::Undecided);
     }
 
     #[test]
@@ -2310,6 +3358,24 @@ mod tests {
         let (issue, mut pr) = approved();
         pr.merge_state = MergeState::Behind;
         assert_eq!(gate(&issue, &pr), MergeDecision::UpdateBranch);
+        // Without strict branch protection GitHub calls such a PR clean, or has not decided.
+        for state in [
+            MergeState::Clean,
+            MergeState::HasHooks,
+            MergeState::Unknown,
+            MergeState::Unstable,
+        ] {
+            pr.merge_state = state;
+            pr.behind = Some(1);
+            assert_eq!(gate(&issue, &pr), MergeDecision::UpdateBranch, "{state:?}");
+        }
+        pr.merge_state = MergeState::Clean;
+        pr.behind = Some(0);
+        assert_eq!(gate(&issue, &pr), MergeDecision::Merge);
+        // An update cannot help a PR in conflict.
+        pr.merge_state = MergeState::Dirty;
+        pr.behind = Some(1);
+        waits(gate(&issue, &pr), "conflicts");
     }
 
     #[test]
@@ -2363,9 +3429,15 @@ mod tests {
 
     #[test]
     fn the_implement_prompt_names_the_skill_and_the_base() {
-        let main = implement_prompt(5, "feat/x", Some(&Base::Main));
-        assert!(main.starts_with("/afterhours:implement 5 auto\n"));
-        assert!(main.contains("branch `feat/x` from `origin/main`. Open the PR against `main`."));
+        let implement_prompt = |number, branch, base: Option<&Base>| {
+            implement_prompt(crate::config::DEFAULT_IMPLEMENT, number, branch, base)
+        };
+        assert_eq!(
+            implement_prompt(5, "feat/x", Some(&Base::Main)),
+            "/afterhours:implement 5 auto\n\n\
+             The afterhours driver created this worktree on branch `feat/x` from `origin/main`. \
+             Open the PR against `main`."
+        );
         let stacked = implement_prompt(
             6,
             "feat/y",
@@ -2375,6 +3447,21 @@ mod tests {
         );
         assert!(stacked.contains("from `origin/feat/x`. Open the PR against `feat/x`."));
         assert!(!implement_prompt(6, "feat/y", None).contains("origin/"));
+    }
+
+    #[test]
+    fn a_projects_own_implement_command_gets_the_number_and_the_base() {
+        let prompt = implement_prompt(
+            "/work-issue {issue} --unattended",
+            12,
+            "feat/x",
+            Some(&Base::Main),
+        );
+        assert!(
+            prompt.starts_with("/work-issue 12 --unattended\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("branch `feat/x` from `origin/main`. Open the PR against `main`."));
     }
 
     // The worker: whole issues with the fake GitHub, runner and workspace.
@@ -2480,6 +3567,16 @@ mod tests {
             script: impl FnOnce(&Arc<FakeGithub>) -> Vec<Script>,
             workspace: FakeWorkspace,
         ) -> Self {
+            Self::with_config(log, issues, script, workspace, test_config()).await
+        }
+
+        async fn with_config(
+            log: &str,
+            issues: Vec<Issue>,
+            script: impl FnOnce(&Arc<FakeGithub>) -> Vec<Script>,
+            workspace: FakeWorkspace,
+            config: DriverConfig,
+        ) -> Self {
             let github = Arc::new(FakeGithub::with("M1", issues));
             let runner = Arc::new(FakeRunner::scripted(script(&github)));
             let workspace = Arc::new(workspace);
@@ -2488,7 +3585,7 @@ mod tests {
                 Arc::clone(&github),
                 Arc::clone(&runner),
                 Arc::clone(&workspace),
-                test_config(),
+                config,
             )
             .await
             .unwrap();
@@ -2827,7 +3924,7 @@ mod tests {
                 Script::Outcome(runner::Outcome {
                     session_id: Some("s1".to_owned()),
                     end: End::UsageLimit {
-                        resets_at: Some(now_unix() + 1),
+                        resets_at: Some(now_unix() + 2),
                     },
                 }),
                 opens_pr(github, 1, CiStatus::Success),
@@ -2869,7 +3966,7 @@ mod tests {
                     step: Step::Implement,
                     attempt: 1,
                     session_id: Some("s-old".to_owned()),
-                    worktree: Some(PathBuf::from("C:/w/my issue")),
+                    worktree: Some(PathBuf::from("C:/w/issue-1-x")),
                     branch: Some("issue/1-x".to_owned()),
                     started_at: 1,
                 })
@@ -2889,8 +3986,12 @@ mod tests {
             let calls = world.runner.calls();
             assert_eq!(calls[0].resume.as_deref(), Some("s-old"));
             assert_eq!(calls[0].prompt, INTERRUPTED_PROMPT);
-            assert_eq!(calls[0].cwd, Path::new("C:/w/my issue"));
-            assert!(world.workspace.calls().is_empty(), "the worktree is kept");
+            assert_eq!(calls[0].cwd, Path::new("C:/w/issue-1-x"));
+            assert_eq!(
+                world.workspace.calls(),
+                [(1, "issue/1-x".to_owned(), "origin/main".to_owned())],
+                "the recorded branch, not one from the title"
+            );
             let steps: Vec<StepRecord> = Store::open_shared_memory(log)
                 .unwrap()
                 .steps_for_issue(1)
@@ -2976,6 +4077,20 @@ mod tests {
         let mut store = Store::open_shared_memory(log).unwrap();
         store.save_state(&running_on("M1")).unwrap();
         // Three fix-ci sessions ran; the driver died waiting for CI after the third.
+        for attempt in 1..=MAX_FIX_CI {
+            let row = store
+                .start_step(&NewStep {
+                    issue: 1,
+                    step: Step::Ci,
+                    attempt,
+                    session_id: Some(format!("fix-{attempt}")),
+                    worktree: Some(PathBuf::from("C:/w/x")),
+                    branch: Some("issue/1-x".to_owned()),
+                    started_at: 1,
+                })
+                .unwrap();
+            store.end_step(row, 2, StepOutcome::Done).unwrap();
+        }
         store
             .start_step(&NewStep {
                 issue: 1,
@@ -3004,7 +4119,11 @@ mod tests {
         .await
         .unwrap();
         eventually("the CI step to fail", || {
-            store.steps_for_issue(1).unwrap()[0].outcome == Some(StepOutcome::Failed)
+            store
+                .steps_for_issue(1)
+                .unwrap()
+                .last()
+                .is_some_and(|step| step.outcome == Some(StepOutcome::Failed))
         })
         .await;
         wait_until(&driver, |state| !state.needs_you.is_empty()).await;
@@ -3369,5 +4488,374 @@ mod tests {
         assert!(world.workspace.has_worktree("feat/one"));
         assert!(world.workspace.removed().is_empty());
         assert_eq!(world.failures(), 0);
+    }
+    // Handing back, the review limit and restarts between steps.
+
+    impl World {
+        async fn stop_at(&self, step: Step) {
+            wait_until(&self.driver, |state| {
+                state
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.step == step && r.transcript.is_some())
+            })
+            .await;
+            eventually("the session", || !self.runner.calls().is_empty()).await;
+            self.driver.send(Command::Stop).await.unwrap();
+            eventually("the kill", || {
+                self.steps(1)
+                    .last()
+                    .is_some_and(|step| step.2 == Some(StepOutcome::Killed))
+            })
+            .await;
+            // The worker keeps the issue claimed before it takes the next.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        async fn assignees(&self, number: u64) -> Vec<String> {
+            let issues = self.github.milestone_issues("M1").await.unwrap();
+            let issue = issues.into_iter().find(|issue| issue.number == number);
+            issue.unwrap().assignees
+        }
+    }
+
+    fn until_killed(session: &str) -> Script {
+        Script::UntilKilled {
+            session_id: session.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_review_and_an_unassign_resume_the_review_on_the_same_pr() {
+        let mut approved = issue(1, "owner");
+        approved.labels = vec![picker::AUTO_MERGE.to_owned()];
+        let world = World::launched("back-review", vec![approved], |github| {
+            vec![
+                opens_pr(github, 1, CiStatus::Success),
+                until_killed("s-review"),
+                review_ok(),
+            ]
+        })
+        .await;
+        eventually("the review", || world.runner.calls().len() == 2).await;
+        world.stop_at(Step::Review).await;
+        assert_eq!(world.reasons(), [STOPPED_BY_OWNER]);
+
+        // Start alone leaves the stopped issue alone, and does not merge its unreviewed PR.
+        world.driver.send(start("M1")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(world.prompts().len(), 2);
+        assert!(world.github.writes().is_empty(), "never merged unreviewed");
+        assert_eq!(world.reasons(), [STOPPED_BY_OWNER]);
+
+        // The owner unassigns it on GitHub.
+        world.github.edit(1, |issue| issue.assignees.clear());
+        eventually("the merge", || !world.github.writes().is_empty()).await;
+        let calls = world.runner.calls();
+        assert_eq!(calls.len(), 3, "no second implement session");
+        assert_eq!(calls[2].resume.as_deref(), Some("s-review"));
+        assert_eq!(calls[2].prompt, STOPPED_PROMPT);
+        assert_eq!(
+            world.steps(1)[1..3],
+            [
+                (Step::Review, 1, Some(StepOutcome::Killed)),
+                (Step::Review, 2, Some(StepOutcome::Done)),
+            ]
+        );
+        assert_eq!(
+            calls[2].transcript,
+            Path::new("data/transcripts/1/review-2.jsonl"),
+            "a new file for the new step"
+        );
+        assert_eq!(world.github.assigned(), [1], "the driver claims it again");
+        assert_eq!(world.github.writes(), [merge_write(101, "h1")]);
+        assert!(world.reasons().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_implement_session_goes_on_after_the_hand_back() {
+        let world = World::launched("back-implement", vec![issue(1, "owner")], |github| {
+            vec![
+                until_killed("s1"),
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.stop_at(Step::Implement).await;
+        assert_eq!(
+            world.assignees(1).await,
+            ["owner"],
+            "claimed, though its session had not claimed it yet"
+        );
+        world.driver.send(start("M1")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(world.prompts().len(), 1);
+
+        world.driver.hand_back(1).await.unwrap();
+        assert!(world.reasons().is_empty());
+        world.until_last_step(1, StepOutcome::Done).await;
+        let calls = world.runner.calls();
+        assert_eq!(calls[1].resume.as_deref(), Some("s1"));
+        assert_eq!(calls[1].prompt, STOPPED_PROMPT);
+        assert_eq!(world.assignees(1).await, ["owner"]);
+    }
+
+    #[tokio::test]
+    async fn an_answered_question_resumes_its_session() {
+        let world = World::launched("back-question", vec![issue(1, "owner")], |github| {
+            vec![
+                asks(github, 1, true),
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Stopped).await;
+        world.driver.hand_back(1).await.unwrap();
+        world.until_last_step(1, StepOutcome::Done).await;
+        let calls = world.runner.calls();
+        assert_eq!(calls[1].resume.as_deref(), Some("implement"));
+        assert_eq!(calls[1].prompt, ANSWERED_PROMPT);
+        assert!(world.reasons().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_claude_no_longer_has_starts_afresh() {
+        let world = World::launched("back-gone", vec![issue(1, "owner")], |github| {
+            vec![
+                asks(github, 1, true),
+                Script::Outcome(runner::Outcome {
+                    session_id: None,
+                    end: End::Failed {
+                        exit_code: Some(1),
+                        error: "No conversation found with session ID: implement".to_owned(),
+                    },
+                }),
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Stopped).await;
+        world.driver.hand_back(1).await.unwrap();
+        world.until_last_step(1, StepOutcome::Done).await;
+        let calls = world.runner.calls();
+        assert_eq!(calls[2].resume, None);
+        assert!(
+            calls[2]
+                .prompt
+                .starts_with("/afterhours:implement 1 auto\n")
+        );
+        assert_eq!(calls[2].transcript, calls[1].transcript);
+    }
+
+    #[tokio::test]
+    async fn a_pr_handed_back_after_the_hand_over_is_reviewed_with_the_owners_comments() {
+        let world = World::launched("back-handed-over", vec![issue(1, "owner")], |github| {
+            vec![
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Done).await;
+        world.driver.hand_back(1).await.unwrap();
+        eventually("the second review", || world.prompts().len() == 3).await;
+        assert_eq!(
+            world.prompts()[2],
+            format!("/afterhours:review 101\n\n{HANDED_BACK_NOTE}")
+        );
+        wait_until(&world.driver, |state| state.waiting_for_merge.len() == 1).await;
+        assert_eq!(world.steps(1).last().unwrap().1, 2, "CI is step 2 now");
+    }
+
+    #[tokio::test]
+    async fn a_failed_issue_is_not_taken_again_until_it_is_handed_back() {
+        let world = World::launched("back-failed", vec![issue(1, "owner")], |_| {
+            // It ends before it claimed the issue.
+            vec![Script::Outcome(completed("implement"))]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Failed).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(world.prompts().len(), 1);
+        assert_eq!(world.assignees(1).await, ["owner"]);
+        assert_eq!(world.driver.state().run_state, RunState::Running);
+    }
+
+    #[tokio::test]
+    async fn the_running_issue_cannot_be_handed_back() {
+        let world = World::launched("back-running", vec![issue(1, "owner")], |_| {
+            vec![until_killed("s1")]
+        })
+        .await;
+        wait_until(&world.driver, |state| state.running.is_some()).await;
+        assert!(matches!(
+            world.driver.hand_back(1).await,
+            Err(CommandError::Rejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn at_the_review_limit_the_driver_waits_and_says_so_until_a_pr_is_gone() {
+        let config = DriverConfig {
+            max_waiting_prs: 1,
+            ..test_config()
+        };
+        let world = World::with_config(
+            "limit",
+            vec![issue(1, "owner"), issue(2, "owner")],
+            |github| {
+                vec![
+                    opens_pr(github, 1, CiStatus::Success),
+                    review_ok(),
+                    opens_pr(github, 2, CiStatus::Success),
+                    review_ok(),
+                ]
+            },
+            FakeWorkspace::new("C:/w"),
+            config,
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        wait_until(&world.driver, |state| state.hold.is_some()).await;
+        let hold = world.driver.state().hold.unwrap();
+        assert_eq!(hold.reason(), "1 PR waits for your review");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(world.prompts().len(), 2, "#2 does not start");
+        assert_eq!(world.driver.state().run_state, RunState::Running);
+
+        world.github.edit(1, |issue| {
+            issue.open = false;
+            issue.pull_requests[0].state = PrState::Merged;
+        });
+        world.until_last_step(2, StepOutcome::Done).await;
+        assert_eq!(world.prompts().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_restart_between_two_steps_goes_on_with_the_next() {
+        let log = "restart-between";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        store.save_state(&running_on("M1")).unwrap();
+        let row = store
+            .start_step(&NewStep {
+                issue: 1,
+                step: Step::Implement,
+                attempt: 1,
+                session_id: Some("s".to_owned()),
+                worktree: None,
+                branch: Some("issue/1-x".to_owned()),
+                started_at: 1,
+            })
+            .unwrap();
+        store.end_step(row, 2, StepOutcome::Done).unwrap();
+        let mut claimed = issue(1, "owner");
+        claimed.assignees = vec!["owner".to_owned()];
+        claimed.pull_requests = vec![green_pr(101)];
+        let world = World::new(
+            log,
+            vec![claimed],
+            |_| vec![review_ok()],
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.until_last_step(1, StepOutcome::Done).await;
+        eventually("the CI step", || world.steps(1).len() == 3).await;
+        assert_eq!(world.prompts(), ["/afterhours:review 101"]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_while_pausing_pauses_when_the_issue_had_ended() {
+        let log = "restart-pausing";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        let mut state = running_on("M1");
+        state.run_state = RunState::Pausing;
+        store.save_state(&state).unwrap();
+        let driver = start_on(log, FakeGithub::with("M1", Vec::new())).await;
+        assert_eq!(driver.state().run_state, RunState::Paused);
+
+        // Interrupted, but the owner closed the issue meanwhile.
+        store
+            .start_step(&NewStep {
+                issue: 1,
+                step: Step::Review,
+                attempt: 1,
+                session_id: None,
+                worktree: None,
+                branch: None,
+                started_at: 1,
+            })
+            .unwrap();
+        let driver = start_on(log, FakeGithub::with("M1", vec![merged_by_owner()])).await;
+        wait_until(&driver, |state| state.run_state == RunState::Paused).await;
+        assert!(driver.state().running.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_approved_pr_behind_main_is_updated_between_issues() {
+        let mut left = issue(1, "owner");
+        left.labels = vec![picker::AUTO_MERGE.to_owned()];
+        left.assignees = vec!["owner".to_owned()];
+        let mut pr = green_pr(101);
+        pr.behind = Some(2);
+        left.pull_requests = vec![pr];
+        let world = World::launched("behind-between", vec![left], |_| Vec::new()).await;
+        eventually("the update", || !world.github.writes().is_empty()).await;
+        assert!(matches!(
+            world.github.writes()[0],
+            Write::UpdateBranch { pr: 101, .. }
+        ));
+        wait_until(&world.driver, |state| state.running.is_some()).await;
+        let running = world.driver.state().running.unwrap();
+        assert_eq!(running.step, Step::Ci);
+        assert_eq!(running.issue.pr.unwrap().number, 101);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(world.github.writes().len(), 1, "CI has to pass again");
+        world
+            .github
+            .edit(1, |issue| issue.pull_requests[0].ci = CiStatus::Success);
+        eventually("the merge", || world.github.writes().len() == 2).await;
+        assert_eq!(world.github.writes()[1], merge_write(101, "abc123+main"));
+    }
+
+    #[tokio::test]
+    async fn a_stacked_pr_is_retargeted_once_the_one_below_merged() {
+        let mut stacked = issue(2, "owner");
+        stacked.assignees = vec!["owner".to_owned()];
+        let mut pr = green_pr(102);
+        pr.base_branch = "feat/one".to_owned();
+        stacked.pull_requests = vec![pr];
+        let world =
+            World::launched("retarget", vec![merged_by_owner(), stacked], |_| Vec::new()).await;
+        eventually("the retarget", || !world.github.writes().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            world.github.writes(),
+            [Write::Retarget {
+                pr: 102,
+                base: "main".to_owned()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_kept_worktree_item_goes_once_the_worktree_is_gone() {
+        let world = World::new(
+            "merge-dirty-gone",
+            vec![merged_by_owner()],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w")
+                .with_worktree("feat/one")
+                .dirty("feat/one"),
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        eventually("the report", || !world.reasons().is_empty()).await;
+        world.workspace.clean("feat/one");
+        eventually("the item to go", || world.reasons().is_empty()).await;
+        assert!(!world.workspace.has_worktree("feat/one"));
     }
 }

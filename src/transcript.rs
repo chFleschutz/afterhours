@@ -1,0 +1,291 @@
+//! Reads session transcripts (`claude`'s stream-json lines) into entries a person can follow:
+//! what the session said, each tool call with its main argument, the first line of each
+//! output and the final message. The dashboard shows the entries, `afterhours logs` prints
+//! them with [`render`].
+//!
+//! [`entries`] is the pure rule; [`read_page`] reads a part of a file, so a dashboard that
+//! follows a running session asks only for what was written since.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+use crate::model::{TranscriptEntry, TranscriptKind, TranscriptPage};
+
+/// The most entries one page holds; older ones are left out.
+pub const MAX_ENTRIES: usize = 400;
+
+/// The entries of `jsonl`, in order. Lines that are not JSON (`setup.log`) are kept as they
+/// are.
+pub fn entries(jsonl: &str) -> Vec<TranscriptEntry> {
+    let mut out = Vec::new();
+    for line in jsonl.lines().filter(|line| !line.trim().is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(event @ Value::Object(_)) => read_event(&event, &mut out),
+            _ => out.push(entry(TranscriptKind::Plain, line.trim_end())),
+        }
+    }
+    out
+}
+
+fn entry(kind: TranscriptKind, text: impl Into<String>) -> TranscriptEntry {
+    TranscriptEntry {
+        kind,
+        text: text.into(),
+        nested: false,
+    }
+}
+
+fn read_event(event: &Value, out: &mut Vec<TranscriptEntry>) {
+    let first = out.len();
+    let content = event["message"]["content"].as_array();
+    match event["type"].as_str() {
+        Some("system") if event["subtype"] == "init" => {
+            let model = event["model"].as_str().unwrap_or("?");
+            out.push(entry(
+                TranscriptKind::Session,
+                format!("session started ({model})"),
+            ));
+        }
+        Some("assistant") => {
+            for block in content.into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        let text = block["text"].as_str().unwrap_or_default().trim();
+                        if !text.is_empty() {
+                            out.push(entry(TranscriptKind::Say, text));
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = block["name"].as_str().unwrap_or("tool");
+                        let argument = tool_argument(&block["input"]);
+                        out.push(entry(TranscriptKind::Tool, format!("{name} {argument}")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some("user") => {
+            for block in content.into_iter().flatten() {
+                if block["type"] == "tool_result" {
+                    let kind = if block["is_error"] == true {
+                        TranscriptKind::Error
+                    } else {
+                        TranscriptKind::Output
+                    };
+                    out.push(entry(
+                        kind,
+                        first_line(&tool_result_text(&block["content"])),
+                    ));
+                }
+            }
+        }
+        Some("rate_limit_event") if event["rate_limit_info"]["status"] == "rejected" => {
+            out.push(entry(TranscriptKind::Session, "usage limit reached"));
+        }
+        Some("result") => {
+            let subtype = event["subtype"].as_str().unwrap_or("?");
+            let end = if subtype == "success" {
+                "session finished".to_owned()
+            } else {
+                format!("session ended: {}", subtype.replace('_', " "))
+            };
+            out.push(entry(TranscriptKind::Session, end));
+            let text = event["result"].as_str().unwrap_or_default().trim();
+            if !text.is_empty() {
+                out.push(entry(TranscriptKind::Result, text));
+            }
+        }
+        _ => {}
+    }
+    if event["parent_tool_use_id"].is_string() {
+        for entry in &mut out[first..] {
+            entry.nested = true;
+        }
+    }
+}
+
+/// What a tool call is about: its command, file, pattern or URL, else its input as JSON.
+fn tool_argument(input: &Value) -> String {
+    for key in [
+        "command",
+        "file_path",
+        "pattern",
+        "url",
+        "description",
+        "skill",
+    ] {
+        if let Some(text) = input[key].as_str() {
+            return shorten(text);
+        }
+    }
+    shorten(&input.to_string())
+}
+
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return "(no output)".to_owned();
+    };
+    let first = shorten(first.trim());
+    match lines.count() {
+        0 => first,
+        1 => format!("{first} (+1 line)"),
+        more => format!("{first} (+{more} lines)"),
+    }
+}
+
+/// At most 160 characters, on one line.
+fn shorten(text: &str) -> String {
+    let one_line = text.replace(['\r', '\n'], " ");
+    if one_line.chars().count() <= 160 {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(159).collect();
+    format!("{cut}…")
+}
+
+/// The entries as terminal text.
+pub fn render(entries: &[TranscriptEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let indent = if entry.nested { "    " } else { "" };
+        let mark = match entry.kind {
+            TranscriptKind::Session => "-- ",
+            TranscriptKind::Tool => "> ",
+            TranscriptKind::Output => "  < ",
+            TranscriptKind::Error => "  < error: ",
+            TranscriptKind::Say | TranscriptKind::Result | TranscriptKind::Plain => "",
+        };
+        let _ = writeln!(out, "{indent}{mark}{}", entry.text);
+    }
+    out
+}
+
+/// The entries written to `path` after byte `after`, up to its last complete line. A session
+/// may be writing the file meanwhile: a line it has not finished comes with the next page.
+pub async fn read_page(path: &Path, after: u64) -> std::io::Result<TranscriptPage> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    // A file shorter than the caller knows was replaced: start over.
+    let after = if after > length { 0 } else { after };
+    file.seek(std::io::SeekFrom::Start(after)).await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    let complete = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |last| last + 1);
+    let mut entries = entries(&String::from_utf8_lossy(&bytes[..complete]));
+    let truncated = entries.len() > MAX_ENTRIES;
+    if truncated {
+        entries.drain(..entries.len() - MAX_ENTRIES);
+    }
+    Ok(TranscriptPage {
+        entries,
+        next: after + complete as u64,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transcript_reads_as_text() {
+        let jsonl = [
+            r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the issue."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"gh issue view 7","description":"Read it"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"title: Notify\nstate: OPEN\nbody"}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"t9","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"C:/repo/src/main.rs"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[{"type":"text","text":"File does not exist."}]}]}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+            r#"{"type":"result","subtype":"success","result":"Opened PR #12."}"#,
+            "",
+        ]
+        .join("\n");
+        assert_eq!(
+            render(&entries(&jsonl)),
+            "-- session started (claude-opus-5-5)\n\
+             Reading the issue.\n\
+             > Bash gh issue view 7\n  \
+             < title: Notify (+2 lines)\n    \
+             > Read C:/repo/src/main.rs\n  \
+             < error: File does not exist.\n\
+             -- session finished\n\
+             Opened PR #12.\n"
+        );
+    }
+
+    #[test]
+    fn the_recorded_streams_render() {
+        let read = |jsonl: &str| render(&entries(jsonl));
+        let success = read(include_str!("../tests/fixtures/stream-json/success.jsonl"));
+        assert!(
+            success.starts_with("-- session started (claude-haiku-5-5)\nok\n"),
+            "{success}"
+        );
+        assert!(success.ends_with("-- session finished\nok\n"), "{success}");
+        let error = read(include_str!(
+            "../tests/fixtures/stream-json/error-result.jsonl"
+        ));
+        assert!(error.contains("-- session ended: error"), "{error}");
+        assert_eq!(read("setup done\n"), "setup done\n");
+        assert_eq!(shorten(&"x".repeat(200)).chars().count(), 160);
+        assert_eq!(first_line("\n \n"), "(no output)");
+    }
+
+    #[tokio::test]
+    async fn a_page_holds_what_was_written_since_and_only_complete_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("implement-1.jsonl");
+        std::fs::write(&path, "one\ntwo\nthr").unwrap();
+        let page = read_page(&path, 0).await.unwrap();
+        let texts: Vec<&str> = page.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two"]);
+        assert_eq!((page.next, page.truncated), (8, false));
+
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let page = read_page(&path, page.next).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].text, "three");
+
+        // Nothing new, then a file that was replaced by a shorter one.
+        assert!(
+            read_page(&path, page.next)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        std::fs::write(&path, "new\n").unwrap();
+        assert_eq!(read_page(&path, page.next).await.unwrap().entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_long_transcript_keeps_its_newest_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.log");
+        let lines: Vec<String> = (0..MAX_ENTRIES + 5).map(|n| n.to_string()).collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let page = read_page(&path, 0).await.unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.entries.len(), MAX_ENTRIES);
+        assert_eq!(page.entries[0].text, "5");
+    }
+}

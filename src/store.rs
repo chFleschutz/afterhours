@@ -11,13 +11,14 @@
 //! One [`Store`] holds one connection. The driver task owns it and calls it through
 //! `spawn_blocking`, so a slow disk never stalls the async runtime.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::model::{DashboardState, IssueRef, NeedsYouItem, RunState, Step};
+use crate::model::{DashboardState, IssueRef, NeedsYouItem, NeedsYouKind, RunState, Step};
 
 /// File name of the database inside the data directory.
 pub const DB_FILE: &str = "afterhours.db";
@@ -57,6 +58,16 @@ const MIGRATIONS: &[&str] = &[
          reason   TEXT    NOT NULL,
          resolved INTEGER NOT NULL DEFAULT 0
      );",
+    // 2: what kind of item it is, told from the reasons version 1 wrote.
+    "ALTER TABLE needs_you ADD COLUMN kind TEXT NOT NULL DEFAULT 'failed';
+     UPDATE needs_you SET kind = CASE
+         WHEN reason = 'stopped by the owner'                  THEN 'stopped'
+         WHEN reason LIKE 'stopped with a question%'           THEN 'question'
+         WHEN reason LIKE 'two failures in a row%'             THEN 'paused'
+         WHEN reason LIKE 'worktree kept after the merge%'     THEN 'worktree_kept'
+         WHEN reason LIKE 'cannot merge PR #%'                 THEN 'merge_refused'
+         ELSE 'failed'
+     END;",
 ];
 
 /// The schema version a fully migrated database has.
@@ -146,9 +157,10 @@ impl Store {
     /// while at least one stays open. Tests use it to simulate a restart.
     #[cfg(test)]
     pub(crate) fn open_shared_memory(name: &str) -> anyhow::Result<Self> {
-        Self::from_connection(Connection::open(format!(
-            "file:{name}?mode=memory&cache=shared"
-        ))?)
+        let conn = Connection::open(format!("file:{name}?mode=memory&cache=shared"))?;
+        // Without this, a test that reads the log locks the driver's writes out.
+        conn.pragma_update(None, "read_uncommitted", true)?;
+        Self::from_connection(conn)
     }
 
     fn from_connection(mut conn: Connection) -> anyhow::Result<Self> {
@@ -196,6 +208,29 @@ impl Store {
     }
 
     // --- Steps ---
+
+    /// The number of the next attempt at `step` of `issue`: one more than the highest so
+    /// far, so an issue taken again counts on and its transcripts get new files.
+    pub fn next_attempt(&self, issue: u64, step: Step) -> anyhow::Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(attempt), 0) + 1 FROM steps WHERE issue = ?1 AND step = ?2",
+            params![to_sql_u64(issue)?, step_name(step)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The newest step of every issue in the run log: where each one got to.
+    pub fn last_steps(&self) -> anyhow::Result<HashMap<u64, StepRecord>> {
+        let mut statement = self.conn.prepare(&format!(
+            "{STEP_COLUMNS} WHERE id IN (SELECT MAX(id) FROM steps GROUP BY issue)"
+        ))?;
+        let rows = statement.query_map([], RawStep::from_row)?;
+        rows.map(|raw| {
+            let record = raw?.into_record()?;
+            Ok((record.issue, record))
+        })
+        .collect()
+    }
 
     /// Records a step as it starts and returns its id.
     pub fn start_step(&mut self, step: &NewStep) -> anyhow::Result<i64> {
@@ -370,12 +405,13 @@ fn save_run(conn: &Connection, run: &RunRecord) -> anyhow::Result<()> {
 
 fn add_needs_you(conn: &Connection, item: &NeedsYouItem) -> anyhow::Result<i64> {
     conn.execute(
-        "INSERT INTO needs_you (issue, title, url, reason) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO needs_you (issue, title, url, reason, kind) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             to_sql_u64(item.issue.number)?,
             item.issue.title,
             item.issue.url,
-            item.reason
+            item.reason,
+            kind_name(item.kind),
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -383,7 +419,7 @@ fn add_needs_you(conn: &Connection, item: &NeedsYouItem) -> anyhow::Result<i64> 
 
 fn open_needs_you(conn: &Connection) -> anyhow::Result<Vec<(i64, NeedsYouItem)>> {
     let mut statement = conn.prepare(
-        "SELECT id, issue, title, url, reason FROM needs_you WHERE resolved = 0 ORDER BY id",
+        "SELECT id, issue, title, url, reason, kind FROM needs_you WHERE resolved = 0 ORDER BY id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -392,14 +428,16 @@ fn open_needs_you(conn: &Connection) -> anyhow::Result<Vec<(i64, NeedsYouItem)>>
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, number, title, url, reason) = row?;
+        let (id, number, title, url, reason, kind) = row?;
         Ok((
             id,
             NeedsYouItem {
                 issue: IssueRef::new(from_sql_u64(number)?, title, url),
+                kind: parse_kind(&kind)?,
                 reason,
             },
         ))
@@ -429,6 +467,7 @@ fn same_row(a: &NeedsYouItem, b: &NeedsYouItem) -> bool {
     a.issue.number == b.issue.number
         && a.issue.title == b.issue.title
         && a.issue.url == b.issue.url
+        && a.kind == b.kind
         && a.reason == b.reason
 }
 
@@ -523,6 +562,31 @@ fn parse_run_state(text: &str) -> anyhow::Result<RunState> {
     })
 }
 
+fn kind_name(kind: NeedsYouKind) -> &'static str {
+    match kind {
+        NeedsYouKind::Question => "question",
+        NeedsYouKind::Stopped => "stopped",
+        NeedsYouKind::Failed => "failed",
+        NeedsYouKind::Paused => "paused",
+        NeedsYouKind::Comment => "comment",
+        NeedsYouKind::MergeRefused => "merge_refused",
+        NeedsYouKind::WorktreeKept => "worktree_kept",
+    }
+}
+
+fn parse_kind(text: &str) -> anyhow::Result<NeedsYouKind> {
+    Ok(match text {
+        "question" => NeedsYouKind::Question,
+        "stopped" => NeedsYouKind::Stopped,
+        "failed" => NeedsYouKind::Failed,
+        "paused" => NeedsYouKind::Paused,
+        "comment" => NeedsYouKind::Comment,
+        "merge_refused" => NeedsYouKind::MergeRefused,
+        "worktree_kept" => NeedsYouKind::WorktreeKept,
+        other => bail!("unknown needs-you kind {other:?} in the run log"),
+    })
+}
+
 fn step_name(step: Step) -> &'static str {
     match step {
         Step::Implement => "implement",
@@ -574,8 +638,85 @@ mod tests {
     fn needs_you(number: u64, reason: &str) -> NeedsYouItem {
         NeedsYouItem {
             issue: issue(number),
+            kind: NeedsYouKind::Failed,
             reason: reason.to_owned(),
         }
+    }
+
+    #[test]
+    fn version_1_items_get_their_kind_from_the_reason() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        for reason in [
+            "stopped by the owner",
+            "stopped with a question: answer it on the issue, then remove needs-design",
+            "two failures in a row: the pipeline paused",
+            "worktree kept after the merge: the worktree has uncommitted changes",
+            "cannot merge PR #9: 405",
+            "CI is still red after 3 fix-ci attempts",
+        ] {
+            conn.execute(
+                "INSERT INTO needs_you (issue, title, url, reason) VALUES (1, 't', 'u', ?1)",
+                [reason],
+            )
+            .unwrap();
+        }
+        let store = Store::from_connection(conn).unwrap();
+        let kinds: Vec<NeedsYouKind> = store
+            .open_needs_you()
+            .unwrap()
+            .into_iter()
+            .map(|(_, item)| item.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                NeedsYouKind::Stopped,
+                NeedsYouKind::Question,
+                NeedsYouKind::Paused,
+                NeedsYouKind::WorktreeKept,
+                NeedsYouKind::MergeRefused,
+                NeedsYouKind::Failed,
+            ]
+        );
+    }
+
+    #[test]
+    fn attempts_count_on_per_issue_and_step_and_the_last_step_is_known() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert_eq!(store.next_attempt(7, Step::Implement).unwrap(), 1);
+        let mut last = 0;
+        for (issue, step, attempt) in [
+            (7, Step::Implement, 1),
+            (7, Step::Ci, 1),
+            (8, Step::Implement, 1),
+            (7, Step::Ci, 2),
+        ] {
+            last = store
+                .start_step(&NewStep {
+                    issue,
+                    step,
+                    attempt,
+                    session_id: None,
+                    worktree: None,
+                    branch: None,
+                    started_at: 1,
+                })
+                .unwrap();
+        }
+        store.end_step(last, 2, Outcome::Killed).unwrap();
+        assert_eq!(store.next_attempt(7, Step::Implement).unwrap(), 2);
+        assert_eq!(store.next_attempt(7, Step::Ci).unwrap(), 3);
+        assert_eq!(store.next_attempt(7, Step::Review).unwrap(), 1);
+
+        let steps = store.last_steps().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(
+            (steps[&7].step, steps[&7].attempt, steps[&7].outcome),
+            (Step::Ci, 2, Some(Outcome::Killed))
+        );
+        assert_eq!(steps[&8].step, Step::Implement);
     }
 
     fn table_names(store: &Store) -> Vec<String> {

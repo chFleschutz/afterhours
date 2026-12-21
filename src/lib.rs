@@ -5,6 +5,7 @@
 //! design doc linked from there.
 
 pub mod api;
+pub mod awake;
 pub mod client;
 pub mod config;
 pub mod github;
@@ -17,4 +18,5 @@ pub mod plugin;
 pub mod runner;
 pub mod setup;
 pub mod store;
+pub mod transcript;
 pub mod worktree;

@@ -1,15 +1,18 @@
-//! Picks the next issue, stacking on a PR that waits for the owner when nothing else is
-//! ready, and sorts the milestone into the dashboard groups that GitHub alone decides. Pure
-//! functions with no I/O, so every rule is a unit test.
+//! Picks the next issue: one the owner handed back first, then a ready one, then one stacked
+//! on a PR that waits for the owner; nothing new while too many PRs wait. Also sorts the
+//! milestone into the dashboard groups. Pure functions of what GitHub and the run log say,
+//! with no I/O, so every rule is a unit test.
 //!
 //! Design doc: "Picking issues", "Merging", "Dashboard", "Safety and failures" (prompt
 //! injection).
 
 use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::github::{CiStatus, Issue, PrState, PullRequest};
-use crate::model::{IssueRef, NeedsYouItem, PrLink};
+use crate::model::{IssueRef, NeedsYouItem, NeedsYouKind, PrLink, ReviewHold, Step};
 use crate::pipeline::{MergeDecision, merge_gate};
+use crate::store::{Outcome, StepRecord};
 
 /// Label of an issue that waits for the owner's answer; it is never picked.
 pub const NEEDS_DESIGN: &str = "needs-design";
@@ -48,7 +51,129 @@ pub struct Pick<'a> {
     pub base: Base,
 }
 
-/// The issue to take next: the first ready issue without an open PR, from `origin/main`.
+/// The newest step of each issue in the run log, by issue number.
+pub type LastSteps = HashMap<u64, StepRecord>;
+
+/// What the driver does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice<'a> {
+    /// Start this issue.
+    Start(Pick<'a>),
+    /// Carry on with an issue the owner handed back, at this step of its open PR.
+    Continue { issue: &'a Issue, step: Step },
+    /// An issue could start, but too many PRs wait for the owner.
+    Hold(ReviewHold),
+    /// Nothing is ready.
+    Idle,
+}
+
+/// What to do next. An issue the owner handed back comes first: it finishes work that is
+/// already there. A new issue starts only while fewer than `max_waiting` PRs (0: no limit)
+/// wait for the owner.
+pub fn choose<'a>(
+    issues: &'a [Issue],
+    milestone: &str,
+    owner: &str,
+    max_waiting: u32,
+    log: &LastSteps,
+) -> Choice<'a> {
+    if let Some(&(issue, step)) = handed_back(issues, milestone, owner, log).first() {
+        return Choice::Continue { issue, step };
+    }
+    let Some(pick) = next(issues, milestone, owner) else {
+        return Choice::Idle;
+    };
+    let waiting = waiting_prs(issues, milestone, owner, log);
+    if max_waiting > 0 && waiting >= max_waiting {
+        return Choice::Hold(ReviewHold {
+            waiting,
+            limit: max_waiting,
+        });
+    }
+    Choice::Start(pick)
+}
+
+/// How many PRs wait for the owner before a pick, when no issue runs: open, not a draft and
+/// closing an issue of the milestone. The PR of an issue the owner handed back waits for the
+/// driver instead.
+fn waiting_prs(issues: &[Issue], milestone: &str, owner: &str, log: &LastSteps) -> u32 {
+    let waiting: BTreeSet<u64> = issues
+        .iter()
+        .filter(|issue| in_milestone(issue, milestone))
+        .filter(|issue| back_at(issue, owner, log).is_none())
+        .flat_map(|issue| &issue.pull_requests)
+        .filter(|pr| pr.state == PrState::Open && !pr.draft)
+        .map(|pr| pr.number)
+        .collect();
+    u32::try_from(waiting.len()).unwrap_or(u32::MAX)
+}
+
+/// The issues with an open PR that the owner handed back, in pick order, each with the step
+/// it carries on at.
+fn handed_back<'a>(
+    issues: &'a [Issue],
+    milestone: &str,
+    owner: &str,
+    log: &LastSteps,
+) -> Vec<(&'a Issue, Step)> {
+    let mut back: Vec<(&Issue, Step)> = issues
+        .iter()
+        .filter(|issue| in_milestone(issue, milestone))
+        .filter_map(|issue| Some((issue, back_at(issue, owner, log)?)))
+        .collect();
+    back.sort_by_key(|(issue, _)| (Reverse(open_blocked_count(issue)), issue.number));
+    back
+}
+
+/// Where an issue with an open PR carries on once the owner handed it back by unassigning it
+/// (and removing `needs-design`), or `None` when they have not. The driver keeps every issue
+/// it works on assigned, so an unassigned one with a PR from an earlier run is the owner's
+/// doing. Its blockers do not matter: the PR is there already.
+///
+/// A step that was stopped or failed runs again. After an implement session, or for a PR
+/// that was already waiting for the owner, the review runs: it takes up the owner's comments.
+pub fn back_at(issue: &Issue, owner: &str, log: &LastSteps) -> Option<Step> {
+    let last = log.get(&issue.number)?;
+    if !issue.open || !pickable(issue, owner) || !has_open_pr(issue) {
+        return None;
+    }
+    Some(match (last.step, last.outcome) {
+        (Step::Review, Some(Outcome::Done)) => Step::Ci,
+        (Step::Ci, outcome) if outcome != Some(Outcome::Done) => Step::Ci,
+        _ => Step::Review,
+    })
+}
+
+/// Why the driver must not merge the issue's PR on its own although the merge gate would let
+/// it through: the run log says the owner stopped it, or its review never finished.
+pub fn unfinished(last: Option<&StepRecord>) -> Option<&'static str> {
+    let last = last?;
+    match (last.step, last.outcome) {
+        (_, Some(Outcome::Killed)) => Some("stopped by you before it was finished"),
+        (Step::Review, Some(Outcome::Done)) | (Step::Ci, _) => None,
+        (Step::Implement | Step::Review, _) => Some("its review did not finish"),
+    }
+}
+
+/// [`merge_gate`] for a PR outside its issue's own run, which also holds back an unfinished
+/// one.
+pub fn merge_decision(
+    issue: &Issue,
+    pr: &PullRequest,
+    owner: &str,
+    never: &[String],
+    log: &LastSteps,
+) -> MergeDecision {
+    let decision = merge_gate(issue, pr, owner, never);
+    match unfinished(log.get(&issue.number)) {
+        Some(reason) if !matches!(decision, MergeDecision::Wait(_)) => {
+            MergeDecision::Wait(reason.to_owned())
+        }
+        _ => decision,
+    }
+}
+
+/// The new issue to take next: the first ready issue without an open PR, from `origin/main`.
 /// With none, the first issue in pick order that would be ready but for one open blocker
 /// whose PR waits for the owner, stacked on that PR's branch while the stack stays within
 /// [`MAX_STACK`] PRs. `None` means idle.
@@ -102,10 +227,15 @@ fn waits_for_owner(pr: &PullRequest) -> bool {
 }
 
 fn has_open_pr(issue: &Issue) -> bool {
+    open_pr(issue).is_some()
+}
+
+/// The issue's open PR.
+pub fn open_pr(issue: &Issue) -> Option<&PullRequest> {
     issue
         .pull_requests
         .iter()
-        .any(|pr| pr.state == PrState::Open)
+        .find(|pr| pr.state == PrState::Open)
 }
 
 /// How many open PRs a stack holds from `pr` down to `main`, following each PR's base
@@ -184,13 +314,14 @@ fn same_login(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// The dashboard groups that GitHub alone decides. "Running now" and the rest of "Needs you"
-/// are the driver's.
+/// The dashboard groups one read of the milestone gives. "Running now" and the rest of "Needs
+/// you" are the driver's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Groups {
     /// Open issues with a comment from anyone but the owner.
     pub needs_you: Vec<NeedsYouItem>,
-    /// Ready issues in pick order.
+    /// Issues in the order the driver takes them: handed back, then ready. When nothing is
+    /// ready, the one it would stack on a waiting PR.
     pub ready_next: Vec<IssueRef>,
     /// Open issues whose PR is open, green (or without checks) and not a draft, and which
     /// the merge gate does not let the driver merge; the note says why when the issue has `auto-merge`.
@@ -199,29 +330,67 @@ pub struct Groups {
     pub blocked: Vec<IssueRef>,
     /// Closed issues.
     pub done: Vec<IssueRef>,
+    /// Open issues in no other group; the note says why the driver does not take them.
+    pub not_queued: Vec<IssueRef>,
+    /// The open issues labelled `needs-design`: their question is not answered yet.
+    pub asking: Vec<u64>,
 }
 
 /// Sorts the milestone's issues into [`Groups`].
 ///
-/// Each issue lands in at most one of Done, Blocked, Waiting for your merge and Ready next,
-/// checked in that order; an open issue that fits none (assigned without a waiting PR,
-/// labelled `idea`, or written by someone else) is the driver's to show. The comment flag in
-/// Needs you comes on top of the issue's group. `never` lists the labels that never
-/// auto-merge.
-pub fn groups(issues: &[Issue], milestone: &str, owner: &str, never: &[String]) -> Groups {
+/// Each issue lands in one of Done, Ready next, Blocked, Waiting for your merge and Not
+/// queued, so none gets lost. The comment flag in Needs you comes on top of the issue's
+/// group. `never` lists the labels that never auto-merge.
+pub fn groups(
+    issues: &[Issue],
+    milestone: &str,
+    owner: &str,
+    never: &[String],
+    log: &LastSteps,
+) -> Groups {
     let mut sorted: Vec<&Issue> = issues
         .iter()
         .filter(|issue| in_milestone(issue, milestone))
         .collect();
     sorted.sort_by_key(|issue| issue.number);
 
-    let mut groups = Groups::default();
+    let mut ready_next: Vec<IssueRef> = handed_back(issues, milestone, owner, log)
+        .into_iter()
+        .map(|(issue, step)| IssueRef {
+            pr: open_pr(issue).map(pr_link),
+            note: Some(format!("handed back: goes on with {}", step_words(step))),
+            ..issue_ref(issue)
+        })
+        .collect();
+    ready_next.extend(
+        ready(issues, milestone, owner)
+            .into_iter()
+            .filter(|issue| !has_open_pr(issue))
+            .map(issue_ref),
+    );
+    if ready_next.is_empty()
+        && let Some(Pick { issue, base }) = next(issues, milestone, owner)
+    {
+        ready_next.push(IssueRef {
+            note: Some(format!("builds on the open PR from {}", base.branch())),
+            ..issue_ref(issue)
+        });
+    }
+    let queued: Vec<u64> = ready_next.iter().map(|i| i.number).collect();
+    let mut groups = Groups {
+        ready_next,
+        ..Groups::default()
+    };
     for issue in sorted {
         if issue.open {
+            if issue.has_label(NEEDS_DESIGN) {
+                groups.asking.push(issue.number);
+            }
             let others = outside_commenters(issue, owner);
             if !others.is_empty() {
                 groups.needs_you.push(NeedsYouItem {
                     issue: issue_ref(issue),
+                    kind: NeedsYouKind::Comment,
                     reason: format!("comment from {}", others.join(", ")),
                 });
             }
@@ -236,25 +405,73 @@ pub fn groups(issues: &[Issue], milestone: &str, owner: &str, never: &[String]) 
                 pr: merged.map(pr_link),
                 ..issue_ref(issue)
             });
+        } else if queued.contains(&issue.number) {
+            // Listed in Ready next already.
         } else if let Some(note) = blocked_note(issue) {
             groups.blocked.push(IssueRef {
                 note: Some(note),
                 ..issue_ref(issue)
             });
-        } else if let Some((pr, note)) = waiting_pr(issue, owner, never) {
+        } else if let Some((pr, note)) = waiting_pr(issue, owner, never, log) {
             groups.waiting_for_merge.push(IssueRef {
                 pr: Some(pr_link(pr)),
                 note,
                 ..issue_ref(issue)
             });
+        } else {
+            groups.not_queued.push(IssueRef {
+                pr: open_pr(issue).map(pr_link),
+                note: Some(not_queued_note(issue, owner, never, log)),
+                ..issue_ref(issue)
+            });
         }
     }
-    groups.ready_next = ready(issues, milestone, owner)
-        .into_iter()
-        .filter(|issue| waiting_pr(issue, owner, never).is_none())
-        .map(issue_ref)
-        .collect();
     groups
+}
+
+/// The step an issue carries on at, in words.
+fn step_words(step: Step) -> &'static str {
+    match step {
+        Step::Implement => "the implementation",
+        Step::Review => "the review",
+        Step::Ci => "CI",
+    }
+}
+
+/// Why the driver does not take an open issue that is neither blocked nor waiting for a
+/// merge: the state of its open PR, else the ready rule's condition it misses.
+fn not_queued_note(issue: &Issue, owner: &str, never: &[String], log: &LastSteps) -> String {
+    if let Some(pr) = open_pr(issue) {
+        return match pr.ci {
+            _ if pr.draft => "its PR is a draft".to_owned(),
+            CiStatus::Failure => "CI failed on its PR".to_owned(),
+            CiStatus::Pending => "CI runs on its PR".to_owned(),
+            CiStatus::Success | CiStatus::None => {
+                match merge_decision(issue, pr, owner, never, log) {
+                    MergeDecision::Merge => "merges on its own next".to_owned(),
+                    MergeDecision::UpdateBranch => {
+                        "behind its base branch: updated and merged next".to_owned()
+                    }
+                    MergeDecision::Undecided => {
+                        "GitHub has not decided whether its PR can merge".to_owned()
+                    }
+                    MergeDecision::Wait(reason) => {
+                        unfinished(log.get(&issue.number)).map_or(reason, str::to_owned)
+                    }
+                }
+            }
+        };
+    }
+    if issue.has_label(IDEA) {
+        return format!("labelled {IDEA}");
+    }
+    match issue.author.as_deref() {
+        Some(author) if same_login(author, owner) => {
+            format!("assigned to {}", issue.assignees.join(", "))
+        }
+        Some(author) => format!("written by {author}, not by you"),
+        None => "written by a deleted account".to_owned(),
+    }
 }
 
 /// Why an open issue is blocked, or `None` when it is not.
@@ -285,19 +502,26 @@ fn blocked_note(issue: &Issue) -> Option<String> {
 /// gate does not let the driver merge it. The note says
 /// why when the issue has `auto-merge`, since then the owner expects the driver to merge,
 /// and else names unresolved review threads.
+/// `None` for a PR the driver merges, updates or asks GitHub about again on its own, and for
+/// one whose review did not finish.
 fn waiting_pr<'a>(
     issue: &'a Issue,
     owner: &str,
     never: &[String],
+    log: &LastSteps,
 ) -> Option<(&'a PullRequest, Option<String>)> {
+    if unfinished(log.get(&issue.number)).is_some() {
+        return None;
+    }
     let pr = issue.pull_requests.iter().find(|pr| {
         pr.state == PrState::Open
             && !pr.draft
             && matches!(pr.ci, CiStatus::Success | CiStatus::None)
     })?;
     let reason = match merge_gate(issue, pr, owner, never) {
-        MergeDecision::Merge => return None,
-        MergeDecision::UpdateBranch => "behind main".to_owned(),
+        MergeDecision::Merge | MergeDecision::UpdateBranch | MergeDecision::Undecided => {
+            return None;
+        }
         MergeDecision::Wait(reason) => reason,
     };
     let note = match pr.unresolved_threads {
@@ -320,11 +544,14 @@ pub(crate) fn outside_commenters<'a>(issue: &'a Issue, owner: &str) -> Vec<&'a s
     others
 }
 
-fn issue_ref(issue: &Issue) -> IssueRef {
-    IssueRef::new(issue.number, issue.title.clone(), issue.url.clone())
+pub(crate) fn issue_ref(issue: &Issue) -> IssueRef {
+    IssueRef {
+        auto_merge: issue.has_label(AUTO_MERGE),
+        ..IssueRef::new(issue.number, issue.title.clone(), issue.url.clone())
+    }
 }
 
-fn pr_link(pr: &PullRequest) -> PrLink {
+pub(crate) fn pr_link(pr: &PullRequest) -> PrLink {
     PrLink {
         number: pr.number,
         url: pr.url.clone(),
@@ -348,6 +575,33 @@ mod tests {
             number,
             open: false,
         }
+    }
+
+    /// The groups when the run log is empty.
+    fn groups(issues: &[Issue], milestone: &str, owner: &str, never: &[String]) -> Groups {
+        super::groups(issues, milestone, owner, never, &LastSteps::new())
+    }
+
+    /// A run log with the newest step of each issue.
+    fn log(steps: &[(u64, Step, Option<Outcome>)]) -> LastSteps {
+        steps
+            .iter()
+            .map(|&(issue, step, outcome)| {
+                let record = StepRecord {
+                    id: 1,
+                    issue,
+                    step,
+                    attempt: 1,
+                    session_id: None,
+                    worktree: None,
+                    branch: None,
+                    started_at: 0,
+                    ended_at: None,
+                    outcome,
+                };
+                (issue, record)
+            })
+            .collect()
     }
 
     fn ready_numbers(issues: &[Issue]) -> Vec<u64> {
@@ -599,6 +853,171 @@ mod tests {
         assert_eq!(pick(&issues), Some((5, stacked("feat/one"))));
     }
 
+    // What to do next: handed back issues, the review limit.
+
+    fn choice(issues: &[Issue], max_waiting: u32, log: &LastSteps) -> Choice<'static> {
+        // The choice borrows from the issues; leaking them keeps the tests short.
+        let issues: &'static [Issue] = Vec::leak(issues.to_vec());
+        choose(issues, "M1", OWNER, max_waiting, log)
+    }
+
+    fn started(choice: &Choice) -> Option<u64> {
+        match choice {
+            Choice::Start(pick) => Some(pick.issue.number),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn at_the_review_limit_nothing_new_is_picked() {
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            waiting_pr_on(2, "feat/two", MAIN),
+            waiting_pr_on(3, "feat/three", MAIN),
+            issue(4, OWNER),
+        ];
+        let none = LastSteps::new();
+        let hold = choice(&issues, 3, &none);
+        let Choice::Hold(hold) = hold else {
+            panic!("expected a hold, got {hold:?}");
+        };
+        assert_eq!((hold.waiting, hold.limit), (3, 3));
+        assert_eq!(hold.reason(), "3 PRs wait for your review");
+        assert!(matches!(choice(&issues, 1, &none), Choice::Hold(_)));
+
+        // One below the limit, and with the limit off, the pick goes on.
+        assert_eq!(started(&choice(&issues[1..], 3, &none)), Some(4));
+        assert_eq!(started(&choice(&issues, 0, &none)), Some(4));
+    }
+
+    #[test]
+    fn the_review_limit_holds_stacking_too() {
+        let issues = [waiting_pr_on(1, "feat/one", MAIN), blocked_by(2, &[1])];
+        let none = LastSteps::new();
+        assert!(matches!(choice(&issues, 1, &none), Choice::Hold(_)));
+        assert_eq!(started(&choice(&issues, 2, &none)), Some(2));
+    }
+
+    #[test]
+    fn only_open_ready_prs_of_the_milestone_count_for_the_limit() {
+        let mut draft = waiting_pr_on(1, "feat/one", MAIN);
+        draft.pull_requests[0].draft = true;
+        let mut merged = waiting_pr_on(2, "feat/two", MAIN);
+        merged.pull_requests[0].state = PrState::Merged;
+        let mut elsewhere = waiting_pr_on(3, "feat/three", MAIN);
+        elsewhere.milestone = Some("M2".to_owned());
+        let none = LastSteps::new();
+        let mut issues = vec![draft, merged, elsewhere, issue(9, OWNER)];
+        assert_eq!(started(&choice(&issues, 1, &none)), Some(9));
+        // A red PR waits for the owner as well: nobody else takes it on.
+        let mut red = waiting_pr_on(4, "feat/four", MAIN);
+        red.pull_requests[0].ci = CiStatus::Failure;
+        issues.push(red);
+        assert!(matches!(choice(&issues, 1, &none), Choice::Hold(_)));
+        // One PR that closes two issues is one PR.
+        let mut twin = waiting_pr_on(5, "feat/four", MAIN);
+        twin.pull_requests = issues[4].pull_requests.clone();
+        issues.push(twin);
+        assert_eq!(started(&choice(&issues, 2, &none)), Some(9));
+    }
+
+    #[test]
+    fn without_anything_to_start_there_is_no_hold() {
+        let issues = [waiting_pr_on(1, "feat/one", MAIN)];
+        assert_eq!(choice(&issues, 1, &LastSteps::new()), Choice::Idle);
+    }
+
+    fn unassigned_pr(number: u64) -> Issue {
+        let mut issue = waiting_pr_on(number, "feat/x", MAIN);
+        issue.assignees.clear();
+        issue
+    }
+
+    #[test]
+    fn a_handed_back_issue_goes_on_where_it_was() {
+        for (step, outcome, back) in [
+            (Step::Review, Some(Outcome::Killed), Step::Review),
+            (Step::Review, Some(Outcome::Failed), Step::Review),
+            (Step::Review, None, Step::Review),
+            (Step::Review, Some(Outcome::Done), Step::Ci),
+            (Step::Ci, Some(Outcome::Killed), Step::Ci),
+            (Step::Ci, Some(Outcome::Failed), Step::Ci),
+            // It waited for the owner: the review takes up their comments.
+            (Step::Ci, Some(Outcome::Done), Step::Review),
+            (Step::Implement, Some(Outcome::Done), Step::Review),
+            (Step::Implement, Some(Outcome::Killed), Step::Review),
+        ] {
+            let issue = unassigned_pr(1);
+            let log = log(&[(1, step, outcome)]);
+            assert_eq!(
+                back_at(&issue, OWNER, &log),
+                Some(back),
+                "{step:?} {outcome:?}"
+            );
+            // Ahead of a new issue, and whatever the review limit says.
+            match choice(&[self::issue(9, OWNER), issue], 1, &log) {
+                Choice::Continue { issue, step } => {
+                    assert_eq!((issue.number, step), (1, back));
+                }
+                other => panic!("expected #1 to go on, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_issue_is_not_handed_back_while_it_is_the_owners() {
+        let steps = log(&[(1, Step::Review, Some(Outcome::Killed))]);
+        assert_eq!(
+            back_at(&waiting_pr_on(1, "feat/x", MAIN), OWNER, &steps),
+            None,
+            "still assigned"
+        );
+        let mut asking = unassigned_pr(1);
+        asking.labels = vec![NEEDS_DESIGN.to_owned()];
+        assert_eq!(back_at(&asking, OWNER, &steps), None);
+        assert_eq!(
+            back_at(&unassigned_pr(1), OWNER, &LastSteps::new()),
+            None,
+            "a PR the driver knows nothing about"
+        );
+        assert_eq!(
+            back_at(&issue(1, OWNER), OWNER, &steps),
+            None,
+            "without a PR it is an ordinary pick"
+        );
+    }
+
+    #[test]
+    fn a_stopped_pr_is_not_merged_behind_the_owners_back() {
+        let mut approved = waiting_pr_on(1, "feat/x", MAIN);
+        approved.labels = vec![AUTO_MERGE.to_owned()];
+        let pr = &approved.pull_requests[0];
+        let decide =
+            |step, outcome| merge_decision(&approved, pr, OWNER, &[], &log(&[(1, step, outcome)]));
+        for (step, outcome) in [
+            (Step::Implement, Some(Outcome::Done)),
+            (Step::Review, Some(Outcome::Killed)),
+            (Step::Review, Some(Outcome::Failed)),
+            (Step::Ci, Some(Outcome::Killed)),
+        ] {
+            assert!(
+                matches!(decide(step, outcome), MergeDecision::Wait(_)),
+                "{step:?} {outcome:?}"
+            );
+        }
+        for (step, outcome) in [
+            (Step::Review, Some(Outcome::Done)),
+            (Step::Ci, Some(Outcome::Done)),
+        ] {
+            assert_eq!(decide(step, outcome), MergeDecision::Merge);
+        }
+        let none = LastSteps::new();
+        assert_eq!(
+            merge_decision(&approved, pr, OWNER, &[], &none),
+            MergeDecision::Merge
+        );
+    }
+
     // Groups.
 
     #[test]
@@ -697,10 +1116,6 @@ mod tests {
                 "conflicts with its base branch",
             ),
             (
-                approved(|i| i.pull_requests[0].merge_state = MergeState::Behind),
-                "behind main",
-            ),
-            (
                 approved(|i| {
                     i.labels.clear();
                     i.pull_requests[0].unresolved_threads = 1;
@@ -712,6 +1127,71 @@ mod tests {
             assert_eq!(numbers(&groups.waiting_for_merge), [1], "{note}");
             assert_eq!(groups.waiting_for_merge[0].note.as_deref(), Some(note));
         }
+    }
+
+    #[test]
+    fn a_pr_the_driver_still_works_on_says_so_and_does_not_wait_for_the_owner() {
+        let approved = |change: fn(&mut PullRequest)| {
+            let mut issue = waiting_pr_on(1, "feat/x", MAIN);
+            issue.labels = vec![AUTO_MERGE.to_owned()];
+            change(&mut issue.pull_requests[0]);
+            issue
+        };
+        for (issue, note) in [
+            (approved(|_| {}), "merges on its own next"),
+            (approved(|pr| pr.behind = Some(2)), "behind its base branch"),
+            (approved(|pr| pr.behind = None), "has not decided"),
+            (approved(|pr| pr.ci = CiStatus::Pending), "CI runs"),
+            (approved(|pr| pr.ci = CiStatus::Failure), "CI failed"),
+            (approved(|pr| pr.draft = true), "draft"),
+        ] {
+            let groups = groups(&[issue], "M1", OWNER, &[]);
+            assert!(groups.waiting_for_merge.is_empty(), "{note}");
+            let listed = &groups.not_queued[0];
+            assert!(listed.note.as_ref().unwrap().contains(note), "{listed:?}");
+            assert_eq!(listed.pr.as_ref().unwrap().number, 101);
+        }
+    }
+
+    #[test]
+    fn a_stopped_pr_is_listed_with_why_it_goes_no_further() {
+        let log = log(&[(1, Step::Review, Some(Outcome::Killed))]);
+        let issues = [waiting_pr_on(1, "feat/x", MAIN)];
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log);
+        assert!(groups.waiting_for_merge.is_empty());
+        assert_eq!(
+            groups.not_queued[0].note.as_deref(),
+            Some("stopped by you before it was finished")
+        );
+    }
+
+    #[test]
+    fn a_handed_back_pr_is_first_in_ready_next() {
+        let log = log(&[(5, Step::Ci, Some(Outcome::Failed))]);
+        let issues = [issue(1, OWNER), unassigned_pr(5)];
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log);
+        assert_eq!(numbers(&groups.ready_next), [5, 1]);
+        assert_eq!(
+            groups.ready_next[0].note.as_deref(),
+            Some("handed back: goes on with CI")
+        );
+        assert!(groups.waiting_for_merge.is_empty() && groups.not_queued.is_empty());
+    }
+
+    #[test]
+    fn with_nothing_ready_the_stacked_pick_is_ready_next() {
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            blocked_by(2, &[1]),
+            blocked_by(3, &[1]),
+        ];
+        let groups = groups(&issues, "M1", OWNER, &[]);
+        assert_eq!(numbers(&groups.ready_next), [2]);
+        assert_eq!(
+            groups.ready_next[0].note.as_deref(),
+            Some("builds on the open PR from feat/one")
+        );
+        assert_eq!(numbers(&groups.blocked), [3]);
     }
 
     #[test]
@@ -732,6 +1212,7 @@ mod tests {
         let groups = groups(&[stopped], "M1", OWNER, &[]);
         assert_eq!(numbers(&groups.blocked), [5]);
         assert_eq!(groups.blocked[0].note.as_deref(), Some("needs-design"));
+        assert_eq!(groups.asking, [5]);
         assert!(groups.waiting_for_merge.is_empty());
     }
 
@@ -772,13 +1253,32 @@ mod tests {
     }
 
     #[test]
-    fn issues_the_driver_shows_are_in_no_github_group() {
+    fn every_other_open_issue_is_not_queued_with_the_reason() {
         let mut assigned = issue(1, OWNER);
         assigned.assignees = vec![OWNER.to_owned()];
         let mut idea = issue(2, OWNER);
         idea.labels = vec!["idea".to_owned()];
         let groups = groups(&[assigned, idea, issue(3, "alice")], "M1", OWNER, &[]);
-        assert_eq!(groups, Groups::default());
+        let notes: Vec<&str> = groups
+            .not_queued
+            .iter()
+            .filter_map(|issue| issue.note.as_deref())
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "assigned to owner",
+                "labelled idea",
+                "written by alice, not by you"
+            ]
+        );
+        assert_eq!(
+            Groups {
+                not_queued: Vec::new(),
+                ..groups
+            },
+            Groups::default()
+        );
     }
 
     #[test]

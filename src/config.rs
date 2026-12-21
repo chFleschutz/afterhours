@@ -69,6 +69,12 @@ pub struct ProjectConfig {
     pub step_timeout_minutes: u64,
     /// The `claude` executable. When unset, the first `claude.exe` or `claude.cmd` on `PATH`.
     pub claude: Option<PathBuf>,
+    /// The prompt that starts an issue's implement session, with [`ISSUE_PLACEHOLDER`] where
+    /// the issue's number goes. The driver appends which worktree, branch and base it made.
+    pub implement: String,
+    /// While this many PRs of the milestone wait for the owner, no new issue starts; 0 means
+    /// no limit.
+    pub max_waiting_prs: u32,
     /// The project's main checkout. Issue worktrees go next to it, in `<path>.worktrees/`.
     pub path: Option<PathBuf>,
     /// The command that makes a new worktree ready to build, run through Git Bash in it
@@ -83,6 +89,13 @@ pub struct ProjectConfig {
     pub merge_method: MergeMethod,
 }
 
+/// What stands for the issue's number in `implement`.
+pub const ISSUE_PLACEHOLDER: &str = "{issue}";
+/// The implement command when `implement` is not set: the plugin's own skill.
+pub const DEFAULT_IMPLEMENT: &str = "/afterhours:implement {issue} auto";
+/// How many PRs may wait for the owner when `max_waiting_prs` is not set.
+pub const DEFAULT_MAX_WAITING_PRS: u32 = 3;
+
 /// Where Git for Windows installs Git Bash.
 pub const DEFAULT_GIT_BASH: &str = "C:/Program Files/Git/bin/bash.exe";
 
@@ -94,6 +107,8 @@ impl Default for ProjectConfig {
             poll_seconds: 120,
             step_timeout_minutes: 120,
             claude: None,
+            implement: DEFAULT_IMPLEMENT.to_owned(),
+            max_waiting_prs: DEFAULT_MAX_WAITING_PRS,
             path: None,
             setup: None,
             git_bash: None,
@@ -129,7 +144,14 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(text)?)
+        let config: Self = toml::from_str(text)?;
+        if !config.project.implement.contains(ISSUE_PLACEHOLDER) {
+            bail!(
+                "`[project] implement` must contain {ISSUE_PLACEHOLDER}, where the issue's \
+                 number goes"
+            );
+        }
+        Ok(config)
     }
 
     /// The data directory: `data_dir` when set, else `%LOCALAPPDATA%\afterhours`.
@@ -193,7 +215,26 @@ mod tests {
         assert_eq!(config.project.git_bash(), Path::new(DEFAULT_GIT_BASH));
         assert_eq!(config.project.no_auto_merge_labels, ["needs-gpu"]);
         assert_eq!(config.project.merge_method, MergeMethod::Merge);
+        assert_eq!(config.project.implement, DEFAULT_IMPLEMENT);
+        assert_eq!(config.project.max_waiting_prs, DEFAULT_MAX_WAITING_PRS);
         assert_eq!(config.notify, NotifyConfig::default());
+    }
+
+    #[test]
+    fn the_implement_command_must_say_where_the_issue_goes() {
+        let config = Config::parse("[project]\nimplement = '/work-issue {issue} --auto'").unwrap();
+        assert_eq!(config.project.implement, "/work-issue {issue} --auto");
+        let error = Config::parse("[project]\nimplement = '/work-issue'").unwrap_err();
+        assert!(error.to_string().contains("{issue}"), "{error}");
+    }
+
+    #[test]
+    fn the_review_limit_can_be_set_and_turned_off() {
+        for limit in [0, 1] {
+            let config = Config::parse(&format!("[project]\nmax_waiting_prs = {limit}")).unwrap();
+            assert_eq!(config.project.max_waiting_prs, limit);
+        }
+        assert!(Config::parse("[project]\nmax_waiting_prs = -1").is_err());
     }
 
     #[test]

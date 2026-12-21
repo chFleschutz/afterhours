@@ -9,18 +9,26 @@
 //! | `POST /api/start`  | Launches on a milestone ([`StartRequest`] body)         |
 //! | `POST /api/pause`  | Lets the current issue finish, then waits               |
 //! | `POST /api/stop`   | Kills the running session now                           |
+//! | `POST /api/refresh` | Reads the milestone from GitHub now                    |
+//! | `POST /api/issues/{issue}/hand-back` | Gives an issue back to the driver: unassigns the owner and removes `needs-design` |
+//! | `POST /api/issues/{issue}/dismiss` | Takes an item off "needs you" ([`DismissRequest`] body) |
+//! | `GET /api/milestones` | The repository's open milestones ([`MilestoneInfo`])  |
+//! | `GET /api/project` | The repository and the daemon's version ([`ProjectInfo`]) |
 //! | `GET /api/steps`   | The newest steps from the run log ([`StepEntry`]), newest first; `?issue=7` for one issue, `?limit=20` (at most 200) |
 //! | `GET /api/transcripts/{issue}/{file}` | A session transcript (`implement-1.jsonl`) as text |
+//! | `GET /api/transcripts/{issue}/{file}/entries` | The same as readable entries ([`TranscriptPage`]); `?after=<next>` for what was written since |
 //!
 //! Commands answer 204 when applied, 409 with the reason when rejected, 500 when the run
-//! log cannot record them.
+//! log cannot record them, 502 when GitHub did not take the write. A POST from another
+//! site's page is refused.
 
 use std::path::PathBuf;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::{StatusCode, Uri, header},
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -31,9 +39,13 @@ use rust_embed::RustEmbed;
 use serde::Deserialize;
 use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
 
-use crate::model::{DashboardState, StartRequest, StepEntry, StepOutcome};
+use crate::model::{
+    DashboardState, DismissRequest, MilestoneInfo, ProjectInfo, StartRequest, StepEntry,
+    StepOutcome,
+};
 use crate::pipeline::{self, Command, CommandError, Handle};
 use crate::store::{Outcome, StepRecord};
+use crate::transcript;
 
 /// How many steps `GET /api/steps` lists without `limit`, and at most.
 pub const DEFAULT_STEPS: u32 = 20;
@@ -46,14 +58,22 @@ const MAX_STEPS: u32 = 200;
 #[allow_missing = true]
 struct WebAssets;
 
-/// All routes, bound to the driver; transcripts are read from `transcripts`.
-pub fn router(driver: Handle, transcripts: PathBuf) -> Router {
+/// All routes, bound to the driver of `repo`; transcripts are read from `transcripts`.
+pub fn router(driver: Handle, transcripts: PathBuf, repo: &str) -> Router {
+    let project = ProjectInfo {
+        repo: repo.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
     Router::new()
         .route("/api/state", get(state))
         .route("/api/events", get(events))
         .route("/api/start", post(start))
         .route("/api/pause", post(pause))
         .route("/api/stop", post(stop))
+        .route("/api/refresh", post(refresh))
+        .route("/api/issues/{issue}/hand-back", post(hand_back))
+        .route("/api/issues/{issue}/dismiss", post(dismiss))
+        .route("/api/milestones", get(milestones))
         .with_state(driver.clone())
         .route(
             "/api/steps",
@@ -61,9 +81,93 @@ pub fn router(driver: Handle, transcripts: PathBuf) -> Router {
         )
         .route(
             "/api/transcripts/{issue}/{file}",
-            get(transcript).with_state(transcripts),
+            get(transcript).with_state(transcripts.clone()),
         )
+        .route(
+            "/api/transcripts/{issue}/{file}/entries",
+            get(transcript_entries).with_state(transcripts),
+        )
+        .route("/api/project", get(async move || Json(project)))
         .fallback(web_asset)
+        .layer(middleware::from_fn(refuse_other_sites))
+}
+
+/// Refuses a command another site's page sent: the browser of the owner reaches the daemon,
+/// so any page they visit could otherwise stop the pipeline.
+async fn refuse_other_sites(request: Request, next: Next) -> Response {
+    if request.method() == Method::POST && !same_site(request.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "commands from another site are refused",
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether the request has no `Origin` (the CLI) or one that names the host it was sent to,
+/// directly or through a proxy.
+fn same_site(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some((_, origin)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
+        return false;
+    };
+    [text("host"), text("x-forwarded-host")]
+        .into_iter()
+        .flatten()
+        .any(|host| host.eq_ignore_ascii_case(origin))
+}
+
+#[derive(Deserialize)]
+struct EntriesQuery {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn transcript_entries(
+    State(transcripts): State<PathBuf>,
+    Path((issue, file)): Path<(u64, String)>,
+    Query(query): Query<EntriesQuery>,
+) -> Response {
+    if !transcript_name(&file) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = transcripts.join(issue.to_string()).join(&file);
+    match transcript::read_page(&path, query.after).await {
+        Ok(page) => Json(page).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn milestones(State(driver): State<Handle>) -> Response {
+    match driver.milestones().await {
+        Ok(milestones) => Json(milestones).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    }
+}
+
+async fn refresh(State(driver): State<Handle>) -> StatusCode {
+    driver.refresh();
+    StatusCode::NO_CONTENT
+}
+
+async fn hand_back(State(driver): State<Handle>, Path(issue): Path<u64>) -> Response {
+    answer(driver.hand_back(issue).await)
+}
+
+async fn dismiss(
+    State(driver): State<Handle>,
+    Path(issue): Path<u64>,
+    Json(request): Json<DismissRequest>,
+) -> Response {
+    let command = Command::Dismiss {
+        issue,
+        kind: request.kind,
+    };
+    answer(driver.send(command).await)
 }
 
 /// A transcript file, as `<transcripts>/<issue>/<file>`. Only names the runner writes
@@ -155,30 +259,63 @@ async fn events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+/// Starts on the milestone as GitHub spells it. One the repository does not have is refused;
+/// when GitHub cannot be asked, the name is taken as given.
 async fn start(State(driver): State<Handle>, Json(request): Json<StartRequest>) -> Response {
-    command(
-        &driver,
-        Command::Start {
-            milestone: request.milestone,
+    let milestone = match driver.milestones().await {
+        Ok(open) => match find_milestone(&open, &request.milestone) {
+            Ok(title) => title,
+            Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
         },
-    )
-    .await
+        Err(error) => {
+            tracing::warn!("cannot check the milestone: {error:#}");
+            request.milestone
+        }
+    };
+    answer(driver.send(Command::Start { milestone }).await)
+}
+
+/// The open milestone `wanted` names, whatever its case, or what to tell the owner.
+fn find_milestone(open: &[MilestoneInfo], wanted: &str) -> Result<String, String> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return Err("milestone must not be empty".to_owned());
+    }
+    let exact = open.iter().find(|m| m.title == wanted);
+    let found = exact.or_else(|| {
+        open.iter()
+            .find(|m| m.title.to_lowercase() == wanted.to_lowercase())
+    });
+    if let Some(found) = found {
+        return Ok(found.title.clone());
+    }
+    if open.is_empty() {
+        return Err("the repository has no open milestone".to_owned());
+    }
+    let titles: Vec<&str> = open.iter().map(|m| m.title.as_str()).collect();
+    Err(format!(
+        "there is no open milestone {wanted:?}; open: {}",
+        titles.join(", ")
+    ))
 }
 
 async fn pause(State(driver): State<Handle>) -> Response {
-    command(&driver, Command::Pause).await
+    answer(driver.send(Command::Pause).await)
 }
 
 async fn stop(State(driver): State<Handle>) -> Response {
-    command(&driver, Command::Stop).await
+    answer(driver.send(Command::Stop).await)
 }
 
-async fn command(driver: &Handle, command: Command) -> Response {
-    match driver.send(command).await {
+fn answer(result: Result<(), CommandError>) -> Response {
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(CommandError::Rejected(reason)) => (StatusCode::CONFLICT, reason).into_response(),
         Err(error @ CommandError::Storage(_)) => {
             (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+        Err(error @ CommandError::Github(_)) => {
+            (StatusCode::BAD_GATEWAY, error.to_string()).into_response()
         }
         Err(error @ CommandError::DriverGone) => {
             (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
@@ -233,17 +370,20 @@ mod tests {
             no_checks_grace: std::time::Duration::from_secs(60),
             no_auto_merge_labels: Vec::new(),
             merge_method: crate::github::MergeMethod::Merge,
+            implement: crate::config::DEFAULT_IMPLEMENT.to_owned(),
+            max_waiting_prs: 3,
         };
         router(
             pipeline::spawn(
                 DashboardState::default(),
                 store,
-                std::sync::Arc::new(FakeGithub::default()),
+                std::sync::Arc::new(FakeGithub::with("M1", Vec::new())),
                 std::sync::Arc::new(FakeRunner::default()),
                 std::sync::Arc::new(FakeWorkspace::default()),
                 config,
             ),
             transcripts,
+            "o/r",
         )
     }
 
@@ -394,6 +534,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    async fn post_with(app: Router, path: &str, headers: &[(&str, &str)], body: &str) -> Response {
+        let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        app.oneshot(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn start_takes_the_milestone_as_github_spells_it() {
+        let app = app();
+        let missing = post_with(app.clone(), "/api/start", &[], r#"{"milestone":"M9"}"#).await;
+        assert_eq!(missing.status(), StatusCode::CONFLICT);
+        let body = to_bytes(missing.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "there is no open milestone \"M9\"; open: M1"
+        );
+
+        let found = post_with(app.clone(), "/api/start", &[], r#"{"milestone":" m1 "}"#).await;
+        assert_eq!(found.status(), StatusCode::NO_CONTENT);
+        assert_eq!(get_state(app).await.milestone.as_deref(), Some("M1"));
+    }
+
+    #[tokio::test]
+    async fn a_command_from_another_site_is_refused() {
+        for (headers, status) in [
+            (vec![], StatusCode::NO_CONTENT),
+            (
+                vec![("host", "pc.ts.net"), ("origin", "https://pc.ts.net")],
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                vec![
+                    ("host", "127.0.0.1:7400"),
+                    ("x-forwarded-host", "pc.ts.net"),
+                    ("origin", "https://pc.ts.net"),
+                ],
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                vec![
+                    ("host", "127.0.0.1:7400"),
+                    ("origin", "https://evil.example"),
+                ],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                vec![("host", "127.0.0.1:7400"), ("origin", "null")],
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let response = post_with(app(), "/api/refresh", &headers, "").await;
+            assert_eq!(response.status(), status, "{headers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn milestones_and_the_project_are_listed() {
+        let (status, body) = get_text(app(), "/api/milestones").await;
+        assert_eq!(status, StatusCode::OK);
+        let open: Vec<MilestoneInfo> = serde_json::from_str(&body).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].title, "M1");
+
+        let body = get_text(app(), "/api/project").await.1;
+        let project: ProjectInfo = serde_json::from_str(&body).unwrap();
+        assert_eq!(project.repo, "o/r");
+        assert_eq!(project.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn dismissing_what_is_not_there_is_a_conflict() {
+        let response = post_with(app(), "/api/issues/7/dismiss", &[], r#"{"kind":"failed"}"#).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn transcript_entries_come_in_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("7")).unwrap();
+        let file = dir.path().join("7").join("setup.log");
+        std::fs::write(&file, "one\n").unwrap();
+        let app = app_with(dir.path().to_owned());
+        let page = |body: String| {
+            let page: crate::model::TranscriptPage = serde_json::from_str(&body).unwrap();
+            let texts: Vec<String> = page.entries.into_iter().map(|e| e.text).collect();
+            (texts, page.next)
+        };
+        let path = "/api/transcripts/7/setup.log/entries";
+        let (texts, next) = page(get_text(app.clone(), path).await.1);
+        assert_eq!(texts, ["one"]);
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        let (texts, _) = page(
+            get_text(app.clone(), &format!("{path}?after={next}"))
+                .await
+                .1,
+        );
+        assert_eq!(texts, ["two"]);
+        let status = get_text(app, "/api/transcripts/7/review-1.jsonl/entries")
+            .await
+            .0;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

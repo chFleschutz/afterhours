@@ -4,10 +4,9 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use serde_json::Value;
 
 use crate::model::{
-    DashboardState, IssueRef, RunState, StartRequest, Step, StepEntry, StepOutcome,
+    DashboardState, IssueRef, NeedsYouKind, RunState, StartRequest, Step, StepEntry, StepOutcome,
 };
 
 /// A client of the daemon's API.
@@ -76,6 +75,12 @@ impl Client {
         self.finish(self.http.post(self.url("/api/stop"))).await
     }
 
+    /// Gives an issue back to the driver.
+    pub async fn hand_back(&self, issue: u64) -> anyhow::Result<()> {
+        let path = format!("/api/issues/{issue}/hand-back");
+        self.finish(self.http.post(self.url(&path))).await
+    }
+
     async fn finish(&self, request: reqwest::RequestBuilder) -> anyhow::Result<()> {
         let response = request.send().await.with_context(|| self.unreachable())?;
         let status = response.status();
@@ -83,7 +88,10 @@ impl Client {
             return Ok(());
         }
         let reason = response.text().await.unwrap_or_default();
-        bail!("the daemon refused ({status}): {reason}")
+        if status == reqwest::StatusCode::CONFLICT && !reason.is_empty() {
+            bail!("{reason}");
+        }
+        bail!("the daemon answered {status}: {reason}")
     }
 
     fn url(&self, path: &str) -> String {
@@ -103,6 +111,23 @@ pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// What `start`, `pause`, `stop` and `hand-back` print once the daemon took them: what
+/// happens now.
+pub fn render_answer(state: &DashboardState) -> String {
+    let milestone = state.milestone.as_deref().unwrap_or("no milestone");
+    match (&state.running, state.run_state) {
+        (Some(running), RunState::Pausing) => format!(
+            "Pausing: #{} finishes first, then nothing new starts.\n",
+            running.issue.number
+        ),
+        (Some(running), _) => format!("Running on {milestone}: #{} now.\n", running.issue.number),
+        (None, RunState::Running) => format!("Running on {milestone}.\n"),
+        (None, RunState::Paused | RunState::Pausing) => format!("Paused on {milestone}.\n"),
+        (None, RunState::Stopped) => format!("Stopped on {milestone}.\n"),
+        (None, RunState::Idle) => "Nothing is launched.\n".to_owned(),
+    }
 }
 
 /// Renders the dashboard groups as plain text, in the dashboard's order.
@@ -128,6 +153,9 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
     let _ = writeln!(out, "\nNeeds you ({})", state.needs_you.len());
     for item in &state.needs_you {
         let _ = writeln!(out, "  {}", issue_line(&item.issue, Some(&item.reason)));
+        if let Some(next) = what_next(item.kind, item.issue.number) {
+            let _ = writeln!(out, "      {next}");
+        }
     }
 
     let _ = writeln!(out, "\nRunning now");
@@ -143,14 +171,23 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
             let _ = writeln!(out, "  {}", issue_line(&running.issue, Some(&detail)));
         }
         None => {
-            let _ = writeln!(out, "  nothing");
+            let nothing = match state.hold {
+                Some(hold) => format!(
+                    "nothing: {} (the limit is {}). Merge or close one to go on.",
+                    hold.reason(),
+                    hold.limit
+                ),
+                None => "nothing".to_owned(),
+            };
+            let _ = writeln!(out, "  {nothing}");
         }
     }
 
     for (name, issues) in [
-        ("Ready next", &state.ready_next),
         ("Waiting for your merge", &state.waiting_for_merge),
+        ("Ready next", &state.ready_next),
         ("Blocked", &state.blocked),
+        ("Not queued", &state.not_queued),
         ("Done", &state.done),
     ] {
         let _ = writeln!(out, "\n{name} ({})", issues.len());
@@ -159,6 +196,19 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
         }
     }
     out
+}
+
+/// What the owner can do about a "needs you" item, when its reason does not say.
+fn what_next(kind: NeedsYouKind, issue: u64) -> Option<String> {
+    match kind {
+        NeedsYouKind::Question => Some(format!(
+            "once answered on the issue: afterhours hand-back {issue}"
+        )),
+        NeedsYouKind::Stopped => Some(format!("to go on with it: afterhours hand-back {issue}")),
+        NeedsYouKind::Failed => Some(format!("to try again: afterhours hand-back {issue}")),
+        NeedsYouKind::Paused => Some("to go on: afterhours start".to_owned()),
+        NeedsYouKind::Comment | NeedsYouKind::MergeRefused | NeedsYouKind::WorktreeKept => None,
+    }
 }
 
 fn step_label(step: Step) -> &'static str {
@@ -214,116 +264,6 @@ fn ago(seconds: u64) -> String {
     }
 }
 
-/// A `claude` stream-json transcript as readable text: the assistant's words, each tool
-/// call with its main argument, the first line of each tool result, and the session's
-/// result. Lines that are not JSON (`setup.log`) are kept as they are.
-pub fn render_transcript(jsonl: &str) -> String {
-    let mut out = String::new();
-    for line in jsonl.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            let _ = writeln!(out, "{line}");
-            continue;
-        };
-        let content = event["message"]["content"].as_array();
-        match event["type"].as_str() {
-            Some("system") if event["subtype"] == "init" => {
-                let model = event["model"].as_str().unwrap_or("?");
-                let _ = writeln!(out, "-- session started ({model})");
-            }
-            Some("assistant") => {
-                for block in content.into_iter().flatten() {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            let text = block["text"].as_str().unwrap_or_default().trim();
-                            if !text.is_empty() {
-                                let _ = writeln!(out, "{text}");
-                            }
-                        }
-                        Some("tool_use") => {
-                            let name = block["name"].as_str().unwrap_or("tool");
-                            let _ = writeln!(out, "> {name} {}", tool_argument(&block["input"]));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("user") => {
-                for block in content.into_iter().flatten() {
-                    if block["type"] == "tool_result" {
-                        let text = first_line(&tool_result_text(&block["content"]));
-                        let mark = if block["is_error"] == true {
-                            "error: "
-                        } else {
-                            ""
-                        };
-                        let _ = writeln!(out, "  < {mark}{text}");
-                    }
-                }
-            }
-            Some("rate_limit_event") if event["rate_limit_info"]["status"] == "rejected" => {
-                let _ = writeln!(out, "-- usage limit reached");
-            }
-            Some("result") => {
-                let subtype = event["subtype"].as_str().unwrap_or("?");
-                let _ = writeln!(out, "-- result: {subtype}");
-                if let Some(text) = event["result"].as_str() {
-                    let _ = writeln!(out, "{}", text.trim());
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// What a tool call is about: its command, file, pattern or URL, else its input as JSON.
-fn tool_argument(input: &Value) -> String {
-    for key in [
-        "command",
-        "file_path",
-        "pattern",
-        "url",
-        "description",
-        "skill",
-    ] {
-        if let Some(text) = input[key].as_str() {
-            return shorten(text);
-        }
-    }
-    shorten(&input.to_string())
-}
-
-fn tool_result_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-fn first_line(text: &str) -> String {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let first = shorten(lines.next().unwrap_or_default().trim());
-    match lines.count() {
-        0 => first,
-        more => format!("{first} (+{more} lines)"),
-    }
-}
-
-/// At most 160 characters, on one line.
-fn shorten(text: &str) -> String {
-    let one_line = text.replace(['\r', '\n'], " ");
-    if one_line.chars().count() <= 160 {
-        return one_line;
-    }
-    let cut: String = one_line.chars().take(159).collect();
-    format!("{cut}…")
-}
-
 /// One issue: number, title, its PR, note and `detail`, then its link (the PR's when there
 /// is one), so the terminal can open it.
 fn issue_line(issue: &IssueRef, detail: Option<&str>) -> String {
@@ -359,6 +299,7 @@ mod tests {
             run_state: RunState::Running,
             needs_you: vec![NeedsYouItem {
                 issue: issue(3, "Fix the build"),
+                kind: NeedsYouKind::Question,
                 reason: "question asked".to_owned(),
             }],
             running: Some(RunningIssue {
@@ -384,10 +325,12 @@ mod tests {
         );
         let order = [
             "Needs you",
+            "afterhours hand-back 3",
             "Running now",
-            "Ready next",
             "Waiting for your merge",
+            "Ready next",
             "Blocked",
+            "Not queued",
             "Done",
         ];
         let positions: Vec<usize> = order.iter().map(|name| text.find(name).unwrap()).collect();
@@ -419,6 +362,46 @@ mod tests {
         assert!(text.contains("  #2 Add the reader - PR #9  https://github.com/o/r/pull/9\n"));
         assert!(
             text.contains("  #5 Run issues - blocked by #2  https://github.com/o/r/issues/5\n")
+        );
+    }
+
+    #[test]
+    fn status_says_that_prs_hold_the_next_issue_back() {
+        let state = DashboardState {
+            run_state: RunState::Running,
+            hold: Some(crate::model::ReviewHold {
+                waiting: 3,
+                limit: 3,
+            }),
+            ready_next: vec![issue(6, "Add the store")],
+            ..DashboardState::default()
+        };
+        let text = render_status(&state, 0);
+        assert!(
+            text.contains("Running now\n  nothing: 3 PRs wait for your review (the limit is 3)."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_command_answers_with_what_happens_now() {
+        let mut state = DashboardState {
+            milestone: Some("M1".to_owned()),
+            run_state: RunState::Running,
+            ..DashboardState::default()
+        };
+        assert_eq!(render_answer(&state), "Running on M1.\n");
+        state.running = Some(RunningIssue {
+            issue: issue(5, "Add the picker"),
+            step: Step::Review,
+            step_started_at: 0,
+            transcript: None,
+            waiting_for_limit_until: None,
+        });
+        state.run_state = RunState::Pausing;
+        assert_eq!(
+            render_answer(&state),
+            "Pausing: #5 finishes first, then nothing new starts.\n"
         );
     }
 
@@ -469,49 +452,6 @@ mod tests {
             "  3 h ago  #7 CI 2 - 25 min, failed\n5 min ago  #8 implement 1 - 5 min, not ended\n"
         );
         assert_eq!(render_steps(&[], now), "No steps in the run log yet.\n");
-    }
-
-    #[test]
-    fn a_transcript_reads_as_text() {
-        let jsonl = [
-            r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s"}"#,
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the issue."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"gh issue view 7","description":"Read it"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"title: Notify\nstate: OPEN\nbody"}]}}"#,
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"C:/repo/src/main.rs"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[{"type":"text","text":"File does not exist."}]}]}}"#,
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
-            r#"{"type":"result","subtype":"success","result":"Opened PR #12."}"#,
-            "",
-        ]
-        .join("\n");
-        assert_eq!(
-            render_transcript(&jsonl),
-            "-- session started (claude-opus-5-5)\n\
-             Reading the issue.\n\
-             > Bash gh issue view 7\n  \
-             < title: Notify (+2 lines)\n\
-             > Read C:/repo/src/main.rs\n  \
-             < error: File does not exist.\n\
-             -- result: success\n\
-             Opened PR #12.\n"
-        );
-    }
-
-    #[test]
-    fn the_recorded_streams_render() {
-        let success =
-            render_transcript(include_str!("../tests/fixtures/stream-json/success.jsonl"));
-        assert!(
-            success.starts_with("-- session started (claude-haiku-5-5)\nok\n"),
-            "{success}"
-        );
-        assert!(success.ends_with("-- result: success\nok\n"), "{success}");
-        let error = render_transcript(include_str!(
-            "../tests/fixtures/stream-json/error-result.jsonl"
-        ));
-        assert!(error.contains("-- result: error"), "{error}");
-        assert_eq!(render_transcript("setup done\n"), "setup done\n");
-        assert_eq!(shorten(&"x".repeat(200)).chars().count(), 160);
     }
 
     #[test]

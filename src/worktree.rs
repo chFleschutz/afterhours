@@ -152,6 +152,26 @@ impl GitWorkspace {
             .is_ok()
     }
 
+    /// Runs the setup and removes the `unfinished` mark once it is through.
+    async fn set_up(
+        &self,
+        setup: &str,
+        issue: u64,
+        worktree: &Path,
+        unfinished: &Path,
+        kill: KillSignal,
+    ) -> anyhow::Result<Prepared> {
+        if let Some(folder) = unfinished.parent() {
+            tokio::fs::create_dir_all(folder).await?;
+        }
+        tokio::fs::write(unfinished, "").await?;
+        let prepared = self.run_setup(setup, issue, worktree, kill).await?;
+        if matches!(prepared, Prepared::Ready(_)) {
+            tokio::fs::remove_file(unfinished).await?;
+        }
+        Ok(prepared)
+    }
+
     async fn run_setup(
         &self,
         setup: &str,
@@ -209,10 +229,21 @@ impl Workspace for GitWorkspace {
         kill: KillSignal,
     ) -> anyhow::Result<Prepared> {
         let path = worktree_path(&self.checkout, branch);
+        // Marks a worktree whose setup has not finished, so one that failed or was stopped is
+        // set up again instead of being taken as ready.
+        let unfinished = self.logs.join(issue.to_string()).join("setup.unfinished");
         if path.exists() {
-            return Ok(Prepared::Ready(path));
+            return match &self.setup {
+                Some(setup) if unfinished.exists() => {
+                    self.set_up(setup, issue, &path, &unfinished, kill).await
+                }
+                _ => Ok(Prepared::Ready(path)),
+            };
         }
         self.git(&["fetch", "origin"]).await?;
+        // A worktree folder deleted by hand leaves its registration behind, which would
+        // refuse the new one.
+        self.git(&["worktree", "prune"]).await?;
         let path_text = path
             .to_str()
             .with_context(|| format!("{} is not valid Unicode", path.display()))?;
@@ -232,7 +263,7 @@ impl Workspace for GitWorkspace {
         }
         match &self.setup {
             Some(setup) if !setup.trim().is_empty() => {
-                self.run_setup(setup, issue, &path, kill).await
+                self.set_up(setup, issue, &path, &unfinished, kill).await
             }
             _ => Ok(Prepared::Ready(path)),
         }
@@ -334,6 +365,11 @@ pub mod fake {
         pub fn dirty(self, branch: &str) -> Self {
             self.dirty.lock().unwrap().push(branch.to_owned());
             self
+        }
+
+        /// The owner committed or dropped the work in `branch`'s worktree.
+        pub fn clean(&self, branch: &str) {
+            self.dirty.lock().unwrap().retain(|dirty| dirty != branch);
         }
 
         pub fn has_worktree(&self, branch: &str) -> bool {
@@ -730,7 +766,11 @@ mod tests {
         };
         assert!(path.join("setup-ran.txt").is_file());
 
-        let failing = workspace(checkout, root.path(), Some("echo broken >&2; exit 3"));
+        let failing = workspace(
+            checkout.clone(),
+            root.path(),
+            Some("echo broken >&2; exit 3"),
+        );
         let error = failing
             .prepare(6, "feat/broken", "origin/main", KillSignal::never())
             .await
@@ -740,5 +780,19 @@ mod tests {
             error.contains("exit code 3") && error.contains("broken"),
             "{error}"
         );
+
+        // The worktree is there now, but not ready: the next try sets it up.
+        let fixed = workspace(checkout, root.path(), Some("echo again >> setup-ran.txt"));
+        for _ in 0..2 {
+            let prepared = fixed
+                .prepare(6, "feat/broken", "origin/main", KillSignal::never())
+                .await
+                .unwrap();
+            let Prepared::Ready(path) = prepared else {
+                panic!("killed")
+            };
+            let ran = std::fs::read_to_string(path.join("setup-ran.txt")).unwrap();
+            assert_eq!(ran.lines().count(), 1, "once it went through, never again");
+        }
     }
 }

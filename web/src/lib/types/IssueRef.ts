@@ -13,4 +13,8 @@ pr: PrLink | null,
 /**
  * Why the issue is in its group when the group name does not say, e.g. its blockers.
  */
-note: string | null, };
+note: string | null, 
+/**
+ * The owner approved merging it without them (the `auto-merge` label).
+ */
+auto_merge: boolean, };
