@@ -18,6 +18,7 @@ The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6q
 | CLI against a running daemon | `cargo run -- status`, `start <milestone>`, `pause`, `stop`, `logs [issue]` |
 | Point afterhours at a project (run in its checkout) | `afterhours init [--force]` |
 | Set up the PC and a project | `afterhours install` / `uninstall` (logon task), `afterhours labels` |
+| Trial sandbox: a throwaway repository whose milestone reaches the three endings (writes to GitHub) | `bash scripts/sandbox.sh create`, then `issues` / `break-main` |
 | Dashboard dev server (forwards `/api` to the daemon) | `cd web && npm run dev` |
 | Dashboard type check / build | `cd web && npm run check` / `npm run build` |
 
