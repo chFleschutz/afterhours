@@ -5,9 +5,10 @@
 #   scripts/sandbox.sh create [owner/name] [checkout]
 #       Creates the private repository (default <gh login>/afterhours-sandbox), pushes a tiny
 #       Python project with CI, creates the pipeline's labels and milestone "trial-1" with
-#       four issues, and writes a config of its own (data directory included) next to the
-#       default one, at %LOCALAPPDATA%/afterhours-sandbox/config.toml, with port 7401 so the
-#       sandbox daemon can run next to the usual one.
+#       four issues, and writes a config of its own to <checkout>.trial/config.toml, with its
+#       data directory next to it and port 7401, so the sandbox daemon can run next to the usual
+#       one. It is not in %LOCALAPPDATA%, because what a program from the Microsoft Store or the
+#       Claude app writes there, only that program sees.
 #   scripts/sandbox.sh issues [owner/name]
 #       Creates the four issues again in an existing sandbox's milestone, for another trial.
 #       Close the earlier trial's PRs and issues, delete their branches and worktrees (the new
@@ -32,15 +33,15 @@
 #                                                `max_waiting_prs = 1` in the config it starts only
 #                                                once issue 3's PR is merged or closed
 #
-# Then: afterhours --config "$LOCALAPPDATA/afterhours-sandbox/config.toml" serve
-#       afterhours --config "$LOCALAPPDATA/afterhours-sandbox/config.toml" start trial-1
+# Then: afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml serve
+#       afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml start trial-1
 set -euo pipefail
 
 MILESTONE="trial-1"
 
 default_repo() { echo "$(gh api user --jq .login)/afterhours-sandbox"; }
 default_checkout() { echo "C:/Workspace/repos/afterhours-sandbox"; }
-config_dir() { echo "${LOCALAPPDATA:?LOCALAPPDATA is not set}/afterhours-sandbox"; }
+config_dir() { echo "${1:-$(default_checkout)}.trial"; }
 
 write_project() {
   mkdir -p textkit tests scripts .github/workflows .claude
@@ -276,7 +277,7 @@ create() {
     git push -qu origin main
   )
 
-  local dir; dir="$(config_dir)"
+  local dir; dir="$(config_dir "$checkout")"
   mkdir -p "$dir"
   (cd "$checkout" && afterhours --config "$dir/config.toml" init --force)
   # Its own run log, transcripts and port, apart from the usual daemon's.

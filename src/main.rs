@@ -66,12 +66,17 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let named = cli.config.is_some();
     let config_path = match cli.config {
         Some(path) => path,
         None => config::default_path()?,
     };
     if let Cmd::Init { path, force } = &cli.command {
         return init::run(path, &config_path, *force).await;
+    }
+    // Without a file the defaults do, but not when the owner named one.
+    if named && !config_path.exists() {
+        bail!("there is no config file at {}", config_path.display());
     }
     let config = Config::load(&config_path)?;
     let client = Client::new(config.api_base());
