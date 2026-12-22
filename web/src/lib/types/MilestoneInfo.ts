@@ -3,4 +3,4 @@
 /**
  * An open milestone, as `GET /api/milestones` lists it.
  */
-export type MilestoneInfo = { title: string, open_issues: number, closed_issues: number, };
+export type MilestoneInfo = { title: string, url: string, open_issues: number, closed_issues: number, };

@@ -43,12 +43,23 @@ enum Cmd {
     Serve,
     /// Show the dashboard groups in the terminal.
     Status,
-    /// Launch the pipeline on a milestone; without one, go on with the last.
+    /// Run the pipeline on its queue; a milestone named here joins the queue first.
     Start { milestone: Option<String> },
-    /// Let the current issue finish, then wait.
+    /// Let the running issues finish, then wait.
     Pause,
-    /// Kill the running session now; its issue goes to "needs you".
-    Stop,
+    /// Kill the running sessions now; their issues go to "needs you". With an issue, only its
+    /// session ends and the others go on.
+    Stop { issue: Option<u64> },
+    /// Show or change the queue of milestones.
+    Queue {
+        #[command(subcommand)]
+        change: Option<QueueCmd>,
+    },
+    /// Set how many issues run at once.
+    Parallel { issues: u32 },
+    /// Answer or instruct an issue's session: the text goes to the session and on GitHub, and
+    /// the issue goes on.
+    Reply { issue: u64, text: String },
     /// Give a stopped, failed or answered issue back to the driver: unassign it and remove
     /// `needs-design`. It goes on where it was.
     HandBack { issue: u64 },
@@ -61,6 +72,16 @@ enum Cmd {
     /// Create the labels the pipeline reads (needs-design, idea, auto-merge) in the
     /// configured repository when missing.
     Labels,
+}
+
+#[derive(Subcommand)]
+enum QueueCmd {
+    /// Put a milestone at the end of the queue.
+    Add { milestone: String },
+    /// Take a milestone off the queue; an issue of it that runs finishes.
+    Remove { milestone: String },
+    /// Put a queued milestone first.
+    First { milestone: String },
 }
 
 #[tokio::main]
@@ -89,23 +110,34 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Start { milestone } => {
-            let milestone = match milestone {
-                Some(milestone) => milestone,
-                None => client
-                    .state()
-                    .await?
-                    .milestone
-                    .context("name the milestone to start on")?,
-            };
-            client.start(&milestone).await?;
+            client.start(milestone).await?;
             answer(&client).await
         }
         Cmd::Pause => {
             client.pause().await?;
             answer(&client).await
         }
-        Cmd::Stop => {
-            client.stop().await?;
+        Cmd::Stop { issue } => {
+            client.stop(issue).await?;
+            answer(&client).await
+        }
+        Cmd::Queue { change } => {
+            match change {
+                Some(QueueCmd::Add { milestone }) => client.queue_add(milestone).await?,
+                Some(QueueCmd::Remove { milestone }) => client.queue_remove(milestone).await?,
+                Some(QueueCmd::First { milestone }) => client.queue_first(milestone).await?,
+                None => {}
+            }
+            answer(&client).await
+        }
+        Cmd::Parallel { issues } => {
+            client.parallel(issues).await?;
+            println!("Issues at once: {issues}");
+            Ok(())
+        }
+        Cmd::Reply { issue, text } => {
+            client.reply(issue, text).await?;
+            println!("#{issue}'s session gets your message.");
             answer(&client).await
         }
         Cmd::HandBack { issue } => {
@@ -285,6 +317,7 @@ async fn run_daemon(
         git_bash: config.project.git_bash(),
         timeout: config.project.step_timeout(),
         logs: transcripts.clone(),
+        changing: Arc::default(),
     };
     let driver_config = pipeline::DriverConfig {
         owner: owner.clone(),

@@ -8,7 +8,7 @@ use crate::model::DashboardState;
 
 /// Whether the PC must stay awake in this state.
 pub fn needed(state: &DashboardState) -> bool {
-    state.running.is_some()
+    !state.running.is_empty()
 }
 
 /// Follows the driver's state until the driver is gone.
@@ -69,7 +69,7 @@ mod tests {
             ..DashboardState::default()
         };
         assert!(!needed(&state), "waiting for GitHub to change");
-        state.running = Some(RunningIssue {
+        state.running.push(RunningIssue {
             issue: IssueRef::new(1, "t", "u"),
             step: Step::Ci,
             step_started_at: 0,

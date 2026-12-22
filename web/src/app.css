@@ -6,6 +6,8 @@
   --text: #1b1e27;
   --muted: #5d6474;
   --border: #dcdfe7;
+  --field: #8b92a3;
+  --rest: #c3c8d4;
   --accent: #2b5fc7;
   --accent-soft: #e6edfb;
   --on-accent: #ffffff;
@@ -33,6 +35,8 @@
     --text: #e6e8ee;
     --muted: #a0a7b7;
     --border: #30343f;
+    --field: #6c7487;
+    --rest: #4a505e;
     --accent: #8ab0fa;
     --accent-soft: #243150;
     --on-accent: #10141d;
@@ -60,6 +64,11 @@ p {
   margin: 0;
 }
 
+h1:focus,
+h2:focus {
+  outline: none;
+}
+
 a {
   color: var(--accent);
   text-underline-offset: 2px;
@@ -71,8 +80,8 @@ a {
 }
 
 button,
-.button,
-select {
+.button {
+  position: relative;
   font: inherit;
   font-size: 0.9375rem;
   font-weight: 550;
@@ -93,6 +102,14 @@ button,
   cursor: pointer;
   text-decoration: none;
   white-space: nowrap;
+}
+
+/* Behind the name of a link that leaves the page. */
+.button[target='_blank'] svg {
+  width: 11px;
+  height: 11px;
+  margin-left: -2px;
+  opacity: 0.75;
 }
 
 button:hover:not(:disabled),
@@ -128,12 +145,64 @@ button:disabled {
   font-weight: 500;
 }
 
+/* The small buttons of a list row. */
+.compact {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 0.8125rem;
+}
+
+/* A button inside a sentence. */
+.link {
+  display: inline;
+  min-height: 0;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: inherit;
+  font-weight: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: normal;
+}
+
 @media (pointer: coarse) {
-  button,
-  .button,
-  select {
+  button:not(.compact, .link),
+  .button:not(.compact) {
     min-height: 44px;
   }
+  .compact {
+    min-height: 34px;
+  }
+  /* A small button takes a finger that lands next to it. */
+  .compact::after,
+  .link::after {
+    content: '';
+    position: absolute;
+    inset: -5px -2px;
+  }
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  max-height: 50vh;
+  padding: 10px 12px;
+  border: 1px solid var(--field);
+  border-radius: 9px;
+  background: var(--card);
+  color: var(--text);
+  /* Below 16px a phone zooms in on the field. */
+  font: inherit;
+  resize: vertical;
+  field-sizing: content;
+}
+
+textarea::placeholder {
+  color: var(--muted);
 }
 
 .card {
@@ -144,6 +213,31 @@ button:disabled {
 
 .muted {
   color: var(--muted);
+}
+
+.problem {
+  color: var(--bad);
+  overflow-wrap: anywhere;
+}
+
+.count {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 0 8px;
+  border-radius: 99px;
+  background: var(--border);
+  color: var(--muted);
+}
+
+/* The heading above a group of cards. */
+.section {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 8px;
+  font-size: 1rem;
+  font-weight: 650;
 }
 
 .small {

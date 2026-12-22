@@ -7,12 +7,12 @@
 //! each push to a [`Notifier`]. A failed push is logged and dropped; the driver never waits
 //! for one.
 //!
-//! A read from GitHub that follows no read (the daemon's start, a new milestone) is the
+//! A milestone's first read from GitHub (after the daemon's start, or once it is queued) is the
 //! baseline: what it lists is already known, so it pushes nothing.
 //!
 //! Design doc: "Stack and structure" (Phone push).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use anyhow::{Context, bail};
 use serde_json::json;
 use tokio::sync::watch;
 
-use crate::model::{DashboardState, NeedsYouItem, NeedsYouKind, RunState};
+use crate::model::{DashboardState, MilestoneState, NeedsYouItem, NeedsYouKind, RunState};
 use crate::pipeline::PAUSED_AFTER_FAILURES;
 
 /// One push to the phone.
@@ -43,43 +43,102 @@ pub struct Watcher {
     /// `(issue, PR)` of every PR announced since its issue last ran. One can leave the group
     /// for a moment while GitHub works out whether it can merge.
     announced: HashSet<(u64, u64)>,
-    /// The PRs that waited when the last hold was announced, or at the baseline.
-    held: HashSet<u64>,
+    /// By milestone, the PRs that waited when its last hold was announced, or at its baseline.
+    held: HashMap<String, HashSet<u64>>,
+    /// The milestones whose end was announced, or that were done at their baseline.
+    finished: HashSet<String>,
 }
 
 impl Watcher {
     /// The pushes for the change from `before` to `after`: one per new "needs you" item, one
-    /// per PR that now waits for the owner's merge, and one each when the pipeline paused,
-    /// when it began to wait for the owner's reviews and when the milestone is done. Taps
-    /// open `dashboard_url`, or the issue or PR when it is unset.
+    /// per PR that now waits for the owner's merge, one when the pipeline paused, and per
+    /// milestone one when it begins to wait for the owner's reviews and one when it is done.
+    /// Taps open `dashboard_url`, or the issue or PR when it is unset.
     pub fn pushes(
         &mut self,
         before: &DashboardState,
         after: &DashboardState,
         dashboard_url: Option<&str>,
     ) -> Vec<Push> {
-        let baseline = before.synced_at.is_none() && after.synced_at.is_some();
+        // Whether the first read of the milestone brought this state.
+        let baseline = |title: Option<&str>| {
+            title
+                .and_then(|title| after.milestone(title))
+                .is_some_and(|m| {
+                    m.synced_at.is_some()
+                        && before
+                            .milestone(&m.title)
+                            .is_none_or(|m| m.synced_at.is_none())
+                })
+        };
         let paused = after.run_state == RunState::Paused && before.run_state != RunState::Paused;
         let is_new = |item: &&NeedsYouItem| !before.needs_you.iter().any(|seen| same(seen, item));
         let click = |other: &str| dashboard_url.unwrap_or(other).to_owned();
-        let dashboard = dashboard_url.map(str::to_owned);
-        if let Some(running) = &after.running {
+        for running in &after.running {
             self.announced
                 .retain(|(issue, _)| *issue != running.issue.number);
         }
         let mut out = Vec::new();
-        if !baseline {
-            for item in after.needs_you.iter().filter(is_new) {
-                if item.kind == NeedsYouKind::Paused {
-                    continue; // The pause push says it.
-                }
-                out.push(Push {
-                    title: format!("#{} needs you", item.issue.number),
-                    message: format!("{}\n{}", item.reason, item.issue.title),
-                    click: Some(click(&item.issue.url)),
-                });
+        for item in after.needs_you.iter().filter(is_new) {
+            // The pause push says it.
+            if item.kind == NeedsYouKind::Paused || baseline(item.issue.milestone.as_deref()) {
+                continue;
             }
+            let (title, what) = match &item.question {
+                Some(question) => (
+                    format!("#{} asks you something", item.issue.number),
+                    shortened(question),
+                ),
+                None => (
+                    format!("#{} needs you", item.issue.number),
+                    item.reason.clone(),
+                ),
+            };
+            out.push(Push {
+                title,
+                message: format!("{what}\n{}", item.issue.title),
+                click: Some(click(&item.issue.url)),
+            });
         }
+        for milestone in &after.milestones {
+            let baseline = baseline(Some(&milestone.title));
+            let seen = before.milestone(&milestone.title);
+            self.milestone_pushes(seen, milestone, baseline, after, dashboard_url, &mut out);
+        }
+        self.held
+            .retain(|title, _| after.milestone(title).is_some());
+        self.finished
+            .retain(|title| after.milestone(title).is_some());
+        if paused {
+            // Issues that still ran when the failures came pushed the pause back.
+            let after_failures = after
+                .needs_you
+                .iter()
+                .any(|item| item.kind == NeedsYouKind::Paused);
+            let message = if after_failures {
+                PAUSED_AFTER_FAILURES.to_owned()
+            } else {
+                "paused as asked: start it again from the dashboard".to_owned()
+            };
+            out.push(Push {
+                title: "afterhours paused".to_owned(),
+                message,
+                click: dashboard_url.map(str::to_owned),
+            });
+        }
+        out
+    }
+
+    /// The pushes about one milestone's PRs and progress.
+    fn milestone_pushes(
+        &mut self,
+        before: Option<&MilestoneState>,
+        after: &MilestoneState,
+        baseline: bool,
+        state: &DashboardState,
+        dashboard_url: Option<&str>,
+        out: &mut Vec<Push>,
+    ) {
         for issue in &after.waiting_for_merge {
             let Some(pr) = &issue.pr else { continue };
             if !self.announced.insert((issue.number, pr.number)) || baseline {
@@ -89,63 +148,63 @@ impl Watcher {
             out.push(Push {
                 title: format!("PR #{} waits for your merge", pr.number),
                 message: format!("{note}\n#{} {}", issue.number, issue.title),
-                click: Some(click(&pr.url)),
+                click: Some(dashboard_url.unwrap_or(&pr.url).to_owned()),
             });
         }
-        if !baseline && finished(after) && !finished(before) {
+        // An issue that still runs, such as one in its last step, is not in the groups.
+        let runs = state
+            .running
+            .iter()
+            .any(|r| r.issue.milestone.as_ref() == Some(&after.title));
+        if runs || !finished(after) {
+            self.finished.remove(&after.title);
+        } else if self.finished.insert(after.title.clone()) && !baseline {
             out.push(Push {
-                title: format!("{} is done", after.milestone.as_deref().unwrap_or("Done")),
+                title: format!("{} is done", after.title),
                 message: format!("all {} issues are closed", after.done.len()),
-                click: dashboard.clone(),
+                click: dashboard_url.map(str::to_owned),
             });
         }
-        let waiting = || {
-            let prs = after.waiting_for_merge.iter();
-            prs.filter_map(|issue| Some(issue.pr.as_ref()?.number))
-        };
+        let waiting: HashSet<u64> = after
+            .waiting_for_merge
+            .iter()
+            .filter_map(|issue| Some(issue.pr.as_ref()?.number))
+            .collect();
         if baseline {
-            self.held = waiting().collect();
+            self.held.insert(after.title.clone(), waiting.clone());
         }
-        if let (None, Some(hold)) = (before.hold, after.hold) {
+        if let (None, Some(hold)) = (before.and_then(|m| m.hold), after.hold) {
+            let held = self.held.entry(after.title.clone()).or_default();
             // The same PRs hold the next issue back again after every start.
-            if waiting().any(|pr| !self.held.contains(&pr)) {
+            if !waiting.is_subset(held) {
                 out.push(Push {
                     title: hold.reason(),
-                    message: "afterhours starts no new issue until you merge or close one"
-                        .to_owned(),
-                    click: dashboard.clone(),
+                    message: format!(
+                        "no new issue of {} starts until you merge or close one",
+                        after.title
+                    ),
+                    click: dashboard_url.map(str::to_owned),
                 });
             }
-            self.held = waiting().collect();
+            *held = waiting;
         }
-        if paused {
-            let after_failures = after
-                .needs_you
-                .iter()
-                .filter(is_new)
-                .any(|item| item.kind == NeedsYouKind::Paused);
-            let message = if after_failures {
-                PAUSED_AFTER_FAILURES.to_owned()
-            } else {
-                "paused as asked: start it again from the dashboard".to_owned()
-            };
-            let milestone = after.milestone.as_deref().unwrap_or("the pipeline");
-            out.push(Push {
-                title: format!("afterhours paused on {milestone}"),
-                message,
-                click: dashboard,
-            });
-        }
-        out
     }
 }
 
+/// The start of a question, short enough for a push.
+fn shortened(text: &str) -> String {
+    const MOST: usize = 240;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= MOST {
+        return text;
+    }
+    let start: String = text.chars().take(MOST).collect();
+    format!("{}…", start.trim_end())
+}
+
 /// Whether every issue of the milestone is closed.
-fn finished(state: &DashboardState) -> bool {
-    state.synced_at.is_some()
-        && state.running.is_none()
-        && !state.done.is_empty()
-        && state.open_issues.is_empty()
+fn finished(milestone: &MilestoneState) -> bool {
+    milestone.synced_at.is_some() && !milestone.done.is_empty() && milestone.open_issues.is_empty()
 }
 
 /// The same item, even when the issue's title, PR or note changed since.
@@ -300,26 +359,32 @@ mod tests {
     }
 
     fn issue(number: u64) -> IssueRef {
-        IssueRef::new(
-            number,
-            format!("Issue {number}"),
-            format!("https://github.com/o/r/issues/{number}"),
-        )
+        IssueRef {
+            milestone: Some("M1".to_owned()),
+            ..IssueRef::new(
+                number,
+                format!("Issue {number}"),
+                format!("https://github.com/o/r/issues/{number}"),
+            )
+        }
     }
 
     /// Running on M1, read from GitHub, working on #7.
     fn running() -> DashboardState {
         DashboardState {
-            milestone: Some("M1".to_owned()),
             run_state: RunState::Running,
-            synced_at: Some(100),
-            running: Some(RunningIssue {
+            milestones: vec![MilestoneState {
+                synced_at: Some(100),
+                open_issues: vec![7],
+                ..MilestoneState::new("M1")
+            }],
+            running: vec![RunningIssue {
                 issue: issue(7),
                 step: Step::Implement,
                 step_started_at: 100,
                 transcript: None,
                 waiting_for_limit_until: None,
-            }),
+            }],
             ..DashboardState::default()
         }
     }
@@ -338,7 +403,7 @@ mod tests {
             &mut 0,
             Event::IssueEnded {
                 issue: issue(7),
-                ending: Ending::Stopped,
+                ending: Ending::Stopped(None),
             },
         );
         assert_eq!(
@@ -349,6 +414,64 @@ mod tests {
                 click: DASHBOARD.map(str::to_owned),
             }]
         );
+    }
+
+    #[test]
+    fn a_question_the_driver_could_read_is_in_the_push() {
+        let ask = |question: String| {
+            let ending = Ending::Stopped(Some(question));
+            let ended = Event::IssueEnded {
+                issue: issue(7),
+                ending,
+            };
+            after_event(&running(), &mut 0, ended).remove(0)
+        };
+        let sent = ask("Which one?\n\n- red\n- blue".to_owned());
+        assert_eq!(sent.title, "#7 asks you something");
+        assert_eq!(sent.message, "Which one? - red - blue\nIssue 7");
+        let long = ask("ü".repeat(900)).message;
+        assert!(long.contains('…') && long.chars().count() < 260, "{long}");
+    }
+
+    #[test]
+    fn a_milestone_queued_later_has_its_own_baseline() {
+        let before = running();
+        let mut queued = before.clone();
+        apply(
+            &mut queued,
+            Command::Queue {
+                milestone: "M2".to_owned(),
+            },
+        )
+        .unwrap();
+        let of_m2 = |number| IssueRef {
+            milestone: Some("M2".to_owned()),
+            ..with_pr(number, number + 100)
+        };
+        let mut read = queued.clone();
+        read.milestones[1].synced_at = Some(200);
+        read.milestones[1].waiting_for_merge.push(of_m2(20));
+        let mut watcher = Watcher::default();
+        assert!(watcher.pushes(&before, &queued, None).is_empty());
+        assert!(watcher.pushes(&queued, &read, None).is_empty(), "known");
+        let mut more = read.clone();
+        more.milestones[0].waiting_for_merge.push(with_pr(1, 11));
+        more.milestones[1].waiting_for_merge.push(of_m2(21));
+        assert_eq!(watcher.pushes(&read, &more, None).len(), 2);
+    }
+
+    #[test]
+    fn a_milestone_is_done_once_its_last_issue_no_longer_runs() {
+        let mut before = running();
+        before.milestones[0].open_issues.clear();
+        before.milestones[0].done.push(issue(6));
+        let mut watcher = Watcher::default();
+        let earlier = running();
+        assert!(watcher.pushes(&earlier, &before, None).is_empty());
+        let mut after = before.clone();
+        after.running.clear();
+        assert_eq!(watcher.pushes(&before, &after, None).len(), 1);
+        assert!(watcher.pushes(&after, &after.clone(), None).is_empty());
     }
 
     #[test]
@@ -394,7 +517,7 @@ mod tests {
             },
         );
         let titles: Vec<&str> = sent.iter().map(|p| p.title.as_str()).collect();
-        assert_eq!(titles, ["#7 needs you", "afterhours paused on M1"]);
+        assert_eq!(titles, ["#7 needs you", "afterhours paused"]);
         assert_eq!(sent[1].message, PAUSED_AFTER_FAILURES);
         assert_eq!(sent[1].click.as_deref(), DASHBOARD);
     }
@@ -413,7 +536,7 @@ mod tests {
             },
         );
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].title, "afterhours paused on M1");
+        assert_eq!(sent[0].title, "afterhours paused");
 
         // Asking to pause pushes nothing yet; staying paused pushes nothing again.
         assert!(pushes(&running(), &before, DASHBOARD).is_empty());
@@ -442,32 +565,35 @@ mod tests {
             issue: issue(5),
             kind: NeedsYouKind::Comment,
             reason: "a comment from someone else".to_owned(),
+            question: None,
         });
         let mut renamed = flagged.clone();
         renamed.needs_you[0].issue.title = "Renamed".to_owned();
-        renamed.synced_at = Some(200);
+        renamed.milestones[0].synced_at = Some(200);
         assert!(pushes(&flagged, &renamed, DASHBOARD).is_empty());
     }
 
     #[test]
     fn the_first_read_is_the_baseline_and_later_reads_push() {
         let mut started = running();
-        started.synced_at = None;
+        started.milestones[0].synced_at = None;
         let mut first = started.clone();
-        first.synced_at = Some(100);
+        first.milestones[0].synced_at = Some(100);
         first.needs_you.push(NeedsYouItem {
             issue: issue(5),
             kind: NeedsYouKind::Comment,
             reason: "comment from alice".to_owned(),
+            question: None,
         });
         assert!(pushes(&started, &first, DASHBOARD).is_empty());
 
         let mut second = first.clone();
-        second.synced_at = Some(200);
+        second.milestones[0].synced_at = Some(200);
         second.needs_you.push(NeedsYouItem {
             issue: issue(6),
             kind: NeedsYouKind::Comment,
             reason: "comment from alice".to_owned(),
+            question: None,
         });
         let sent = pushes(&first, &second, DASHBOARD);
         assert_eq!(sent.len(), 1);
@@ -488,8 +614,8 @@ mod tests {
     fn a_pr_that_starts_to_wait_pushes_once() {
         let before = running();
         let mut after = before.clone();
-        after.running = None;
-        after.waiting_for_merge.push(with_pr(7, 12));
+        after.running.clear();
+        after.milestones[0].waiting_for_merge.push(with_pr(7, 12));
         let sent = pushes(&before, &after, None);
         assert_eq!(
             sent,
@@ -505,7 +631,7 @@ mod tests {
         let mut watcher = Watcher::default();
         assert_eq!(watcher.pushes(&before, &after, None).len(), 1);
         let mut undecided = after.clone();
-        undecided.waiting_for_merge.clear();
+        undecided.milestones[0].waiting_for_merge.clear();
         assert!(watcher.pushes(&after, &undecided, None).is_empty());
         assert!(watcher.pushes(&undecided, &after, None).is_empty());
         // Once #7 ran again its PR is news.
@@ -517,14 +643,17 @@ mod tests {
     fn a_wait_for_reviews_pushes_once_when_it_starts() {
         let before = running();
         let mut held = before.clone();
-        held.waiting_for_merge = (1..=3).map(|n| with_pr(n, 10 + n)).collect();
+        held.milestones[0].waiting_for_merge = (1..=3).map(|n| with_pr(n, 10 + n)).collect();
         apply_event(
             &mut held,
             &mut 0,
-            Event::Hold(Some(ReviewHold {
-                waiting: 3,
-                limit: 3,
-            })),
+            Event::Holds(vec![(
+                "M1".to_owned(),
+                ReviewHold {
+                    waiting: 3,
+                    limit: 3,
+                },
+            )]),
         );
         let sent = pushes(&before, &held, DASHBOARD);
         let titles: Vec<&str> = sent.iter().map(|push| push.title.as_str()).collect();
@@ -533,12 +662,12 @@ mod tests {
 
         // After a restart or a pause the same PRs hold the next issue back: no news.
         let mut read = held.clone();
-        read.hold = None;
+        read.milestones[0].hold = None;
         assert!(pushes(&read, &held, DASHBOARD).is_empty());
 
         // Another PR while the wait goes on is no new wait.
         let mut more = held.clone();
-        more.hold = Some(ReviewHold {
+        more.milestones[0].hold = Some(ReviewHold {
             waiting: 4,
             limit: 3,
         });
@@ -549,26 +678,26 @@ mod tests {
     #[test]
     fn the_last_issue_to_close_pushes_that_the_milestone_is_done() {
         let mut before = running();
-        before.running = None;
-        before.waiting_for_merge.push(with_pr(7, 12));
-        before.open_issues.push(7);
+        before.running.clear();
+        before.milestones[0].waiting_for_merge.push(with_pr(7, 12));
         // An item about an issue of another milestone does not matter.
         before.needs_you.push(NeedsYouItem {
             issue: issue(99),
             kind: NeedsYouKind::Failed,
             reason: "no PR".to_owned(),
+            question: None,
         });
         let mut after = before.clone();
-        after.waiting_for_merge.clear();
-        after.open_issues.clear();
-        after.done.push(with_pr(7, 12));
+        after.milestones[0].waiting_for_merge.clear();
+        after.milestones[0].open_issues.clear();
+        after.milestones[0].done.push(with_pr(7, 12));
         let sent = pushes(&before, &after, DASHBOARD);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].title, "M1 is done");
         assert_eq!(sent[0].message, "all 1 issues are closed");
 
         let mut open = after.clone();
-        open.open_issues.push(8);
+        open.milestones[0].open_issues.push(8);
         assert!(pushes(&before, &open, DASHBOARD).is_empty());
     }
 
@@ -675,13 +804,13 @@ mod tests {
 
         driver
             .send(Command::Start {
-                milestone: "M1".to_owned(),
+                milestone: Some("M1".to_owned()),
             })
             .await
             .unwrap();
         let mut synced = driver.subscribe();
         synced
-            .wait_for(|state| state.synced_at.is_some())
+            .wait_for(|state| state.milestones[0].synced_at.is_some())
             .await
             .unwrap();
 
@@ -693,7 +822,7 @@ mod tests {
         notifier.fail(false);
         driver.send(Command::Pause).await.unwrap();
         let sent = wait_for_pushes(&notifier, 2).await;
-        assert_eq!(sent[1].title, "afterhours paused on M1");
+        assert_eq!(sent[1].title, "afterhours paused");
         assert_eq!(sent.len(), 2);
     }
 }

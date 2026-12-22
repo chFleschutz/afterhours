@@ -72,7 +72,7 @@ pub struct ProjectConfig {
     /// The prompt that starts an issue's implement session, with [`ISSUE_PLACEHOLDER`] where
     /// the issue's number goes. The driver appends which worktree, branch and base it made.
     pub implement: String,
-    /// While this many PRs of the milestone wait for the owner, no new issue starts; 0 means
+    /// While this many PRs of a milestone wait for the owner, no new issue of it starts; 0 means
     /// no limit.
     pub max_waiting_prs: u32,
     /// The project's main checkout. Issue worktrees go next to it, in `<path>.worktrees/`.

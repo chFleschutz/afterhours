@@ -47,7 +47,7 @@
 
 <div class="frame">
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <div class="log" bind:this={box} onscroll={scrolled} tabindex="0" role="log" aria-label="Session" aria-live="off">
+  <div class="log" class:live bind:this={box} onscroll={scrolled} tabindex="0" role="log" aria-label="Session" aria-live="off">
     {#if feed?.truncated}<p class="session">Older entries are in the raw transcript</p>{/if}
     {#each shown as entry, index (index)}
       <div class={entry.kind} class:nested={entry.nested}>{entry.text}</div>
@@ -82,7 +82,8 @@
     position: relative;
   }
   .log {
-    height: min(62vh, 720px);
+    min-height: 120px;
+    max-height: min(62vh, 720px);
     overflow: auto;
     overscroll-behavior: contain;
     padding: 12px 16px;
@@ -90,6 +91,10 @@
     border-radius: 0 0 var(--radius) var(--radius);
     background: var(--inset);
     font-size: 0.875rem;
+  }
+  /* A session that grows does not push the page down. */
+  .log.live {
+    height: min(62vh, 720px);
   }
   .log > * {
     white-space: pre-wrap;

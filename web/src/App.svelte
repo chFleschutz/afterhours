@@ -1,13 +1,16 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import AddMilestone from './lib/AddMilestone.svelte';
+  import Composer from './lib/Composer.svelte';
   import { plural } from './lib/format';
-  import Group from './lib/Group.svelte';
   import IssueDetail from './lib/IssueDetail.svelte';
-  import IssueRow from './lib/IssueRow.svelte';
+  import { upNext } from './lib/issues';
   import { live } from './lib/live.svelte';
+  import Milestone from './lib/Milestone.svelte';
   import NeedsYou from './lib/NeedsYou.svelte';
   import Pipeline from './lib/Pipeline.svelte';
   import Running from './lib/Running.svelte';
+  import Title from './lib/Title.svelte';
 
   $effect(() => live.connect());
 
@@ -17,7 +20,6 @@
 
   // Back on the dashboard everything is where the owner left it.
   let scroll = 0;
-  let doneOpen = $state(false);
   $effect(() => {
     history.scrollRestoration = 'manual';
   });
@@ -35,36 +37,37 @@
     if (!dash) return 'afterhours';
     if (opened > 0) return `#${opened} · afterhours`;
     const waiting = dash.needs_you.length;
-    return `${waiting > 0 ? `(${waiting}) ` : ''}afterhours${dash.milestone ? ` · ${dash.milestone}` : ''}`;
+    const { milestones } = dash;
+    const name = milestones.length === 1 ? milestones[0].title : plural(milestones.length, 'milestone');
+    return `${waiting > 0 ? `(${waiting}) ` : ''}afterhours${milestones.length > 0 ? ` · ${name}` : ''}`;
   });
 
-  /** Why nothing runs, when the pipeline is on. */
-  const quiet = $derived.by(() => {
-    if (!dash?.milestone || dash.running) return null;
-    const next = dash.ready_next[0];
-    const goesOn = next ? `#${next.number} is next.` : '';
-    switch (dash.run_state) {
-      case 'paused':
-      case 'stopped':
-        return next ? `Nothing runs. Resume to go on: ${goesOn}` : 'Nothing runs.';
-      case 'running': {
-        if (dash.synced_at === null) return null;
-        if (dash.hold) {
-          const { waiting, limit } = dash.hold;
-          return `${plural(waiting, 'PR waits', 'PRs wait')} for your review, and the limit is ${limit}. Merge or close ${waiting > limit ? waiting - limit + 1 : 'one'} and ${next ? `#${next.number}` : 'the next issue'} starts.`;
-        }
-        if (next) return `Starting #${next.number}…`;
-        if (dash.open_issues.length === 0) {
-          return dash.done.length > 0
-            ? 'Every issue is closed. New issues in the milestone start on their own.'
-            : 'The milestone has no issues yet. Add some on GitHub and they start on their own.';
-        }
-        return 'Nothing is ready to start. afterhours goes on once GitHub changes.';
-      }
-      default:
-        return null;
-    }
-  });
+  /** The milestone every issue is from, so the cards do not name it. */
+  const only = $derived(dash?.milestones.length === 1 ? dash.milestones[0].title : null);
+
+  /** Whether the pipeline has room for one more issue and finds none. */
+  const room = $derived(
+    dash?.run_state === 'running' &&
+      dash.running.length < dash.parallel &&
+      upNext(dash).length === 0 &&
+      // One is ready there, and its milestone says why it waits.
+      dash.milestones.every((milestone) => milestone.hold === null),
+  );
+
+  /** What is below the pipeline on a phone, by the id of its heading. */
+  const sections = $derived(
+    [
+      { id: 'needs-you', name: 'Needs you', count: dash?.needs_you.length ?? 0 },
+      { id: 'running', name: 'Running', count: dash?.running.length ?? 0 },
+      { id: 'milestones', name: 'Milestones', count: dash?.milestones.length ?? 0 },
+    ].filter((section) => section.count > 0),
+  );
+  /** Not a link: the address says which page is open. */
+  function jump(id: string) {
+    const heading = document.getElementById(id);
+    heading?.scrollIntoView();
+    heading?.focus({ preventScroll: true });
+  }
 
   let dialog = $state<HTMLDialogElement>();
   $effect(() => {
@@ -84,6 +87,12 @@
     dialog?.close();
     question?.run();
   }
+
+  // The browser reports a closed dialog a little later: by then it may show the next question.
+  let sendBack = $state<HTMLDialogElement>();
+  $effect(() => {
+    if (live.sendingBack) sendBack?.showModal();
+  });
 </script>
 
 <svelte:head><title>{title}</title></svelte:head>
@@ -115,79 +124,62 @@
   {:else if opened > 0}
     <IssueDetail number={opened} {dash} />
   {:else}
-    <div class="groups" class:stale={!live.connected}>
-      <Pipeline {dash} />
+    <h1 class="sr-only">Dashboard</h1>
+    <div class="columns" class:stale={!live.connected}>
+      <div class="column">
+        <Pipeline {dash} />
 
-      {#if dash.needs_you.length > 0}
-        <section aria-labelledby="needs-you">
-          <h2 id="needs-you">Needs you <span class="badge">{dash.needs_you.length}</span></h2>
-          <NeedsYou items={dash.needs_you} />
-        </section>
-      {/if}
-
-      {#if dash.running}
-        <Running running={dash.running} />
-      {:else if quiet}
-        <section class="card quiet-card" class:hold={dash.hold !== null}>{quiet}</section>
-      {/if}
-
-      {#if dash.waiting_for_merge.length > 0}
-        <Group title="Waiting for your merge" count={dash.waiting_for_merge.length}>
-          {#each dash.waiting_for_merge as issue (issue.number)}
-            <IssueRow {issue}>
-              {#snippet actions()}
-                {#if issue.pr}
-                  <a class="button primary" href={issue.pr.url} target="_blank" rel="noreferrer">
-                    Review PR #{issue.pr.number}
-                  </a>
-                {/if}
-                {#if live.canHandBack(issue.number)}
-                  <button
-                    onclick={() => live.askSendBack(issue)}
-                    disabled={live.busy[`/api/issues/${issue.number}/hand-back`]}
-                  >
-                    Send back
-                  </button>
-                {/if}
-              {/snippet}
-            </IssueRow>
-          {/each}
-        </Group>
-      {/if}
-
-      {#if dash.ready_next.length > 0}
-        <Group title="Ready next" hint="in this order" count={dash.ready_next.length}>
-          {#each dash.ready_next as issue (issue.number)}<IssueRow {issue} />{/each}
-        </Group>
-      {/if}
-
-      {#if dash.blocked.length > 0}
-        <Group title="Blocked" count={dash.blocked.length}>
-          {#each dash.blocked as issue (issue.number)}<IssueRow {issue} />{/each}
-        </Group>
-      {/if}
-
-      {#if dash.not_queued.length > 0}
-        <Group title="Not queued" hint="afterhours leaves these alone" count={dash.not_queued.length}>
-          {#each dash.not_queued as issue (issue.number)}
-            {#snippet handBack()}
-              <button
-                onclick={() => live.handBack(issue.number)}
-                disabled={live.busy[`/api/issues/${issue.number}/hand-back`]}
-              >
-                Hand back
+        {#if sections.length > 0}
+          <nav class="jumps" aria-label="On this page">
+            {#each sections as { id, name, count } (id)}
+              <button class="compact" onclick={() => jump(id)}>
+                {name} <span class="count" class:waiting={id === 'needs-you'}>{count}</span>
               </button>
-            {/snippet}
-            <IssueRow {issue} showPr actions={live.canHandBack(issue.number) ? handBack : undefined} />
-          {/each}
-        </Group>
-      {/if}
+            {/each}
+            <button class="compact" onclick={() => jump('add')}>Add</button>
+          </nav>
+        {/if}
 
-      {#if dash.done.length > 0}
-        <Group title="Done" count={dash.done.length} folds bind:open={doneOpen}>
-          {#each dash.done as issue (issue.number)}<IssueRow {issue} />{/each}
-        </Group>
-      {/if}
+        {#if dash.needs_you.length > 0}
+          <section aria-labelledby="needs-you">
+            <h2 class="section" id="needs-you" tabindex="-1">
+              Needs you <span class="count waiting">{dash.needs_you.length}</span>
+            </h2>
+            <NeedsYou items={dash.needs_you} />
+          </section>
+        {/if}
+
+        {#if dash.running.length > 0}
+          <section aria-labelledby="running">
+            <h2 class="section" id="running" tabindex="-1">Running now <span class="count">{dash.running.length}</span></h2>
+            <ul class="running">
+              {#each dash.running as running (running.issue.number)}
+                <Running {running} milestone={only === running.issue.milestone ? null : running.issue.milestone} />
+              {/each}
+            </ul>
+            {#if room}
+              <p class="small muted room">There is room for one more, but nothing else is ready.</p>
+            {/if}
+          </section>
+        {/if}
+      </div>
+
+      <div class="column">
+        {#if dash.milestones.length > 0}
+          <section aria-labelledby="milestones">
+            <h2 class="section" id="milestones" tabindex="-1">
+              {dash.milestones.length === 1 ? 'Milestone' : 'Milestones'}
+              {#if dash.milestones.length > 1}<span class="small muted">in this order</span>{/if}
+            </h2>
+            <div class="column">
+              {#each dash.milestones as milestone, place (milestone.title)}
+                <Milestone {milestone} {place} {dash} />
+              {/each}
+            </div>
+          </section>
+        {/if}
+        <AddMilestone {dash} />
+      </div>
     </div>
   {/if}
 </main>
@@ -201,10 +193,10 @@
   {/if}
 </div>
 
-<dialog bind:this={dialog} onclose={() => (live.question = null)} aria-labelledby="question">
+<dialog bind:this={dialog} onclose={() => dialog?.open || (live.question = null)} aria-labelledby="question">
   {#if live.question}
     <h2 id="question">{live.question.title}</h2>
-    <p class="muted">{live.question.text}</p>
+    <p class="muted">{live.question.text()}</p>
     <div class="answers">
       <button onclick={() => dialog?.close()}>Cancel</button>
       <button class="primary" class:danger={live.question.danger} onclick={confirmed}>{live.question.yes}</button>
@@ -212,9 +204,34 @@
   {/if}
 </dialog>
 
+<dialog
+  class="wide"
+  bind:this={sendBack}
+  onclose={() => sendBack?.open || (live.sendingBack = null)}
+  aria-labelledby="send-back"
+>
+  {#if live.sendingBack}
+    {@const issue = live.sendingBack}
+    <h2 id="send-back">Send PR #{issue.pr?.number} back</h2>
+    <p class="muted">#{issue.number} <Title text={issue.title} /></p>
+    <p class="small about">A new review session makes the changes, pushes them and waits for CI.</p>
+    <Composer
+      {issue}
+      ask="review"
+      inDialog
+      onsent={(sent) => {
+        // By now it may be the dialog of another PR.
+        if (live.sendingBack?.number === sent) sendBack?.close();
+      }}
+    >
+      <button onclick={() => sendBack?.close()}>Cancel</button>
+    </Composer>
+  {/if}
+</dialog>
+
 <style>
   main {
-    max-width: 760px;
+    max-width: 1280px;
     margin: 0 auto;
     padding: 12px 16px calc(80px + env(safe-area-inset-bottom));
   }
@@ -267,39 +284,64 @@
   .connection.off::before {
     background: var(--warn);
   }
-  .groups {
+  .columns {
+    display: grid;
+    gap: 20px;
+  }
+  .column {
     display: grid;
     /* Long titles wrap instead of widening the page. */
     grid-template-columns: minmax(0, 1fr);
+    align-content: start;
     gap: 16px;
+    min-width: 0;
+  }
+  .jumps {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .jumps button {
+    gap: 4px;
+    padding: 0 7px;
+    font-size: 0.78rem;
+  }
+  .jumps .count {
+    padding: 0 6px;
+    font-size: 0.75rem;
+  }
+  @media (min-width: 1040px) {
+    .jumps {
+      display: none;
+    }
+    main {
+      padding-inline: 24px;
+    }
+    .columns {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 24px;
+    }
   }
   .stale {
     opacity: 0.7;
   }
-  #needs-you {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 4px 0 8px;
-    font-size: 1rem;
-    font-weight: 650;
-  }
-  .badge {
-    font-size: 0.8125rem;
-    padding: 0 8px;
-    border-radius: 99px;
+  .waiting {
     background: var(--warn);
     color: var(--bg);
-    font-variant-numeric: tabular-nums;
   }
-  .quiet-card {
-    padding: 14px 16px;
-    color: var(--muted);
+  .section .small {
+    font-weight: 400;
   }
-  .quiet-card.hold {
-    color: var(--text);
-    background: var(--warn-soft);
-    border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  .running {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+    gap: 10px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .room {
+    margin-top: 8px;
   }
   .alone {
     padding: 24px 16px;
@@ -346,6 +388,12 @@
     border-radius: 14px;
     background: var(--card);
     color: var(--text);
+  }
+  dialog.wide {
+    width: min(560px, calc(100vw - 32px));
+  }
+  .about {
+    margin-bottom: 14px;
   }
   dialog::backdrop {
     background: rgb(0 0 0 / 0.5);

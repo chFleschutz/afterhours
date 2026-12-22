@@ -3,4 +3,8 @@
 /**
  * Body of `POST /api/start`.
  */
-export type StartRequest = { milestone: string, };
+export type StartRequest = { 
+/**
+ * Queued first when it is not in the queue yet; `None` starts on the queue as it is.
+ */
+milestone: string | null, };

@@ -1,13 +1,14 @@
 ---
 name: fix-ci
-description: Read the failing checks of a PR's head commit, fix them in a new commit and push. Use with a PR number in the PR's worktree.
+description: Read the failing checks of a PR's head commit, or its conflicts with the base branch, fix them in a new commit and push. Use with a PR number in the PR's worktree.
 argument-hint: <pr-number>
 disable-model-invocation: true
-allowed-tools: Bash(gh pr view *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh run view *), Bash(gh issue view *), Bash(gh api *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge --ff-only *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent
+allowed-tools: Bash(gh pr view *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh run view *), Bash(gh issue view *), Bash(gh api *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent
 ---
 
 Fix the failing CI checks of the PR that `$ARGUMENTS` names first (a number or URL) with a new
-commit, and push it. If no PR is given, ask which one.
+commit, and push it. If no PR is given, ask which one. When the prompt says that the PR conflicts
+with its base branch, do section 3 instead of 1 and 2.
 
 How to build, test and commit comes from the project: read its `CLAUDE.md` and `AGENTS.md` before
 the first edit and follow them.
@@ -49,7 +50,19 @@ the first edit and follow them.
 - A failure you cannot fix within the PR's issue: comment on the PR with what fails, what you
   tried and the options, and push nothing.
 
-## 3. Push and finish
+## 3. Conflicts with the base branch
+
+- Bring the local branch to `headRefOid` as in section 1, read the PR's comments, and read the PR's
+  issue (`gh issue view <n> --json title,body,comments`): it says what this PR has to keep.
+- `git merge origin/<baseRefName>`. For each conflict, find what the other side wanted
+  (`git log origin/<baseRefName> --oneline -- <file>` and its PR) and keep the purpose of both
+  sides. Never take one side whole because it is quicker, and never undo what the base merged.
+- Look beyond the conflict markers: a renamed function, a changed signature or a rule that both
+  sides changed also has to fit. Run the project's full check, then commit the merge.
+- When the two sides want things that cannot both be true, `git merge --abort`, comment on the PR
+  with the contradiction, the options and your recommendation, and push nothing.
+
+## 4. Push and finish
 
 `git push`. Do not wait for the new CI run: the driver does, and counts the attempts. Your last
 message names the checks that failed, the cause, and the commit pushed, or why nothing was.

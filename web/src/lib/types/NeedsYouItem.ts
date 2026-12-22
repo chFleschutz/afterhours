@@ -5,4 +5,9 @@ import type { NeedsYouKind } from "./NeedsYouKind";
 /**
  * An issue in the "needs you" group, with what the owner has to do about it.
  */
-export type NeedsYouItem = { issue: IssueRef, kind: NeedsYouKind, reason: string, };
+export type NeedsYouItem = { issue: IssueRef, kind: NeedsYouKind, reason: string, 
+/**
+ * What the session asked, in its own words (Markdown), for a question the driver could
+ * read.
+ */
+question: string | null, };

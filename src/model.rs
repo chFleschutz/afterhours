@@ -6,21 +6,24 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Whether the driver is working on its milestone.
+/// The most issues the driver works on at once: they share one PC and one Claude plan.
+pub const MAX_PARALLEL: u32 = 4;
+
+/// Whether the driver is working on its queue of milestones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum RunState {
-    /// Not launched on a milestone yet.
+    /// Not started yet, or nothing is queued.
     #[default]
     Idle,
-    /// Working through the milestone's ready issues.
+    /// Working through the ready issues of the queued milestones.
     Running,
-    /// Pause requested: the current issue finishes (PR, review and CI), then the driver waits.
+    /// Pause requested: the running issues finish (PR, review and CI), then the driver waits.
     Pausing,
     /// Waiting for the owner to start again.
     Paused,
-    /// Stopped by the owner; the interrupted issue is in "needs you".
+    /// Stopped by the owner; the interrupted issues are in "needs you".
     Stopped,
 }
 
@@ -32,6 +35,8 @@ pub struct IssueRef {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// Title of the issue's milestone.
+    pub milestone: Option<String>,
     /// The PR that matters for the issue's group: the one waiting for the owner, or the
     /// merged one.
     pub pr: Option<PrLink>,
@@ -42,12 +47,13 @@ pub struct IssueRef {
 }
 
 impl IssueRef {
-    /// An issue without PR or note.
+    /// An issue without milestone, PR or note.
     pub fn new(number: u64, title: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             number,
             title: title.into(),
             url: url.into(),
+            milestone: None,
             pr: None,
             note: None,
             auto_merge: false,
@@ -92,6 +98,9 @@ pub struct NeedsYouItem {
     pub issue: IssueRef,
     pub kind: NeedsYouKind,
     pub reason: String,
+    /// What the session asked, in its own words (Markdown), for a question the driver could
+    /// read.
+    pub question: Option<String>,
 }
 
 /// The step an issue is in while the driver works on it.
@@ -104,7 +113,7 @@ pub enum Step {
     Ci,
 }
 
-/// The issue the driver is working on now.
+/// An issue the driver is working on now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RunningIssue {
@@ -139,20 +148,64 @@ impl ReviewHold {
     }
 }
 
-/// Everything the dashboard shows. The groups follow the design doc's Dashboard section,
-/// with the items that need the owner first.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Everything the dashboard shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct DashboardState {
-    pub milestone: Option<String>,
     pub run_state: RunState,
+    /// How many issues the driver works on at once.
+    pub parallel: u32,
+    /// The queued milestones, in the owner's order.
+    pub milestones: Vec<MilestoneState>,
     pub needs_you: Vec<NeedsYouItem>,
-    pub running: Option<RunningIssue>,
+    /// The issues that run now, the one that started first on top.
+    pub running: Vec<RunningIssue>,
+}
+
+impl Default for DashboardState {
+    fn default() -> Self {
+        Self {
+            run_state: RunState::default(),
+            parallel: 1,
+            milestones: Vec::new(),
+            needs_you: Vec::new(),
+            running: Vec::new(),
+        }
+    }
+}
+
+impl DashboardState {
+    /// The queued milestone with this title.
+    pub fn milestone(&self, title: &str) -> Option<&MilestoneState> {
+        self.milestones.iter().find(|m| m.title == title)
+    }
+
+    pub fn milestone_mut(&mut self, title: &str) -> Option<&mut MilestoneState> {
+        self.milestones.iter_mut().find(|m| m.title == title)
+    }
+
+    /// The titles of the queued milestones, in order.
+    pub fn queue(&self) -> Vec<String> {
+        self.milestones.iter().map(|m| m.title.clone()).collect()
+    }
+
+    pub fn runs(&self, issue: u64) -> bool {
+        self.running.iter().any(|r| r.issue.number == issue)
+    }
+}
+
+/// A queued milestone: every issue of it in the group GitHub decides, as of the last read. An
+/// issue that runs is in no group, only in [`DashboardState::running`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MilestoneState {
+    pub title: String,
+    /// In the order the driver takes them.
     pub ready_next: Vec<IssueRef>,
     pub waiting_for_merge: Vec<IssueRef>,
     pub blocked: Vec<IssueRef>,
     pub done: Vec<IssueRef>,
-    /// Open issues of the milestone the driver will not take as they are, with why.
+    /// Open issues the driver will not take as they are, with why.
     pub not_queued: Vec<IssueRef>,
     /// The open issues of the milestone, whatever group they are in.
     #[ts(type = "Array<number>")]
@@ -170,11 +223,21 @@ pub struct DashboardState {
     pub github_error: Option<String>,
 }
 
-/// Body of `POST /api/stop`, which may also come without one.
+impl MilestoneState {
+    /// A milestone that was not read from GitHub yet.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Body of `POST /api/stop`. Without one the whole pipeline stops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct StopRequest {
-    /// Stop only when this issue still runs.
+    /// Stop only this issue's session; the pipeline goes on with the others.
     #[ts(type = "number | null")]
     pub issue: Option<u64>,
 }
@@ -260,6 +323,7 @@ pub struct TranscriptPage {
 #[ts(export)]
 pub struct MilestoneInfo {
     pub title: String,
+    pub url: String,
     pub open_issues: u32,
     pub closed_issues: u32,
 }
@@ -272,6 +336,8 @@ pub struct ProjectInfo {
     pub repo: String,
     /// The daemon's version.
     pub version: String,
+    /// The most issues that can run at once.
+    pub max_parallel: u32,
 }
 
 /// Body of `POST /api/issues/{issue}/dismiss`.
@@ -285,5 +351,38 @@ pub struct DismissRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct StartRequest {
+    /// Queued first when it is not in the queue yet; `None` starts on the queue as it is.
+    pub milestone: Option<String>,
+}
+
+/// Body of `POST /api/queue/add` and `POST /api/queue/remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct QueueRequest {
     pub milestone: String,
+}
+
+/// Body of `POST /api/queue/move`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MoveRequest {
+    pub milestone: String,
+    /// Its new place in the queue, 0 for the first.
+    pub to: u32,
+}
+
+/// Body of `POST /api/parallel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ParallelRequest {
+    /// How many issues run at once, from 1 to `max_parallel`.
+    pub issues: u32,
+}
+
+/// Body of `POST /api/issues/{issue}/reply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReplyRequest {
+    /// What the owner tells the issue's session.
+    pub text: String,
 }

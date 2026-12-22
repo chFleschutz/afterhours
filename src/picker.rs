@@ -1,7 +1,8 @@
 //! Picks the next issue: one the owner handed back first, then a ready one, then one stacked
-//! on a PR that waits for the owner; nothing new while too many PRs wait. Also sorts the
-//! milestone into the dashboard groups. Pure functions of what GitHub and the run log say,
-//! with no I/O, so every rule is a unit test.
+//! on a PR that waits for the owner; nothing new while too many PRs wait. A milestone with
+//! fewer issues running comes first, then the owner's order. Also sorts each milestone into
+//! the dashboard groups. Pure functions of what GitHub and the run log say, with no I/O, so
+//! every rule is a unit test.
 //!
 //! Design doc: "Picking issues", "Merging", "Dashboard", "Safety and failures" (prompt
 //! injection).
@@ -9,7 +10,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
-use crate::github::{CiStatus, Issue, PrState, PullRequest};
+use crate::github::{CiStatus, Issue, MergeState, PrState, PullRequest};
 use crate::model::{IssueRef, NeedsYouItem, NeedsYouKind, PrLink, ReviewHold, Step};
 use crate::pipeline::{MergeDecision, merge_gate};
 use crate::store::{Outcome, StepRecord};
@@ -22,6 +23,8 @@ pub const IDEA: &str = "idea";
 pub const AUTO_MERGE: &str = "auto-merge";
 /// The branch PRs merge into when they are not stacked.
 pub const MAIN: &str = "main";
+/// Why a PR waits when its changes and those on its base do not go together.
+const CONFLICTS: &str = "conflicts with its base branch";
 /// The most PRs a stack holds: the waiting PR at its bottom and the one stacked on it.
 pub const MAX_STACK: usize = 2;
 
@@ -54,53 +57,136 @@ pub struct Pick<'a> {
 /// The newest step of each issue in the run log, by issue number.
 pub type LastSteps = HashMap<u64, StepRecord>;
 
+/// An issue the driver is on now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Busy {
+    pub number: u64,
+    pub milestone: Option<String>,
+    /// Its PR merges without the owner.
+    pub auto_merge: bool,
+    /// Only its merge is left.
+    pub merging: bool,
+}
+
 /// What the driver does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice<'a> {
-    /// Start this issue.
+    /// Start this issue, or go on with one that has no PR yet.
     Start(Pick<'a>),
     /// Carry on with an issue the owner handed back, at this step of its open PR.
     Continue { issue: &'a Issue, step: Step },
-    /// An issue could start, but too many PRs wait for the owner.
-    Hold(ReviewHold),
     /// Nothing is ready.
     Idle,
 }
 
-/// What to do next. An issue the owner handed back comes first: it finishes work that is
-/// already there. A new issue starts only while fewer than `max_waiting` PRs (0: no limit)
-/// wait for the owner.
+/// The next choice, and the milestones where an issue could start but too many PRs wait for
+/// the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Next<'a> {
+    pub choice: Choice<'a>,
+    pub holds: Vec<(String, ReviewHold)>,
+}
+
+/// What to do next, over all queued milestones. `issues` holds the issues of all of them.
+///
+/// An issue the owner handed back comes first: it finishes work that is already there. A new
+/// issue comes from the milestone with the fewest issues running, so milestones run side by
+/// side before one gets a second place; among equals the owner's order decides. It starts
+/// only while fewer than `max_waiting` PRs (0: no limit) of its milestone wait for the owner,
+/// or will once the running issues are through.
 pub fn choose<'a>(
     issues: &'a [Issue],
-    milestone: &str,
+    queue: &[String],
     owner: &str,
     max_waiting: u32,
     log: &LastSteps,
-) -> Choice<'a> {
-    if let Some(&(issue, step)) = handed_back(issues, milestone, owner, log).first() {
-        return Choice::Continue { issue, step };
+    busy: &[Busy],
+) -> Next<'a> {
+    let mut order: Vec<&String> = queue.iter().collect();
+    // Stable: equals stay in the owner's order.
+    order.sort_by_key(|title| of_milestone(busy, title).count());
+
+    let mut back = None;
+    let mut fresh = None;
+    let mut holds = Vec::new();
+    for title in order {
+        if back.is_none() {
+            let with_pr = handed_back(issues, title, owner, log, busy);
+            back = with_pr
+                .first()
+                .map(|&(issue, step)| Choice::Continue { issue, step });
+        }
+        let Some(pick) = next(issues, title, owner, log, busy) else {
+            continue;
+        };
+        if log.contains_key(&pick.issue.number) {
+            back.get_or_insert(Choice::Start(pick));
+            continue;
+        }
+        let waiting = waiting_prs(issues, title, owner, log, busy);
+        let coming = of_milestone(busy, title)
+            .filter(|on| !on.auto_merge)
+            .count();
+        let coming = u32::try_from(coming).unwrap_or(u32::MAX);
+        if max_waiting > 0 && waiting >= max_waiting {
+            holds.push((
+                title.clone(),
+                ReviewHold {
+                    waiting,
+                    limit: max_waiting,
+                },
+            ));
+        } else if max_waiting == 0 || waiting.saturating_add(coming) < max_waiting {
+            fresh.get_or_insert(Choice::Start(pick));
+        }
     }
-    let Some(pick) = next(issues, milestone, owner) else {
-        return Choice::Idle;
-    };
-    let waiting = waiting_prs(issues, milestone, owner, log);
-    if max_waiting > 0 && waiting >= max_waiting {
-        return Choice::Hold(ReviewHold {
-            waiting,
-            limit: max_waiting,
-        });
+    Next {
+        choice: back.or(fresh).unwrap_or(Choice::Idle),
+        holds,
     }
-    Choice::Start(pick)
 }
 
-/// How many PRs wait for the owner before a pick, when no issue runs: open, not a draft and
+fn of_milestone<'b>(busy: &'b [Busy], title: &str) -> impl Iterator<Item = &'b Busy> {
+    busy.iter()
+        .filter(move |on| on.milestone.as_deref() == Some(title))
+}
+
+/// Whether the driver is on this issue, or on another one that the same open PR closes.
+fn is_busy(issues: &[Issue], busy: &[Busy], issue: &Issue) -> bool {
+    busy.iter().any(|on| on.number == issue.number) || shares_pr_with(issues, busy, issue).is_some()
+}
+
+/// The issue the driver is on whose open PR closes `issue` too.
+fn shares_pr_with(issues: &[Issue], busy: &[Busy], issue: &Issue) -> Option<u64> {
+    let open = |issue: &Issue| -> Vec<u64> {
+        let prs = issue.pull_requests.iter();
+        prs.filter(|pr| pr.state == PrState::Open)
+            .map(|pr| pr.number)
+            .collect()
+    };
+    let own = open(issue);
+    issues
+        .iter()
+        .filter(|other| other.number != issue.number)
+        .filter(|other| busy.iter().any(|on| on.number == other.number))
+        .find(|other| open(other).iter().any(|pr| own.contains(pr)))
+        .map(|other| other.number)
+}
+
+/// How many PRs wait for the owner: open, not a draft, not of an issue that runs, and
 /// closing an issue of the milestone. The PR of an issue the owner handed back waits for the
 /// driver instead.
-fn waiting_prs(issues: &[Issue], milestone: &str, owner: &str, log: &LastSteps) -> u32 {
+fn waiting_prs(
+    issues: &[Issue],
+    milestone: &str,
+    owner: &str,
+    log: &LastSteps,
+    busy: &[Busy],
+) -> u32 {
     let waiting: BTreeSet<u64> = issues
         .iter()
         .filter(|issue| in_milestone(issue, milestone))
-        .filter(|issue| back_at(issue, owner, log).is_none())
+        .filter(|issue| !is_busy(issues, busy, issue) && back_at(issue, owner, log).is_none())
         .flat_map(|issue| &issue.pull_requests)
         .filter(|pr| pr.state == PrState::Open && !pr.draft)
         .map(|pr| pr.number)
@@ -115,10 +201,11 @@ fn handed_back<'a>(
     milestone: &str,
     owner: &str,
     log: &LastSteps,
+    busy: &[Busy],
 ) -> Vec<(&'a Issue, Step)> {
     let mut back: Vec<(&Issue, Step)> = issues
         .iter()
-        .filter(|issue| in_milestone(issue, milestone))
+        .filter(|issue| in_milestone(issue, milestone) && !is_busy(issues, busy, issue))
         .filter_map(|issue| Some((issue, back_at(issue, owner, log)?)))
         .collect();
     back.sort_by_key(|(issue, _)| (Reverse(open_blocked_count(issue)), issue.number));
@@ -187,17 +274,44 @@ pub fn unfinished(last: Option<&StepRecord>) -> Option<&'static str> {
     }
 }
 
+/// [`unfinished`] for `issue`, or for another open one that `pr` closes when its last run
+/// worked on this PR's branch.
+fn not_through(
+    issue: &Issue,
+    pr: &PullRequest,
+    issues: &[Issue],
+    log: &LastSteps,
+) -> Option<&'static str> {
+    let closes = |other: &&Issue| {
+        let mut prs = other.pull_requests.iter();
+        other.open && prs.any(|own| own.number == pr.number)
+    };
+    let here = |last: &&StepRecord| last.branch.as_deref() == Some(pr.head_branch.as_str());
+    unfinished(log.get(&issue.number)).or_else(|| {
+        let mut others = issues.iter().filter(closes);
+        others.find_map(|other| unfinished(log.get(&other.number).filter(here)))
+    })
+}
+
 /// [`merge_gate`] for a PR outside its issue's own run, which also holds back an unfinished
-/// one.
+/// one and one whose conflicts a session could not resolve.
 pub fn merge_decision(
     issue: &Issue,
     pr: &PullRequest,
+    issues: &[Issue],
     owner: &str,
     never: &[String],
     log: &LastSteps,
 ) -> MergeDecision {
     let decision = merge_gate(issue, pr, owner, never);
-    match unfinished(log.get(&issue.number)) {
+    let last = log.get(&issue.number);
+    // A session tried already, and only the owner can say what happens now.
+    let tried =
+        last.is_some_and(|last| (last.step, last.outcome) == (Step::Ci, Some(Outcome::Failed)));
+    if decision == MergeDecision::Conflict && tried {
+        return MergeDecision::Wait(CONFLICTS.to_owned());
+    }
+    match not_through(issue, pr, issues, log) {
         Some(reason) if !matches!(decision, MergeDecision::Wait(_)) => {
             MergeDecision::Wait(reason.to_owned())
         }
@@ -205,20 +319,25 @@ pub fn merge_decision(
     }
 }
 
-/// The new issue to take next: the first ready issue without an open PR, from `origin/main`.
-/// With none, the first issue in pick order that would be ready but for one open blocker
-/// whose PR waits for the owner, stacked on that PR's branch while the stack stays within
-/// [`MAX_STACK`] PRs. `None` means idle.
-pub fn next<'a>(issues: &'a [Issue], milestone: &str, owner: &str) -> Option<Pick<'a>> {
-    if let Some(issue) = ready(issues, milestone, owner)
+/// The issue without an open PR to take next: one that ran before (the owner handed it back)
+/// first, else the first ready issue, from `origin/main`. With none ready, the first issue in
+/// pick order that would be ready but for one open blocker whose PR waits for the owner,
+/// stacked on that PR's branch while the stack stays within [`MAX_STACK`] PRs. `None` means
+/// idle.
+pub fn next<'a>(
+    issues: &'a [Issue],
+    milestone: &str,
+    owner: &str,
+    log: &LastSteps,
+    busy: &[Busy],
+) -> Option<Pick<'a>> {
+    let mut picks: Vec<Pick<'a>> = startable(issues, milestone, owner, log, busy)
         .into_iter()
-        .find(|issue| !has_open_pr(issue))
-    {
-        return Some(Pick {
+        .map(|issue| Pick {
             issue,
             base: Base::Main,
-        });
-    }
+        })
+        .collect();
     let mut stackable: Vec<(&Issue, &PullRequest)> = issues
         .iter()
         .filter(|issue| {
@@ -226,12 +345,17 @@ pub fn next<'a>(issues: &'a [Issue], milestone: &str, owner: &str) -> Option<Pic
                 && in_milestone(issue, milestone)
                 && pickable(issue, owner)
                 && !has_open_pr(issue)
+                && !is_busy(issues, busy, issue)
         })
         .filter_map(|issue| {
             let [blocker] = open_blockers(issue)[..] else {
                 return None;
             };
             let blocker = issues.iter().find(|other| other.number == blocker)?;
+            // Its review may still change the PR while it runs.
+            if is_busy(issues, busy, blocker) {
+                return None;
+            }
             let pr = blocker
                 .pull_requests
                 .iter()
@@ -240,12 +364,29 @@ pub fn next<'a>(issues: &'a [Issue], milestone: &str, owner: &str) -> Option<Pic
         })
         .collect();
     stackable.sort_by_key(|(issue, _)| (Reverse(open_blocked_count(issue)), issue.number));
-    stackable.into_iter().next().map(|(issue, pr)| Pick {
+    picks.extend(stackable.into_iter().map(|(issue, pr)| Pick {
         issue,
         base: Base::Stacked {
             branch: pr.head_branch.clone(),
         },
-    })
+    }));
+    // Stable: the order above stays within both kinds.
+    picks.sort_by_key(|pick| !log.contains_key(&pick.issue.number));
+    picks.into_iter().next()
+}
+
+/// The ready issues without an open PR, those that ran before first.
+fn startable<'a>(
+    issues: &'a [Issue],
+    milestone: &str,
+    owner: &str,
+    log: &LastSteps,
+    busy: &[Busy],
+) -> Vec<&'a Issue> {
+    let mut startable = ready(issues, milestone, owner);
+    startable.retain(|issue| !has_open_pr(issue) && !is_busy(issues, busy, issue));
+    startable.sort_by_key(|issue| !log.contains_key(&issue.number));
+    startable
 }
 
 /// A PR that waits for the owner: open, not a draft, green and with every review thread
@@ -376,13 +517,15 @@ pub struct Groups {
 ///
 /// Each issue lands in one of Done, Ready next, Blocked, Waiting for your merge and Not
 /// queued, so none gets lost. The comment flag in Needs you comes on top of the issue's
-/// group. `never` lists the labels that never auto-merge.
+/// group. `issues` may hold other milestones too, for the PRs of blockers there. `never` lists
+/// the labels that never auto-merge.
 pub fn groups(
     issues: &[Issue],
     milestone: &str,
     owner: &str,
     never: &[String],
     log: &LastSteps,
+    busy: &[Busy],
 ) -> Groups {
     let mut sorted: Vec<&Issue> = issues
         .iter()
@@ -390,7 +533,7 @@ pub fn groups(
         .collect();
     sorted.sort_by_key(|issue| issue.number);
 
-    let mut ready_next: Vec<IssueRef> = handed_back(issues, milestone, owner, log)
+    let mut ready_next: Vec<IssueRef> = handed_back(issues, milestone, owner, log, busy)
         .into_iter()
         .map(|(issue, step)| IssueRef {
             pr: open_pr(issue).map(pr_link),
@@ -399,13 +542,15 @@ pub fn groups(
         })
         .collect();
     ready_next.extend(
-        ready(issues, milestone, owner)
+        startable(issues, milestone, owner, log, busy)
             .into_iter()
-            .filter(|issue| !has_open_pr(issue))
-            .map(issue_ref),
+            .map(|issue| IssueRef {
+                note: log.get(&issue.number).map(back_note),
+                ..issue_ref(issue)
+            }),
     );
     if ready_next.is_empty()
-        && let Some(Pick { issue, base }) = next(issues, milestone, owner)
+        && let Some(Pick { issue, base }) = next(issues, milestone, owner, log, busy)
     {
         ready_next.push(IssueRef {
             note: Some(format!("builds on the open PR from {}", base.branch())),
@@ -432,6 +577,7 @@ pub fn groups(
                     issue: issue_ref(issue),
                     kind: NeedsYouKind::Comment,
                     reason: format!("comment from {}", others.join(", ")),
+                    question: None,
                 });
             }
         }
@@ -449,10 +595,17 @@ pub fn groups(
             // Listed in Ready next already.
         } else if let Some(note) = blocked_note(issue) {
             groups.blocked.push(IssueRef {
+                pr: open_pr(issue).map(pr_link),
                 note: Some(note),
                 ..issue_ref(issue)
             });
-        } else if let Some((pr, note)) = waiting_pr(issue, owner, never, log) {
+        } else if let Some(other) = shares_pr_with(issues, busy, issue) {
+            groups.not_queued.push(IssueRef {
+                pr: open_pr(issue).map(pr_link),
+                note: Some(format!("the PR of #{other}, which runs, closes it too")),
+                ..issue_ref(issue)
+            });
+        } else if let Some((pr, note)) = waiting_pr(issue, issues, owner, never, log) {
             groups.waiting_for_merge.push(IssueRef {
                 pr: Some(pr_link(pr)),
                 note,
@@ -461,12 +614,22 @@ pub fn groups(
         } else {
             groups.not_queued.push(IssueRef {
                 pr: open_pr(issue).map(pr_link),
-                note: Some(not_queued_note(issue, owner, never, log)),
+                note: Some(not_queued_note(issue, issues, owner, never, log)),
                 ..issue_ref(issue)
             });
         }
     }
     groups
+}
+
+/// What happens to an issue without a PR that ran before, now that it is ready again.
+fn back_note(last: &StepRecord) -> String {
+    match last.outcome {
+        Some(Outcome::Stopped) => "answered: its session goes on",
+        Some(Outcome::Killed) | None => "handed back: goes on where it stopped",
+        Some(Outcome::Failed | Outcome::Done) => "handed back: starts again",
+    }
+    .to_owned()
 }
 
 /// The step an issue carries on at, in words.
@@ -480,23 +643,32 @@ fn step_words(step: Step) -> &'static str {
 
 /// Why the driver does not take an open issue that is neither blocked nor waiting for a
 /// merge: the state of its open PR, else the ready rule's condition it misses.
-fn not_queued_note(issue: &Issue, owner: &str, never: &[String], log: &LastSteps) -> String {
+fn not_queued_note(
+    issue: &Issue,
+    issues: &[Issue],
+    owner: &str,
+    never: &[String],
+    log: &LastSteps,
+) -> String {
     if let Some(pr) = open_pr(issue) {
         return match pr.ci {
             _ if pr.draft => "its PR is a draft".to_owned(),
             CiStatus::Failure => "CI failed on its PR".to_owned(),
             CiStatus::Pending => "CI runs on its PR".to_owned(),
             CiStatus::Success | CiStatus::None => {
-                match merge_decision(issue, pr, owner, never, log) {
+                match merge_decision(issue, pr, issues, owner, never, log) {
                     MergeDecision::Merge => "merges on its own next".to_owned(),
                     MergeDecision::UpdateBranch => {
                         "behind its base branch: updated and merged next".to_owned()
+                    }
+                    MergeDecision::Conflict => {
+                        "conflicts with main: a session resolves it next".to_owned()
                     }
                     MergeDecision::Undecided => {
                         "GitHub has not decided whether its PR can merge".to_owned()
                     }
                     MergeDecision::Wait(reason) => {
-                        unfinished(log.get(&issue.number)).map_or(reason, str::to_owned)
+                        not_through(issue, pr, issues, log).map_or(reason, str::to_owned)
                     }
                 }
             }
@@ -549,31 +721,30 @@ fn blocked_note(issue: &Issue) -> Option<String> {
 /// on its head commit (or without checks, for a project without CI on PRs), but the merge
 /// gate does not let the driver merge it. The note says
 /// why when the issue has `auto-merge`, since then the owner expects the driver to merge,
-/// and else names unresolved review threads.
+/// and else names unresolved review threads or conflicts.
 /// `None` for a PR the driver merges, updates or asks GitHub about again on its own, and for
 /// one whose review did not finish.
 fn waiting_pr<'a>(
     issue: &'a Issue,
+    issues: &[Issue],
     owner: &str,
     never: &[String],
     log: &LastSteps,
 ) -> Option<(&'a PullRequest, Option<String>)> {
-    if unfinished(log.get(&issue.number)).is_some() {
-        return None;
-    }
     let pr = issue.pull_requests.iter().find(|pr| {
         pr.state == PrState::Open
             && !pr.draft
             && matches!(pr.ci, CiStatus::Success | CiStatus::None)
     })?;
-    let reason = match merge_gate(issue, pr, owner, never) {
-        MergeDecision::Merge | MergeDecision::UpdateBranch | MergeDecision::Undecided => {
-            return None;
-        }
-        MergeDecision::Wait(reason) => reason,
+    if not_through(issue, pr, issues, log).is_some() {
+        return None;
+    }
+    let MergeDecision::Wait(reason) = merge_decision(issue, pr, issues, owner, never, log) else {
+        return None;
     };
     let note = match pr.unresolved_threads {
         _ if issue.has_label(AUTO_MERGE) => Some(reason),
+        0 if pr.merge_state == MergeState::Dirty => Some(CONFLICTS.to_owned()),
         0 => None,
         1 => Some("1 unresolved review thread".to_owned()),
         n => Some(format!("{n} unresolved review threads")),
@@ -595,6 +766,7 @@ pub(crate) fn outside_commenters<'a>(issue: &'a Issue, owner: &str) -> Vec<&'a s
 pub(crate) fn issue_ref(issue: &Issue) -> IssueRef {
     IssueRef {
         auto_merge: issue.has_label(AUTO_MERGE),
+        milestone: issue.milestone.clone(),
         ..IssueRef::new(issue.number, issue.title.clone(), issue.url.clone())
     }
 }
@@ -627,7 +799,7 @@ mod tests {
 
     /// The groups when the run log is empty.
     fn groups(issues: &[Issue], milestone: &str, owner: &str, never: &[String]) -> Groups {
-        super::groups(issues, milestone, owner, never, &LastSteps::new())
+        super::groups(issues, milestone, owner, never, &LastSteps::new(), &[])
     }
 
     /// A run log with the newest step of each issue.
@@ -779,7 +951,7 @@ mod tests {
     }
 
     fn pick(issues: &[Issue]) -> Option<(u64, Base)> {
-        next(issues, "M1", OWNER).map(|pick| (pick.issue.number, pick.base))
+        next(issues, "M1", OWNER, &LastSteps::new(), &[]).map(|pick| (pick.issue.number, pick.base))
     }
 
     fn stacked(branch: &str) -> Base {
@@ -903,10 +1075,161 @@ mod tests {
 
     // What to do next: handed back issues, the review limit.
 
-    fn choice(issues: &[Issue], max_waiting: u32, log: &LastSteps) -> Choice<'static> {
+    /// The next choice over the queue `titles` while the driver is on `busy`.
+    fn next_of(
+        titles: &[&str],
+        issues: &[Issue],
+        max_waiting: u32,
+        log: &LastSteps,
+        busy: &[Busy],
+    ) -> Next<'static> {
         // The choice borrows from the issues; leaking them keeps the tests short.
         let issues: &'static [Issue] = Vec::leak(issues.to_vec());
-        choose(issues, "M1", OWNER, max_waiting, log)
+        let queue: Vec<String> = titles.iter().map(|title| (*title).to_owned()).collect();
+        choose(issues, &queue, OWNER, max_waiting, log, busy)
+    }
+
+    fn choice(issues: &[Issue], max_waiting: u32, log: &LastSteps) -> Choice<'static> {
+        next_of(&["M1"], issues, max_waiting, log, &[]).choice
+    }
+
+    fn held(issues: &[Issue], max_waiting: u32) -> Option<ReviewHold> {
+        let next = next_of(&["M1"], issues, max_waiting, &LastSteps::new(), &[]);
+        assert!(next.holds.is_empty() || next.choice == Choice::Idle);
+        next.holds.first().map(|(_, hold)| *hold)
+    }
+
+    fn on(number: u64, milestone: &str) -> Busy {
+        Busy {
+            number,
+            milestone: Some(milestone.to_owned()),
+            auto_merge: false,
+            merging: false,
+        }
+    }
+
+    fn of(number: u64, milestone: &str) -> Issue {
+        Issue {
+            milestone: Some(milestone.to_owned()),
+            ..issue(number, OWNER)
+        }
+    }
+
+    #[test]
+    fn milestones_share_the_places_and_the_first_one_wins_a_tie() {
+        let issues = [of(1, "M2"), of(2, "M1"), of(3, "M1")];
+        let none = LastSteps::new();
+        let queue = ["M1", "M2"];
+        let pick = |busy: &[Busy]| started(&next_of(&queue, &issues, 0, &none, busy).choice);
+        assert_eq!(pick(&[]), Some(2), "the owner's order");
+        assert_eq!(pick(&[on(2, "M1")]), Some(1), "one place each");
+        assert_eq!(pick(&[on(2, "M1"), on(1, "M2")]), Some(3));
+        assert_eq!(pick(&[on(2, "M1"), on(1, "M2"), on(3, "M1")]), None);
+        // The next milestone is used whenever the first has nothing ready.
+        assert_eq!(
+            started(&next_of(&queue, &issues[..1], 0, &none, &[]).choice),
+            Some(1)
+        );
+        // One that is not queued never starts.
+        assert_eq!(
+            started(&next_of(&["M2"], &issues[1..], 0, &none, &[]).choice),
+            None
+        );
+    }
+
+    #[test]
+    fn an_issue_handed_back_in_any_milestone_comes_before_new_ones() {
+        let issues = [of(1, "M1"), of(2, "M2")];
+        let log = log(&[(2, Step::Implement, Some(Outcome::Stopped))]);
+        let next = next_of(&["M1", "M2"], &issues, 0, &log, &[]);
+        assert_eq!(started(&next.choice), Some(2));
+    }
+
+    #[test]
+    fn a_hold_stops_only_its_own_milestone() {
+        let issues = [
+            waiting_pr_on(1, "feat/one", MAIN),
+            issue(2, OWNER),
+            of(3, "M2"),
+        ];
+        let next = next_of(&["M1", "M2"], &issues, 1, &LastSteps::new(), &[]);
+        assert_eq!(started(&next.choice), Some(3));
+        assert_eq!(next.holds.len(), 1);
+        assert_eq!(next.holds[0].0, "M1");
+    }
+
+    #[test]
+    fn running_issues_count_for_the_review_limit_unless_they_merge_alone() {
+        let issues = [waiting_pr_on(1, "feat/one", MAIN), issue(3, OWNER)];
+        let none = LastSteps::new();
+        let with = |busy| next_of(&["M1"], &issues, 2, &none, &[busy]);
+        let next = with(on(2, "M1"));
+        assert_eq!(next.choice, Choice::Idle, "#2's PR will be the second");
+        assert!(next.holds.is_empty(), "but it does not wait yet");
+        let merges = Busy {
+            auto_merge: true,
+            ..on(2, "M1")
+        };
+        assert_eq!(started(&with(merges).choice), Some(3));
+        assert_eq!(started(&with(on(2, "M2")).choice), Some(3));
+    }
+
+    #[test]
+    fn nothing_stacks_on_a_pr_whose_issue_runs() {
+        let issues = [waiting_pr_on(1, "feat/one", MAIN), blocked_by(2, &[1])];
+        let none = LastSteps::new();
+        let next = |busy: &[Busy]| next_of(&["M1"], &issues, 0, &none, busy).choice;
+        assert_eq!(started(&next(&[])), Some(2));
+        assert_eq!(next(&[on(1, "M1")]), Choice::Idle);
+    }
+
+    #[test]
+    fn an_issue_whose_pr_belongs_to_a_running_issue_too_is_left_alone() {
+        let mut twin = unassigned_pr(2);
+        twin.pull_requests = unassigned_pr(1).pull_requests;
+        let issues = [unassigned_pr(1), twin];
+        let log = log(&[
+            (1, Step::Review, None),
+            (2, Step::Ci, Some(Outcome::Failed)),
+        ]);
+        let next = next_of(&["M1"], &issues, 0, &log, &[on(1, "M1")]);
+        assert_eq!(next.choice, Choice::Idle);
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log, &[on(1, "M1")]);
+        let twin = groups.not_queued.iter().find(|i| i.number == 2).unwrap();
+        assert_eq!(
+            twin.note.as_deref(),
+            Some("the PR of #1, which runs, closes it too")
+        );
+    }
+
+    #[test]
+    fn a_pr_waits_until_every_issue_it_closes_is_through() {
+        let mut approved = waiting_pr_on(1, "feat/x", MAIN);
+        approved.labels = vec![AUTO_MERGE.to_owned()];
+        let mut twin = issue(2, OWNER);
+        twin.pull_requests = approved.pull_requests.clone();
+        let issues = [approved, twin];
+        let pr = &issues[0].pull_requests[0];
+        let decide = |outcome, branch: &str| {
+            let mut log = log(&[(2, Step::Review, outcome)]);
+            log.get_mut(&2).unwrap().branch = Some(branch.to_owned());
+            merge_decision(&issues[0], pr, &issues, OWNER, &[], &log)
+        };
+        assert_eq!(decide(Some(Outcome::Done), "feat/x"), MergeDecision::Merge);
+        assert!(matches!(decide(None, "feat/x"), MergeDecision::Wait(_)));
+        // An earlier run on another branch says nothing about this PR.
+        let failed = Some(Outcome::Failed);
+        assert_eq!(decide(failed, "issue/2"), MergeDecision::Merge);
+    }
+
+    #[test]
+    fn a_blocker_in_another_milestone_can_be_stacked_on() {
+        let mut blocker = waiting_pr_on(1, "feat/one", MAIN);
+        blocker.milestone = Some("M2".to_owned());
+        assert_eq!(
+            pick(&[blocker, blocked_by(2, &[1])]),
+            Some((2, stacked("feat/one")))
+        );
     }
 
     fn started(choice: &Choice) -> Option<u64> {
@@ -925,13 +1248,10 @@ mod tests {
             issue(4, OWNER),
         ];
         let none = LastSteps::new();
-        let hold = choice(&issues, 3, &none);
-        let Choice::Hold(hold) = hold else {
-            panic!("expected a hold, got {hold:?}");
-        };
+        let hold = held(&issues, 3).expect("a hold");
         assert_eq!((hold.waiting, hold.limit), (3, 3));
         assert_eq!(hold.reason(), "3 PRs wait for your review");
-        assert!(matches!(choice(&issues, 1, &none), Choice::Hold(_)));
+        assert!(held(&issues, 1).is_some());
 
         // One below the limit, and with the limit off, the pick goes on.
         assert_eq!(started(&choice(&issues[1..], 3, &none)), Some(4));
@@ -942,7 +1262,7 @@ mod tests {
     fn the_review_limit_holds_stacking_too() {
         let issues = [waiting_pr_on(1, "feat/one", MAIN), blocked_by(2, &[1])];
         let none = LastSteps::new();
-        assert!(matches!(choice(&issues, 1, &none), Choice::Hold(_)));
+        assert!(held(&issues, 1).is_some());
         assert_eq!(started(&choice(&issues, 2, &none)), Some(2));
     }
 
@@ -961,7 +1281,7 @@ mod tests {
         let mut red = waiting_pr_on(4, "feat/four", MAIN);
         red.pull_requests[0].ci = CiStatus::Failure;
         issues.push(red);
-        assert!(matches!(choice(&issues, 1, &none), Choice::Hold(_)));
+        assert!(held(&issues, 1).is_some());
         // One PR that closes two issues is one PR.
         let mut twin = waiting_pr_on(5, "feat/four", MAIN);
         twin.pull_requests = issues[4].pull_requests.clone();
@@ -972,6 +1292,7 @@ mod tests {
     #[test]
     fn without_anything_to_start_there_is_no_hold() {
         let issues = [waiting_pr_on(1, "feat/one", MAIN)];
+        assert_eq!(held(&issues, 1), None);
         assert_eq!(choice(&issues, 1, &LastSteps::new()), Choice::Idle);
     }
 
@@ -1073,8 +1394,9 @@ mod tests {
         let mut approved = waiting_pr_on(1, "feat/x", MAIN);
         approved.labels = vec![AUTO_MERGE.to_owned()];
         let pr = &approved.pull_requests[0];
-        let decide =
-            |step, outcome| merge_decision(&approved, pr, OWNER, &[], &log(&[(1, step, outcome)]));
+        let decide = |step, outcome| {
+            merge_decision(&approved, pr, &[], OWNER, &[], &log(&[(1, step, outcome)]))
+        };
         for (step, outcome) in [
             (Step::Implement, Some(Outcome::Done)),
             (Step::Review, Some(Outcome::Killed)),
@@ -1094,7 +1416,7 @@ mod tests {
         }
         let none = LastSteps::new();
         assert_eq!(
-            merge_decision(&approved, pr, OWNER, &[], &none),
+            merge_decision(&approved, pr, &[], OWNER, &[], &none),
             MergeDecision::Merge
         );
     }
@@ -1193,7 +1515,10 @@ mod tests {
                 "2 unresolved review threads",
             ),
             (
-                approved(|i| i.pull_requests[0].merge_state = MergeState::Dirty),
+                approved(|i| {
+                    i.labels.clear();
+                    i.pull_requests[0].merge_state = MergeState::Dirty;
+                }),
                 "conflicts with its base branch",
             ),
             (
@@ -1208,6 +1533,26 @@ mod tests {
             assert_eq!(numbers(&groups.waiting_for_merge), [1], "{note}");
             assert_eq!(groups.waiting_for_merge[0].note.as_deref(), Some(note));
         }
+    }
+
+    #[test]
+    fn an_approved_pr_in_conflict_waits_for_the_owner_only_after_a_session_tried() {
+        let mut issue = waiting_pr_on(1, "feat/x", MAIN);
+        issue.labels = vec![AUTO_MERGE.to_owned()];
+        issue.pull_requests[0].merge_state = MergeState::Dirty;
+        let issues = [issue];
+        let after = |outcome| {
+            let log = log(&[(1, Step::Ci, Some(outcome))]);
+            super::groups(&issues, "M1", OWNER, &[], &log, &[])
+        };
+        let first = after(Outcome::Done);
+        assert!(first.waiting_for_merge.is_empty());
+        let note = first.not_queued[0].note.as_deref();
+        assert_eq!(
+            note,
+            Some("conflicts with main: a session resolves it next")
+        );
+        assert_eq!(numbers(&after(Outcome::Failed).waiting_for_merge), [1]);
     }
 
     #[test]
@@ -1238,7 +1583,7 @@ mod tests {
     fn a_stopped_pr_is_listed_with_why_it_goes_no_further() {
         let log = log(&[(1, Step::Review, Some(Outcome::Killed))]);
         let issues = [waiting_pr_on(1, "feat/x", MAIN)];
-        let groups = super::groups(&issues, "M1", OWNER, &[], &log);
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log, &[]);
         assert!(groups.waiting_for_merge.is_empty());
         assert_eq!(
             groups.not_queued[0].note.as_deref(),
@@ -1250,7 +1595,7 @@ mod tests {
     fn a_handed_back_pr_is_first_in_ready_next() {
         let log = log(&[(5, Step::Ci, Some(Outcome::Failed))]);
         let issues = [issue(1, OWNER), unassigned_pr(5)];
-        let groups = super::groups(&issues, "M1", OWNER, &[], &log);
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log, &[]);
         assert_eq!(numbers(&groups.ready_next), [5, 1]);
         assert_eq!(
             groups.ready_next[0].note.as_deref(),
@@ -1349,7 +1694,7 @@ mod tests {
         closed.assignees = vec![OWNER.to_owned()];
         closed.pull_requests[0].state = PrState::Closed;
         let pr = closed.pull_requests[0].number;
-        let groups = super::groups(&[closed], "M1", OWNER, &[], &LastSteps::new());
+        let groups = super::groups(&[closed], "M1", OWNER, &[], &LastSteps::new(), &[]);
         assert_eq!(
             groups.not_queued[0].note,
             Some(format!("PR #{pr} was closed without a merge"))
@@ -1371,7 +1716,7 @@ mod tests {
         // #1 has a PR from an earlier run, #2 one the driver never worked on; #5 is ready.
         let issues = [assigned(1), assigned(2), asking, theirs, issue(5, OWNER)];
         let log = log(&[(1, Step::Ci, Some(Outcome::Done))]);
-        let groups = super::groups(&issues, "M1", OWNER, &[], &log);
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log, &[]);
         assert_eq!(groups.open, [1, 2, 3, 4, 5]);
         assert_eq!(groups.hand_back, [1, 3]);
     }

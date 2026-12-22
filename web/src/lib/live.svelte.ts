@@ -1,22 +1,38 @@
+import { numbers, sentence } from './format';
+import { lists, openBlockers, startsWhen } from './issues';
 import type { DashboardState } from './types/DashboardState';
 import type { DismissRequest } from './types/DismissRequest';
 import type { IssueRef } from './types/IssueRef';
 import type { MilestoneInfo } from './types/MilestoneInfo';
+import type { MoveRequest } from './types/MoveRequest';
 import type { NeedsYouKind } from './types/NeedsYouKind';
+import type { ParallelRequest } from './types/ParallelRequest';
 import type { ProjectInfo } from './types/ProjectInfo';
+import type { QueueRequest } from './types/QueueRequest';
+import type { ReplyRequest } from './types/ReplyRequest';
 import type { StartRequest } from './types/StartRequest';
 import type { StopRequest } from './types/StopRequest';
 
 /** A question the owner has to confirm before a command goes out. */
 export interface Question {
   title: string;
-  text: string;
+  /** Asked again while the question shows, so it fits the newest state. */
+  text: () => string;
   yes: string;
   danger?: boolean;
   /** What to say when the question no longer makes sense, else null. */
   moot?: () => string | null;
   run: () => void;
 }
+
+type Body =
+  | DismissRequest
+  | MoveRequest
+  | ParallelRequest
+  | QueueRequest
+  | ReplyRequest
+  | StartRequest
+  | StopRequest;
 
 export interface Notice {
   text: string;
@@ -41,9 +57,20 @@ class Live {
   now = $state(Date.now() / 1000);
   notice = $state.raw<Notice | null>(null);
   question = $state.raw<Question | null>(null);
+  /** The issue whose PR the owner sends back: the dialog for it is open. */
+  sendingBack = $state.raw<IssueRef | null>(null);
   /** The commands under way, by path, so their buttons wait. */
   busy = $state<Record<string, boolean>>({});
+  /** Why the last message or hand-back did not go out, by issue, for the box that shows it. */
+  replyErrors = $state<Record<number, string>>({});
+  /** The owner's pick of how many issues run at once, until a state has it. */
+  picked = $state<number | null>(null);
+  #picking = false;
+  /** How many boxes on the page write to an issue. */
+  #boxes = new Map<number, number>();
 
+  /** Every issue any state had so far. */
+  #seen = new Map<number, IssueRef>();
   #events: EventSource | null = null;
   #retry: ReturnType<typeof setTimeout> | undefined;
   #slow: ReturnType<typeof setTimeout> | undefined;
@@ -96,11 +123,14 @@ class Live {
       heard();
       this.now = Date.now() / 1000;
       const before = this.dash;
-      this.dash = JSON.parse(event.data) as DashboardState;
-      // The picker shows again, or the milestone is newer than its list.
-      if (before && (before.run_state !== this.dash.run_state || before.milestone !== this.dash.milestone)) {
-        this.loadMilestones();
-      }
+      const dash = JSON.parse(event.data) as DashboardState;
+      this.#remember(dash);
+      this.dash = dash;
+      // From the last answer on, every state knows the pick.
+      if (!this.#picking) this.picked = null;
+      // A milestone in the queue may be newer than the list of them.
+      const queue = (state: DashboardState) => state.milestones.map((milestone) => milestone.title).join('\n');
+      if (before && queue(before) !== queue(dash)) this.loadMilestones();
     };
     events.onerror = () => {
       clearTimeout(this.#slow);
@@ -112,6 +142,23 @@ class Live {
       }
     };
   }
+
+  #remember(dash: DashboardState) {
+    const issues = [...dash.needs_you, ...dash.running].map((item) => item.issue);
+    for (const milestone of dash.milestones) {
+      issues.push(
+        ...milestone.ready_next,
+        ...milestone.waiting_for_merge,
+        ...milestone.blocked,
+        ...milestone.not_queued,
+        ...milestone.done,
+      );
+    }
+    for (const issue of issues) this.#seen.set(issue.number, issue);
+  }
+
+  /** The issue as the last state that had it showed it. */
+  seen = (issue: number): IssueRef | undefined => this.#seen.get(issue);
 
   async #loadProject() {
     try {
@@ -138,9 +185,9 @@ class Live {
     }
   }
 
-  start(milestone: string) {
-    const body: StartRequest = { milestone };
-    return this.#post('/api/start', body);
+  /** Goes on with the queue, with this milestone added to it first when there is one. */
+  start(milestone: string | null = null) {
+    return this.#post('/api/start', { milestone } satisfies StartRequest);
   }
 
   pause() {
@@ -152,60 +199,182 @@ class Live {
     return this.#post('/api/refresh');
   }
 
-  askStop() {
-    const running = this.dash?.running;
-    if (!running) {
+  /** The arrow keys pick faster than the daemon answers: the last pick is the one that counts. */
+  async setParallel(issues: number) {
+    this.picked = issues;
+    if (this.#picking) return;
+    this.#picking = true;
+    let sent = issues;
+    let done = await this.#post('/api/parallel', { issues: sent } satisfies ParallelRequest);
+    while (this.picked !== sent) {
+      sent = this.picked;
+      done = await this.#post('/api/parallel', { issues: sent } satisfies ParallelRequest);
+    }
+    this.#picking = false;
+    if (!done) this.picked = null;
+  }
+
+  add(milestone: string) {
+    return this.#post('/api/queue/add', { milestone } satisfies QueueRequest);
+  }
+
+  move(milestone: string, to: number) {
+    return this.#post('/api/queue/move', { milestone, to } satisfies MoveRequest);
+  }
+
+  /** Takes a milestone off the queue; `removed` runs once it is off. */
+  remove(milestone: string, running: number[], removed: () => void) {
+    const run = async () => {
+      if (!(await this.#post('/api/queue/remove', { milestone } satisfies QueueRequest))) return;
+      this.say(`${milestone} is off the list. You can add it again at any time.`);
+      removed();
+    };
+    if (running.length === 0) {
+      run();
+      return;
+    }
+    const one = running.length === 1;
+    this.question = {
+      title: `Remove ${milestone}?`,
+      text: () =>
+        `${numbers(running)} ${one ? 'runs' : 'run'} now and ${one ? 'finishes' : 'finish'} first. ` +
+        'No other issue of this milestone starts after that.',
+      yes: 'Remove',
+      run,
+    };
+  }
+
+  askStopAll() {
+    if (this.dash?.running.length === 0) {
       this.#post('/api/stop');
       return;
     }
-    const number = running.issue.number;
+    const active = () => this.dash?.run_state === 'running' || this.dash?.run_state === 'pausing';
     this.question = {
-      title: `Stop #${number} now?`,
-      text:
-        'Its session ends at once and the issue moves to Needs you. The work so far stays in its ' +
-        'worktree, so you can continue it later. To let it finish first, use Pause.',
-      yes: 'Stop now',
+      title: 'Stop everything now?',
+      text: () =>
+        'Every running session ends at once and its issue moves to Needs you. The work so far stays ' +
+        'in the worktrees, so you can continue it later. To let the issues finish first, use Pause.',
+      yes: 'Stop everything',
       danger: true,
-      moot: () => (this.dash?.running?.issue.number === number ? null : `#${number} no longer runs.`),
-      run: () => this.#post('/api/stop', { issue: number } satisfies StopRequest),
+      // Between two issues nothing runs for a moment, and the next one starts.
+      moot: () => (active() ? null : 'The pipeline does not run any more.'),
+      run: () => this.#post('/api/stop'),
+    };
+  }
+
+  askStop(issue: number) {
+    const runs = () => this.dash?.running.some((running) => running.issue.number === issue);
+    const then = () => {
+      const others = (this.dash?.running.length ?? 0) > 1;
+      if (this.dash?.run_state === 'pausing') {
+        return others ? 'The other issues finish, then the pipeline pauses.' : 'Nothing else runs, so the pipeline pauses.';
+      }
+      return others ? 'The other issues go on.' : 'The pipeline stays on and takes the next issue that is ready.';
+    };
+    this.question = {
+      title: `Stop #${issue}?`,
+      text: () =>
+        'Its session ends at once and the issue moves to Needs you, where you can write to it and ' +
+        `continue it. The work so far stays in its worktree. ${then()}`,
+      yes: `Stop #${issue}`,
+      danger: true,
+      moot: () => (runs() ? null : `#${issue} no longer runs.`),
+      run: () => this.#post('/api/stop', { issue } satisfies StopRequest),
     };
   }
 
   /** Whether the driver takes the issue when the owner hands it back. */
   canHandBack(issue: number): boolean {
     const dash = this.dash;
-    if (!dash || dash.running?.issue.number === issue) return false;
-    return dash.hand_back.includes(issue) || dash.ready_next.some((next) => next.number === issue);
+    if (!dash || dash.running.some((running) => running.issue.number === issue)) return false;
+    return dash.milestones.some(
+      (milestone) =>
+        milestone.hand_back.includes(issue) || milestone.ready_next.some((next) => next.number === issue),
+    );
   }
 
-  /** Whether the issue belongs to a milestone that is not launched now. */
-  isElsewhere(issue: number): boolean {
-    const dash = this.dash;
-    if (!dash || dash.synced_at === null) return false;
-    return !dash.open_issues.includes(issue) && !dash.done.some((done) => done.number === issue);
+  isQueued(milestone: string | null): boolean {
+    return this.dash?.milestones.some((queued) => queued.title === milestone) ?? false;
   }
 
-  async handBack(issue: number) {
-    if (await this.#post(`/api/issues/${issue}/hand-back`)) {
-      const waits = this.dash?.run_state !== 'running';
-      this.say(`#${issue} is back in the queue.${waits ? ' It goes on once the pipeline runs.' : ''}`);
+  /** Whether the issue is in no milestone of the queue. One that was not read yet may have it. */
+  isElsewhere(issue: IssueRef): boolean {
+    const queue = this.dash?.milestones ?? [];
+    return !queue.some(
+      (milestone) =>
+        lists(milestone, issue.number) ||
+        (milestone.synced_at === null && (issue.milestone === null || issue.milestone === milestone.title)),
+    );
+  }
+
+  /** Why the driver does not take the issue back now, when it does not. */
+  whyNot(issue: IssueRef): string | null {
+    const { number } = issue;
+    if (!this.dash || this.canHandBack(number)) return null;
+    if (this.dash.running.some((running) => running.issue.number === number)) return `#${number} runs now.`;
+    if (this.isElsewhere(issue)) {
+      if (this.isQueued(issue.milestone)) {
+        return `#${number} is no longer in ${issue.milestone}. Put it back on GitHub to go on with it.`;
+      }
+      return issue.milestone === null
+        ? 'Its milestone is not in the list. Add it to go on with this issue.'
+        : `${issue.milestone} is not in the list. Add it to go on with this issue.`;
     }
+    const milestone = this.dash.milestones.find((other) => lists(other, number));
+    if (!milestone) return 'This works once the milestone is read from GitHub.';
+    if (!milestone.open_issues.includes(number)) return `#${number} is closed.`;
+    const groups = [milestone.waiting_for_merge, milestone.blocked, milestone.not_queued];
+    const note = groups.flat().find((other) => other.number === number)?.note;
+    return note
+      ? `afterhours cannot go on with #${number} yet: ${note}. Change that on GitHub, then refresh.`
+      : `afterhours cannot go on with #${number} yet. Check its labels, assignee and PR on GitHub, then refresh.`;
   }
 
-  askSendBack(issue: IssueRef) {
-    this.question = {
-      title: `Send PR #${issue.pr?.number} back?`,
-      text:
-        'A new review session takes up your comments on the PR, pushes fixes and waits for CI. ' +
-        'Write the comments on GitHub first.',
-      yes: 'Send back',
-      run: () => this.handBack(issue.number),
+  /** Whether a message to the issue or its hand-back is under way. */
+  isSending(issue: number): boolean {
+    return Boolean(this.busy[`/api/issues/${issue}/reply`] || this.busy[`/api/issues/${issue}/hand-back`]);
+  }
+
+  /** A box that writes to the issue shows, until the returned function is called. */
+  openBox(issue: number): () => void {
+    const count = (by: number) => {
+      const boxes = (this.#boxes.get(issue) ?? 0) + by;
+      this.#boxes.set(issue, boxes);
+      return boxes;
+    };
+    count(1);
+    return () => {
+      if (count(-1) === 0) delete this.replyErrors[issue];
     };
   }
 
+  /**
+   * Gives the issue back to its session, with the owner's words when there are any. Answers
+   * whether it worked; why it did not shows in the issue's box, or as a notice without one.
+   */
+  async reply(issue: number, text: string): Promise<boolean> {
+    if (this.isSending(issue)) return false;
+    delete this.replyErrors[issue];
+    const words = text.trim();
+    const blockers = this.dash && openBlockers(this.dash, issue);
+    const error = words
+      ? await this.#send(`/api/issues/${issue}/reply`, { text: words } satisfies ReplyRequest)
+      : await this.#send(`/api/issues/${issue}/hand-back`);
+    if (error !== null) {
+      if (this.#boxes.get(issue)) this.replyErrors[issue] = error;
+      else this.say(`${words ? `Your text did not reach #${issue}` : `#${issue} was not handed back`}: ${error}`, true);
+      return false;
+    }
+    if (this.dash) {
+      const when = blockers ? `once ${blockers} is closed` : startsWhen(this.dash, true);
+      this.say(`${words ? `Sent to #${issue}.` : `#${issue} is back in line.`} It goes on ${when}.`);
+    }
+    return true;
+  }
+
   dismiss(issue: number, kind: NeedsYouKind) {
-    const body: DismissRequest = { kind };
-    return this.#post(`/api/issues/${issue}/dismiss`, body);
+    return this.#post(`/api/issues/${issue}/dismiss`, { kind } satisfies DismissRequest);
   }
 
   say(text: string, error = false) {
@@ -215,32 +384,35 @@ class Live {
     if (!error) this.#noticeTimer = setTimeout(() => (this.notice = null), NOTICE_MS);
   }
 
-  /** Sends a command; the state it leads to arrives through the event stream. */
-  async #post(path: string, body?: StartRequest | StopRequest | DismissRequest): Promise<boolean> {
+  /** Sends a command and says why when it fails. */
+  async #post(path: string, body?: Body): Promise<boolean> {
     if (this.busy[path]) return false;
-    this.busy[path] = true;
     this.notice = null;
+    const error = await this.#send(path, body);
+    if (error !== null) this.say(error, true);
+    return error === null;
+  }
+
+  /**
+   * Sends a command; the state it leads to arrives through the event stream. Answers why it
+   * failed, or null.
+   */
+  async #send(path: string, body?: Body): Promise<string | null> {
+    this.busy[path] = true;
     try {
       const response = await fetch(path, {
         method: 'POST',
         headers: body ? { 'content-type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
       });
-      if (response.ok) return true;
-      const reason = await response.text();
-      this.say(sentence(reason || `The daemon answered ${response.status}.`), true);
+      if (response.ok) return null;
+      return sentence((await response.text()) || `The daemon answered ${response.status}.`);
     } catch {
-      this.say('Cannot reach the daemon. Is afterhours running on the PC?', true);
+      return 'Cannot reach the daemon. Is afterhours running on the PC?';
     } finally {
       this.busy[path] = false;
     }
-    return false;
   }
-}
-
-function sentence(text: string): string {
-  const upper = text.charAt(0).toUpperCase() + text.slice(1);
-  return /[.!?]$/.test(upper) ? upper : `${upper}.`;
 }
 
 export const live = new Live();

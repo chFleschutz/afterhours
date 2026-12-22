@@ -3,7 +3,7 @@ name: review
 description: Review a PR with /code-review, post the blocking findings as review threads and the rest in one summary comment, fix what can be fixed in new commits and resolve those threads. Use with a PR number in the PR's worktree.
 argument-hint: <pr-number>
 disable-model-invocation: true
-allowed-tools: Bash(gh pr view *), Bash(gh pr diff *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh issue view *), Bash(gh issue create *), Bash(gh issue list *), Bash(gh repo view *), Bash(gh api *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge --ff-only *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent, Skill
+allowed-tools: Bash(gh pr view *), Bash(gh pr diff *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh issue view *), Bash(gh issue create *), Bash(gh issue list *), Bash(gh repo view *), Bash(gh api *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent, Skill
 ---
 
 Review the PR that `$ARGUMENTS` names first (a number or URL), fix what you can, and leave the rest
@@ -40,6 +40,11 @@ the first edit and follow them.
   spec the review checks the PR against.
 - `git fetch origin` and make sure the local branch matches `origin/<headRefName>`; when it is
   behind, `git merge --ff-only origin/<headRefName>`.
+- When the PR conflicts with its base branch (`gh pr view <pr> --json mergeable` says
+  `CONFLICTING`), resolve that before you review: `git merge origin/<baseRefName>`, keep the purpose
+  of both sides (`git log origin/<baseRefName> --oneline -- <file>` shows what the other one
+  wanted), run the project's checks, commit the merge and push. When both cannot be true,
+  `git merge --abort` and post it as a new unresolved review thread (section 2) with the options.
 - **The owner's requests come first.** Read the PR's comments, reviews and threads
   (`gh pr view <pr> --json comments,reviews,commits` and the threads query in section 2). A request
   is anything the issue's author asks for there without the `<!-- afterhours -->` mark, however old

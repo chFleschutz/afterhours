@@ -9,10 +9,12 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::github::Issue;
 use crate::runner::{self, CommandEnd, KillSignal};
@@ -141,6 +143,9 @@ pub struct GitWorkspace {
     pub timeout: Duration,
     /// Where setup logs go: `<logs>/<issue>/setup.log`.
     pub logs: PathBuf,
+    /// One `git` command that changes the checkout at a time: issues that start together
+    /// would find each other's lock files. Setups run side by side.
+    pub changing: Arc<Mutex<()>>,
 }
 
 impl GitWorkspace {
@@ -247,6 +252,7 @@ impl Workspace for GitWorkspace {
                 _ => Ok(Prepared::Ready(path)),
             };
         }
+        let changing = self.changing.lock().await;
         self.git(&["fetch", "origin"]).await?;
         // A worktree folder deleted by hand leaves its registration behind, which would
         // refuse the new one.
@@ -268,6 +274,7 @@ impl Workspace for GitWorkspace {
             ])
             .await?;
         }
+        drop(changing);
         match &self.setup {
             Some(setup) if !setup.trim().is_empty() => {
                 self.set_up(setup, issue, &path, &unfinished, kill).await
@@ -286,6 +293,7 @@ impl Workspace for GitWorkspace {
                 "the worktree has uncommitted changes".to_owned(),
             ));
         }
+        let _changing = self.changing.lock().await;
         let head = git_in(&path, &["rev-parse", "HEAD"]).await?;
         if head != merged_head {
             // The merged head may be newer (an update-branch on GitHub): fetch it, then the
@@ -539,6 +547,7 @@ mod tests {
             git_bash: PathBuf::from(crate::config::DEFAULT_GIT_BASH),
             timeout: Duration::from_secs(120),
             logs: logs.to_owned(),
+            changing: Arc::default(),
         }
     }
 

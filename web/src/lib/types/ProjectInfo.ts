@@ -11,4 +11,8 @@ repo: string,
 /**
  * The daemon's version.
  */
-version: string, };
+version: string, 
+/**
+ * The most issues that can run at once.
+ */
+max_parallel: number, };

@@ -6,11 +6,15 @@
 //! |--------------------|---------------------------------------------------------|
 //! | `GET /api/state`   | The current [`DashboardState`] as JSON                  |
 //! | `GET /api/events`  | Server-Sent Events: the full state on every change, and a `ping` event every 15 seconds |
-//! | `POST /api/start`  | Launches on a milestone ([`StartRequest`] body)         |
-//! | `POST /api/pause`  | Lets the current issue finish, then waits               |
-//! | `POST /api/stop`   | Kills the running session now; with a [`StopRequest`] body only when that issue still runs |
-//! | `POST /api/refresh` | Reads the milestone from GitHub now                    |
+//! | `POST /api/start`  | Runs the pipeline on its queue ([`StartRequest`] body), with the named milestone queued first when it is not yet |
+//! | `POST /api/pause`  | Lets the running issues finish, then waits              |
+//! | `POST /api/stop`   | Kills every running session now; with a [`StopRequest`] body only that issue's, and the others go on |
+//! | `POST /api/queue/add`, `/remove` | Puts a milestone at the end of the queue or takes it off ([`QueueRequest`] body) |
+//! | `POST /api/queue/move` | Puts a queued milestone at another place ([`MoveRequest`] body) |
+//! | `POST /api/parallel` | How many issues run at once ([`ParallelRequest`] body) |
+//! | `POST /api/refresh` | Reads the queued milestones from GitHub now            |
 //! | `POST /api/issues/{issue}/hand-back` | Gives an issue back to the driver: unassigns the owner and removes `needs-design` |
+//! | `POST /api/issues/{issue}/reply` | The same with the owner's message for the issue's session, which also goes on GitHub as their comment ([`ReplyRequest`] body) |
 //! | `POST /api/issues/{issue}/dismiss` | Takes an item off "needs you" ([`DismissRequest`] body) |
 //! | `GET /api/milestones` | The repository's open milestones ([`MilestoneInfo`])  |
 //! | `GET /api/project` | The repository and the daemon's version ([`ProjectInfo`]) |
@@ -47,8 +51,8 @@ use tokio_stream::{
 };
 
 use crate::model::{
-    DashboardState, DismissRequest, MilestoneInfo, ProjectInfo, StartRequest, StepEntry,
-    StepOutcome, StopRequest,
+    DashboardState, DismissRequest, MAX_PARALLEL, MilestoneInfo, MoveRequest, ParallelRequest,
+    ProjectInfo, QueueRequest, ReplyRequest, StartRequest, StepEntry, StepOutcome, StopRequest,
 };
 use crate::pipeline::{self, Command, CommandError, Handle};
 use crate::store::{Outcome, StepRecord};
@@ -82,6 +86,7 @@ pub fn router(
     let project = ProjectInfo {
         repo: repo.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        max_parallel: MAX_PARALLEL,
     };
     Router::new()
         .route("/api/state", get(state))
@@ -89,8 +94,13 @@ pub fn router(
         .route("/api/start", post(start))
         .route("/api/pause", post(pause))
         .route("/api/stop", post(stop))
+        .route("/api/queue/add", post(queue_add))
+        .route("/api/queue/remove", post(queue_remove))
+        .route("/api/queue/move", post(queue_move))
+        .route("/api/parallel", post(parallel))
         .route("/api/refresh", post(refresh))
         .route("/api/issues/{issue}/hand-back", post(hand_back))
+        .route("/api/issues/{issue}/reply", post(reply))
         .route("/api/issues/{issue}/dismiss", post(dismiss))
         .route("/api/milestones", get(milestones))
         .with_state(driver.clone())
@@ -209,6 +219,14 @@ async fn refresh(State(driver): State<Handle>) -> StatusCode {
 
 async fn hand_back(State(driver): State<Handle>, Path(issue): Path<u64>) -> Response {
     answer(driver.hand_back(issue).await)
+}
+
+async fn reply(
+    State(driver): State<Handle>,
+    Path(issue): Path<u64>,
+    Json(request): Json<ReplyRequest>,
+) -> Response {
+    answer(driver.reply(issue, &request.text).await)
 }
 
 async fn dismiss(
@@ -336,20 +354,75 @@ async fn events(
     Sse::new(states.merge(pings))
 }
 
-/// Starts on the milestone as GitHub spells it. One the repository does not have is refused;
-/// when GitHub cannot be asked, the name is taken as given.
 async fn start(State(driver): State<Handle>, Json(request): Json<StartRequest>) -> Response {
-    let milestone = match driver.milestones().await {
-        Ok(open) => match find_milestone(&open, &request.milestone) {
-            Ok(title) => title,
+    let milestone = match request.milestone {
+        Some(wanted) => match spelled(&driver, wanted).await {
+            Ok(title) => Some(title),
             Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
         },
-        Err(error) => {
-            tracing::warn!("cannot check the milestone: {error:#}");
-            request.milestone
-        }
+        None => None,
     };
     answer(driver.send(Command::Start { milestone }).await)
+}
+
+async fn queue_add(State(driver): State<Handle>, Json(request): Json<QueueRequest>) -> Response {
+    match spelled(&driver, request.milestone).await {
+        Ok(milestone) => answer(driver.send(Command::Queue { milestone }).await),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
+async fn queue_remove(
+    State(driver): State<Handle>,
+    Json(QueueRequest { milestone }): Json<QueueRequest>,
+) -> Response {
+    let milestone = queued(&driver, milestone);
+    answer(driver.send(Command::Unqueue { milestone }).await)
+}
+
+async fn queue_move(
+    State(driver): State<Handle>,
+    Json(MoveRequest { milestone, to }): Json<MoveRequest>,
+) -> Response {
+    let command = Command::Move {
+        milestone: queued(&driver, milestone),
+        to: to as usize,
+    };
+    answer(driver.send(command).await)
+}
+
+async fn parallel(
+    State(driver): State<Handle>,
+    Json(ParallelRequest { issues }): Json<ParallelRequest>,
+) -> Response {
+    answer(driver.send(Command::SetParallel { issues }).await)
+}
+
+/// The queued milestone `wanted` names, whatever its case; one that is not queued as given.
+fn queued(driver: &Handle, wanted: String) -> String {
+    let queue = driver.state().queue();
+    let same = |title: &&String| title.to_lowercase() == wanted.trim().to_lowercase();
+    match queue.iter().find(|title| **title == wanted) {
+        Some(exact) => exact.clone(),
+        None => queue.iter().find(same).cloned().unwrap_or(wanted),
+    }
+}
+
+/// The milestone as GitHub spells it. One the repository does not have is refused with what
+/// to tell the owner; when GitHub cannot be asked, the name is taken as given. A queued one
+/// needs no asking: it may be closed by now.
+async fn spelled(driver: &Handle, wanted: String) -> Result<String, String> {
+    let wanted = queued(driver, wanted);
+    if driver.state().milestone(&wanted).is_some() {
+        return Ok(wanted);
+    }
+    match driver.milestones().await {
+        Ok(open) => find_milestone(&open, &wanted),
+        Err(error) => {
+            tracing::warn!("cannot check the milestone: {error:#}");
+            Ok(wanted)
+        }
+    }
 }
 
 /// The open milestone `wanted` names, whatever its case, or what to tell the owner.
@@ -619,7 +692,7 @@ mod tests {
 
         let state = get_state(app).await;
         assert_eq!(state.run_state, RunState::Running);
-        assert_eq!(state.milestone.as_deref(), Some("M1"));
+        assert_eq!(state.queue(), ["M1"]);
     }
 
     #[tokio::test]
@@ -654,7 +727,36 @@ mod tests {
 
         let found = post_with(app.clone(), "/api/start", &[], r#"{"milestone":" m1 "}"#).await;
         assert_eq!(found.status(), StatusCode::NO_CONTENT);
-        assert_eq!(get_state(app).await.milestone.as_deref(), Some("M1"));
+        assert_eq!(get_state(app).await.queue(), ["M1"]);
+    }
+
+    #[tokio::test]
+    async fn the_queue_and_the_issues_at_once_change_over_the_api() {
+        let app = app();
+        let post = |path: &'static str, body: &'static str| {
+            let app = app.clone();
+            async move { post_with(app, path, &[], body).await.status() }
+        };
+        let ok = StatusCode::NO_CONTENT;
+        let no = StatusCode::CONFLICT;
+        assert_eq!(post("/api/queue/add", r#"{"milestone":"m1"}"#).await, ok);
+        assert_eq!(post("/api/queue/add", r#"{"milestone":"M1"}"#).await, no);
+        assert_eq!(post("/api/queue/add", r#"{"milestone":"M9"}"#).await, no);
+        assert_eq!(
+            post("/api/queue/move", r#"{"milestone":"M1","to":3}"#).await,
+            ok
+        );
+        assert_eq!(post("/api/parallel", r#"{"issues":2}"#).await, ok);
+        assert_eq!(post("/api/parallel", r#"{"issues":99}"#).await, no);
+        assert_eq!(post("/api/issues/7/reply", r#"{"text":" "}"#).await, no);
+        let state = get_state(app.clone()).await;
+        assert_eq!((state.queue(), state.parallel), (vec!["M1".to_owned()], 2));
+        assert_eq!(state.run_state, RunState::Idle, "nothing started yet");
+
+        assert_eq!(post("/api/start", r#"{"milestone":null}"#).await, ok);
+        assert_eq!(get_state(app.clone()).await.run_state, RunState::Running);
+        assert_eq!(post("/api/queue/remove", r#"{"milestone":"m1"}"#).await, ok);
+        assert_eq!(get_state(app.clone()).await.run_state, RunState::Idle);
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! afterhours: a local driver that takes one milestone's GitHub issues to merged or
-//! ready-for-review PRs, one at a time, and the API and dashboard it serves.
+//! afterhours: a local driver that takes the issues of queued GitHub milestones to merged or
+//! ready-for-review PRs, a few at once, and the API and dashboard it serves.
 //!
 //! The module map and conventions are in `CLAUDE.md`; the behaviour is specified in the
 //! design doc linked from there.

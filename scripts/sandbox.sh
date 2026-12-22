@@ -4,8 +4,8 @@
 #
 #   scripts/sandbox.sh create [owner/name] [checkout]
 #       Creates the private repository (default <gh login>/afterhours-sandbox), pushes a tiny
-#       Python project with CI, creates the pipeline's labels and milestone "trial-1" with
-#       four issues, and writes a config of its own to <checkout>.trial/config.toml, with its
+#       Python project with CI, creates the pipeline's labels, milestone "trial-1" with four
+#       issues and "trial-2" with two, and writes a config of its own to <checkout>.trial/config.toml, with its
 #       data directory next to it and port 7401, so the sandbox daemon can run next to the usual
 #       one. It is not in %LOCALAPPDATA%, because what a program from the Microsoft Store or the
 #       Claude app writes there, only that program sees.
@@ -13,6 +13,9 @@
 #       Creates the four issues again in an existing sandbox's milestone, for another trial.
 #       Close the earlier trial's PRs and issues, delete their branches and worktrees (the new
 #       issues name the same branches) and run `reset` first.
+#   scripts/sandbox.sh issues-2 [owner/name]
+#       The same for the two issues of the second milestone, which it creates when missing.
+#       MILESTONE_2=<title> names another one.
 #   scripts/sandbox.sh reset [checkout]
 #       Pushes a commit to the sandbox's main that brings the code back to where a trial starts,
 #       without what the earlier trial merged. The README stays.
@@ -25,19 +28,25 @@
 #       review: the driver must update the branch and wait for CI again before it merges, although
 #       GitHub itself would allow the merge.
 #
-# The milestone's issues and the ending each one should reach:
+# The first milestone's issues and the ending each one should reach:
 #   1  Add `top_words`        auto-merge         merged by the driver
 #   2  Publish version 0.2.0  hazardous run      stopped with a question (needs-design)
 #   3  Add a `--top` option   blocked by 1       waiting for the owner's merge
 #   4  Count the lines        after the others   waiting for the owner's merge; with
 #                                                `max_waiting_prs = 1` in the config it starts only
 #                                                once issue 3's PR is merged or closed
+# The second milestone, to queue behind the first or to run beside it:
+#   5  Add `longest_word`     auto-merge         merged by the driver
+#   6  Add `unique_words`     auto-merge         merged too; both add code at the same place, so
+#                                                run at once the later one conflicts, and a session
+#                                                resolves that before the merge
 #
 # Then: afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml serve
 #       afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml start trial-1
 set -euo pipefail
 
 MILESTONE="trial-1"
+MILESTONE_2="${MILESTONE_2:-trial-2}"
 
 default_repo() { echo "$(gh api user --jq .login)/afterhours-sandbox"; }
 default_checkout() { echo "C:/Workspace/repos/afterhours-sandbox"; }
@@ -261,6 +270,45 @@ Branch `feat/line-count` · size S
 EOF
 }
 
+issue_longest_word() {
+  cat <<'EOF'
+Branch `feat/longest-word` · size S
+
+**Problem:** textkit cannot say what the longest word of a text is.
+
+**Content:**
+- `longest_word(text: str) -> str` at the end of `textkit/words.py`: the longest word of `text`, the first one among equals.
+- A test at the end of `tests/test_words.py`.
+
+**Decisions:**
+- A text without words returns an empty string.
+
+**Out of scope:** the command line.
+
+**Done when:** `longest_word("a bcd efg") == "bcd"` and the tests pass.
+
+**Verification:** defaults
+EOF
+}
+
+issue_unique_words() {
+  cat <<'EOF'
+Branch `feat/unique-words` · size S
+
+**Problem:** textkit cannot say how many different words a text has.
+
+**Content:**
+- `unique_words(text: str) -> int` at the end of `textkit/words.py`: how many different words `text` has.
+- A test at the end of `tests/test_words.py`.
+
+**Out of scope:** the command line.
+
+**Done when:** `unique_words("a b A") == 2` and the tests pass.
+
+**Verification:** defaults
+EOF
+}
+
 create() {
   local repo="${1:-$(default_repo)}" checkout="${2:-$(default_checkout)}"
   [ -e "$checkout" ] && { echo "$checkout exists already" >&2; exit 1; }
@@ -288,6 +336,22 @@ create() {
   gh api "repos/$repo/milestones" -f title="$MILESTONE" \
     -f description="afterhours trial: one merge, one question, one PR waiting for the owner" >/dev/null
   create_issues "$repo"
+  create_second_issues "$repo"
+}
+
+# The second milestone's two issues, which change the same place in the same files.
+create_second_issues() {
+  local repo="$1" body five six
+  gh api "repos/$repo/milestones" --paginate --jq '.[].title' | tr -d '\r' | grep -xF "$MILESTONE_2" >/dev/null \
+    || gh api "repos/$repo/milestones" -f title="$MILESTONE_2" \
+      -f description="afterhours trial: two issues that run at once and conflict" >/dev/null
+  body="$(mktemp)"
+  issue_longest_word > "$body"
+  five=$(gh issue create -R "$repo" -m "$MILESTONE_2" -l auto-merge -t "Add \`longest_word\`" -F "$body")
+  issue_unique_words > "$body"
+  six=$(gh issue create -R "$repo" -m "$MILESTONE_2" -l auto-merge -t "Add \`unique_words\`" -F "$body")
+  rm -f "$body"
+  echo "Created $five and $six in milestone $MILESTONE_2."
 }
 
 # The milestone's four issues, issue 3 blocked by issue 1.
@@ -372,6 +436,7 @@ push_main() {
 case "${1:-}" in
   create) shift; create "$@" ;;
   issues) shift; create_issues "${1:-$(default_repo)}" ;;
+  issues-2) shift; create_second_issues "${1:-$(default_repo)}" ;;
   break-main) shift; break_main "$@" ;;
   push-main) shift; push_main "$@" ;;
   reset) shift; reset_main "$@" ;;

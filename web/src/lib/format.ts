@@ -36,3 +36,20 @@ export const stepName: Record<Step, string> = {
 export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
 }
+
+/** `#7`, `#7 and #9`, `#7, #9 and #12`. */
+export function numbers(issues: number[]): string {
+  const names = issues.map((issue) => `#${issue}`);
+  const last = names.pop() ?? '';
+  return names.length > 0 ? `${names.join(', ')} and ${last}` : last;
+}
+
+export function capital(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** The daemon's words as a sentence. */
+export function sentence(text: string): string {
+  const upper = capital(text);
+  return /[.!?]$/.test(upper) ? upper : `${upper}.`;
+}

@@ -6,6 +6,10 @@ import type { PrLink } from "./PrLink";
  */
 export type IssueRef = { number: number, title: string, url: string, 
 /**
+ * Title of the issue's milestone.
+ */
+milestone: string | null, 
+/**
  * The PR that matters for the issue's group: the one waiting for the owner, or the
  * merged one.
  */

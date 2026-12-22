@@ -1,4 +1,4 @@
-//! GitHub access: the milestone's issues, "Blocked by" relations, labels, linked PRs and CI
+//! GitHub access: a milestone's issues, "Blocked by" relations, labels, linked PRs and CI
 //! status, and the driver's own writes: the `needs-design` label of its safety net, and
 //! updating and merging the PRs the merge gate lets through.
 //!
@@ -21,7 +21,15 @@ use tokio::process::Command;
 
 use crate::model::MilestoneInfo;
 
-/// One issue of the milestone, with everything the picker and the dashboard groups read.
+/// A comment as [`Github::recent_comments`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentText {
+    /// The author's login; `None` for a deleted account.
+    pub author: Option<String>,
+    pub body: String,
+}
+
+/// One issue of a milestone, with everything the picker and the dashboard groups read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
     pub number: u64,
@@ -166,6 +174,15 @@ pub trait Github: Send + Sync + 'static {
     /// Adds a label to an issue; a label it already has is fine.
     fn add_label(&self, issue: u64, label: &str)
     -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Comments on an issue or a PR as the owner.
+    fn comment(&self, number: u64, text: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// The newest comments on an issue or a PR, oldest first.
+    fn recent_comments(
+        &self,
+        number: u64,
+    ) -> impl Future<Output = anyhow::Result<Vec<CommentText>>> + Send;
 
     /// The names of the repository's labels.
     fn labels(&self) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
@@ -396,6 +413,7 @@ impl GraphqlGithub {
 
 impl Github for GraphqlGithub {
     async fn milestone_issues(&self, milestone: &str) -> anyhow::Result<Vec<Issue>> {
+        let asked = milestone;
         let number = self.milestone_number(milestone).await?;
         let mut issues = Vec::new();
         let mut after: Option<String> = None;
@@ -419,6 +437,9 @@ impl Github for GraphqlGithub {
                 .milestone
                 .ok_or_else(|| anyhow!("milestone {milestone:?} is gone"))?;
             let title = milestone.title;
+            if title != asked {
+                bail!("milestone {asked:?} is now called {title:?}: remove it and add it again");
+            }
             let page = milestone.issues;
             issues.extend(
                 page.nodes
@@ -452,6 +473,7 @@ impl Github for GraphqlGithub {
             .into_iter()
             .map(|node| MilestoneInfo {
                 title: node.title,
+                url: node.url,
                 open_issues: node.open.total_count,
                 closed_issues: node.closed.total_count,
             })
@@ -513,6 +535,26 @@ impl Github for GraphqlGithub {
             .await
             .with_context(|| format!("cannot add the label {label:?} to #{issue}"))?;
         Ok(())
+    }
+
+    async fn comment(&self, number: u64, text: &str) -> anyhow::Result<()> {
+        let url = self.issue_url(number, "comments");
+        self.send(Method::POST, &url, &json!({ "body": text }))
+            .await
+            .with_context(|| format!("cannot comment on #{number}"))?;
+        Ok(())
+    }
+
+    async fn recent_comments(&self, number: u64) -> anyhow::Result<Vec<CommentText>> {
+        let data: RecentCommentsData = self
+            .query(
+                RECENT_COMMENTS_QUERY,
+                json!({ "owner": self.owner, "name": self.name, "number": number }),
+            )
+            .await
+            .with_context(|| format!("cannot read the comments on #{number}"))?;
+        data.comments()
+            .ok_or_else(|| anyhow!("#{number} not found in {}/{}", self.owner, self.name))
     }
 
     async fn labels(&self) -> anyhow::Result<Vec<String>> {
@@ -685,7 +727,7 @@ query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     milestones(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
-        title
+        title url
         open: issues(states: OPEN) { totalCount }
         closed: issues(states: CLOSED) { totalCount }
       }
@@ -706,6 +748,7 @@ struct OpenMilestonesRepository {
 #[derive(Deserialize)]
 struct OpenMilestoneNode {
     title: String,
+    url: String,
     open: Count,
     closed: Count,
 }
@@ -872,6 +915,49 @@ struct Comment {
 struct Comments {
     total_count: u32,
     nodes: Vec<Comment>,
+}
+
+const RECENT_COMMENTS_QUERY: &str = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue { comments(last: 20) { nodes { author { login } body } } }
+      ... on PullRequest { comments(last: 20) { nodes { author { login } body } } }
+    }
+  }
+}";
+
+#[derive(Deserialize)]
+struct RecentCommentsData {
+    repository: Option<RecentCommentsRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentCommentsRepository {
+    issue_or_pull_request: Option<Commented>,
+}
+
+#[derive(Deserialize)]
+struct Commented {
+    comments: Nodes<CommentNode>,
+}
+
+#[derive(Deserialize)]
+struct CommentNode {
+    author: Option<Actor>,
+    body: String,
+}
+
+impl RecentCommentsData {
+    fn comments(self) -> Option<Vec<CommentText>> {
+        let nodes = self.repository?.issue_or_pull_request?.comments.nodes;
+        let text = |node: CommentNode| CommentText {
+            author: node.author.map(|actor| actor.login),
+            body: node.body,
+        };
+        Some(nodes.into_iter().map(text).collect())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1071,8 +1157,14 @@ pub mod fake {
         failing_retargets: Mutex<u32>,
         /// How long a read of a milestone takes.
         read_delay: Mutex<Duration>,
+        reads: Mutex<u32>,
         /// Issues the driver assigned, in order.
         assigned: Mutex<Vec<u64>>,
+        /// `(issue or PR, text)` of each comment, in order.
+        comments: Mutex<Vec<(u64, String)>>,
+        /// Comments that were there or that sessions wrote, by issue or PR.
+        others: Mutex<Vec<(u64, CommentText)>>,
+        comment_error: Mutex<Option<String>>,
     }
 
     /// A PR write the driver made.
@@ -1123,6 +1215,25 @@ pub mod fake {
             self.assigned.lock().unwrap().clone()
         }
 
+        /// The comments written, in order.
+        pub fn comments(&self) -> Vec<(u64, String)> {
+            self.comments.lock().unwrap().clone()
+        }
+
+        /// Puts a comment by `author` on an issue or a PR.
+        pub fn add_comment(&self, number: u64, author: &str, body: &str) {
+            let comment = CommentText {
+                author: Some(author.to_owned()),
+                body: body.to_owned(),
+            };
+            self.others.lock().unwrap().push((number, comment));
+        }
+
+        /// Makes every comment fail with `error`, or work again.
+        pub fn fail_comments(&self, error: Option<&str>) {
+            *self.comment_error.lock().unwrap() = error.map(str::to_owned);
+        }
+
         /// The labels the driver added, in order.
         pub fn labels_added(&self) -> Vec<(u64, String)> {
             self.labels_added.lock().unwrap().clone()
@@ -1148,9 +1259,19 @@ pub mod fake {
             *self.merge_error.lock().unwrap() = Some(error.to_owned());
         }
 
+        /// Merges work again after [`Self::fail_merges`].
+        pub fn allow_merges(&self) {
+            *self.merge_error.lock().unwrap() = None;
+        }
+
         /// Makes the next `count` retargets fail.
         pub fn fail_retargets(&self, count: u32) {
             *self.failing_retargets.lock().unwrap() = count;
+        }
+
+        /// How often a milestone was read.
+        pub fn reads(&self) -> u32 {
+            *self.reads.lock().unwrap()
         }
 
         /// Makes every read of a milestone take `delay`.
@@ -1188,6 +1309,7 @@ pub mod fake {
 
     impl Github for FakeGithub {
         async fn milestone_issues(&self, milestone: &str) -> anyhow::Result<Vec<Issue>> {
+            *self.reads.lock().unwrap() += 1;
             let delay = *self.read_delay.lock().unwrap();
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -1208,6 +1330,7 @@ pub mod fake {
                     let open = issues.iter().filter(|issue| issue.open).count();
                     MilestoneInfo {
                         title: title.clone(),
+                        url: format!("https://github.com/o/r/milestone/{title}"),
                         open_issues: open as u32,
                         closed_issues: (issues.len() - open) as u32,
                     }
@@ -1250,6 +1373,23 @@ pub mod fake {
                 }
             });
             Ok(())
+        }
+
+        async fn comment(&self, number: u64, text: &str) -> anyhow::Result<()> {
+            if let Some(error) = self.comment_error.lock().unwrap().clone() {
+                bail!("{error}");
+            }
+            self.comments
+                .lock()
+                .unwrap()
+                .push((number, text.to_owned()));
+            Ok(())
+        }
+
+        async fn recent_comments(&self, number: u64) -> anyhow::Result<Vec<CommentText>> {
+            let on = |&&(other, _): &&(u64, CommentText)| other == number;
+            let others = self.others.lock().unwrap();
+            Ok(others.iter().filter(on).map(|(_, c)| c.clone()).collect())
         }
 
         async fn labels(&self) -> anyhow::Result<Vec<String>> {
@@ -1486,10 +1626,28 @@ mod tests {
     }
 
     #[test]
+    fn recent_comments_are_read_from_an_issue_or_a_pr() {
+        let read = |json: &str| {
+            let reply: GraphqlReply<RecentCommentsData> = serde_json::from_str(json).unwrap();
+            reply.data.unwrap().comments()
+        };
+        let comments = read(
+            r#"{"data":{"repository":{"issueOrPullRequest":{"comments":{"nodes":[
+                {"author":{"login":"owner"},"body":"a"},{"author":null,"body":"b"}]}}}}}"#,
+        );
+        let expected = [(Some("owner"), "a"), (None, "b")].map(|(author, body)| CommentText {
+            author: author.map(str::to_owned),
+            body: body.to_owned(),
+        });
+        assert_eq!(comments.unwrap(), expected);
+        assert!(read(r#"{"data":{"repository":{"issueOrPullRequest":null}}}"#).is_none());
+    }
+
+    #[test]
     fn open_milestones_are_read_with_their_counts() {
         let reply: GraphqlReply<OpenMilestonesData> = serde_json::from_str(
             r#"{"data":{"repository":{"milestones":{"nodes":[
-                {"title":"trial-1","open":{"totalCount":2},"closed":{"totalCount":1}}]}}}}"#,
+                {"title":"trial-1","url":"https://github.com/o/r/milestone/1","open":{"totalCount":2},"closed":{"totalCount":1}}]}}}}"#,
         )
         .unwrap();
         let node = &reply.data.unwrap().repository.unwrap().milestones.nodes[0];

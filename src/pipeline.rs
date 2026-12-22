@@ -1,41 +1,44 @@
-//! The driver: it handles the owner's commands and takes the launched milestone's issues,
-//! one at a time, through their steps (worktree, implement, review, CI, merge or hand over)
-//! as the design doc's "Picking issues", "Each issue", "Merging" and "Safety and failures"
-//! sections describe. Between issues it merges what the merge gate lets through, retargets
-//! PRs whose base PR merged and removes the worktrees of merged PRs.
+//! The driver: it handles the owner's commands and takes the issues of the queued milestones,
+//! up to [`DashboardState::parallel`] at once, through their steps (worktree, implement,
+//! review, CI, merge or hand over) as the design doc's "Picking issues", "Each issue",
+//! "Merging" and "Safety and failures" sections describe. Between issues it merges what the
+//! merge gate lets through, retargets PRs whose base PR merged and removes the worktrees of
+//! merged PRs.
 //!
-//! Three tasks share the work. The driver task owns the state and the run log and applies
-//! commands, reads and the worker's events. The poller reads the launched milestone from
-//! GitHub every `interval`, and at once when the launched milestone changes, an issue ends or
-//! the owner asks. The worker picks the next issue, runs its sessions through the [`Runner`]
-//! and reports each step; it idles until the next read when nothing is ready.
+//! The tasks that share the work: the driver task owns the state and the run log and applies
+//! commands, reads and the worker's events. The poller reads the queued milestones from
+//! GitHub every `interval`, and at once when the queue changes, an issue ends or the owner
+//! asks. The worker picks the next issues while fewer than the owner's limit run, and starts
+//! one task per issue, which runs its sessions through the [`Runner`] and reports each step;
+//! it idles until the next read when nothing is ready.
 //!
 //! [`apply`], [`apply_read`], [`apply_event`], [`implement_outcome`], [`ci_next`] and
 //! [`merge_gate`] are the pure rules. The driver task writes the effect of every command and
 //! event to the run log before it publishes the new state, so a restarted daemon shows the
-//! same dashboard and
-//! resumes the interrupted step. What GitHub decides is not written: the next read brings it
-//! back.
+//! same dashboard and resumes the interrupted steps. What GitHub decides is not written: the
+//! next read brings it back.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-use tokio::task;
+use tokio::task::{self, JoinSet};
 
 use crate::client::now_unix;
 use crate::config::ISSUE_PLACEHOLDER;
-use crate::github::{CiStatus, Github, Issue, MergeMethod, MergeState, PrState, PullRequest};
-use crate::model::{
-    DashboardState, IssueRef, MilestoneInfo, NeedsYouItem, NeedsYouKind, PrLink, ReviewHold,
-    RunState, RunningIssue, Step,
+use crate::github::{
+    CiStatus, CommentText, Github, Issue, MergeMethod, MergeState, PrState, PullRequest,
 };
-use crate::picker::{self, Base, Choice, Groups, LastSteps, issue_ref, open_pr, pr_link};
+use crate::model::{
+    DashboardState, IssueRef, MAX_PARALLEL, MilestoneInfo, MilestoneState, NeedsYouItem,
+    NeedsYouKind, PrLink, ReviewHold, RunState, RunningIssue, Step,
+};
+use crate::picker::{self, Base, Busy, Choice, Groups, LastSteps, issue_ref, open_pr, pr_link};
 use crate::plugin;
 use crate::runner::{self, End, KillSignal, KillSwitch, RunSpec, Runner, StreamParser};
 use crate::store::{self, NewStep, StepRecord, Store};
@@ -44,14 +47,22 @@ use crate::worktree::{self, Prepared, Removal, Workspace};
 /// A command from the owner, sent by the dashboard or the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Launch the pipeline on a milestone, or take back a pause that has not come into
-    /// effect yet.
-    Start { milestone: String },
-    /// Let the current issue finish, then wait.
+    /// Run the pipeline on its queue, or take back a pause that has not come into effect yet.
+    /// With `milestone`, queue that one first when it is not queued yet.
+    Start { milestone: Option<String> },
+    /// Let the running issues finish, then wait.
     Pause,
-    /// Kill the running session now and put its issue in "needs you". With `issue`, only
-    /// when that one still runs: the owner saw it running when they decided.
+    /// With `issue`, kill that one's session now, put it in "needs you" and go on with the
+    /// others. Without, kill every running session and stop the pipeline.
     Stop { issue: Option<u64> },
+    /// Put a milestone at the end of the queue.
+    Queue { milestone: String },
+    /// Take a milestone off the queue. An issue of it that runs finishes.
+    Unqueue { milestone: String },
+    /// Put a queued milestone at place `to`, 0 for the first.
+    Move { milestone: String, to: usize },
+    /// How many issues run at once.
+    SetParallel { issues: u32 },
     /// Take an item off "needs you": the owner has dealt with it.
     Dismiss { issue: u64, kind: NeedsYouKind },
     /// The owner handed the issue back: what it needed them for is settled.
@@ -84,7 +95,7 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
-fn rejected(reason: impl Into<String>) -> Result<(), CommandError> {
+fn rejected<T>(reason: impl Into<String>) -> Result<T, CommandError> {
     Err(CommandError::Rejected(reason.into()))
 }
 
@@ -92,72 +103,96 @@ fn rejected(reason: impl Into<String>) -> Result<(), CommandError> {
 pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), CommandError> {
     match command {
         Command::Start { milestone } => {
-            let milestone = milestone.trim();
-            if milestone.is_empty() {
+            let milestone = milestone.as_deref().map(str::trim);
+            if milestone == Some("") {
                 return rejected("the milestone must not be empty");
             }
-            match state.run_state {
-                RunState::Pausing if state.milestone.as_deref() == Some(milestone) => {
-                    state.run_state = RunState::Running;
-                    Ok(())
-                }
-                RunState::Running | RunState::Pausing => rejected(format!(
-                    "already running on milestone {}",
-                    state.milestone.as_deref().unwrap_or("?")
-                )),
-                RunState::Idle | RunState::Paused | RunState::Stopped => {
-                    if state.milestone.as_deref() != Some(milestone) {
-                        // Another milestone's groups would mislead until the first read.
-                        state.ready_next.clear();
-                        state.waiting_for_merge.clear();
-                        state.blocked.clear();
-                        state.done.clear();
-                        state.not_queued.clear();
-                        state.open_issues.clear();
-                        state.hand_back.clear();
-                        state.needs_you.retain(|i| i.kind != NeedsYouKind::Comment);
-                        state.synced_at = None;
-                        state.github_error = None;
-                    }
-                    state.needs_you.retain(|i| i.kind != NeedsYouKind::Paused);
-                    state.milestone = Some(milestone.to_owned());
-                    state.run_state = RunState::Running;
-                    Ok(())
-                }
+            let new = milestone.filter(|title| state.milestone(title).is_none());
+            if state.run_state == RunState::Running && new.is_none() {
+                return rejected(match milestone {
+                    Some(title) => format!("already running, and {title} is in the queue"),
+                    None => "already running".to_owned(),
+                });
             }
+            if let Some(title) = new {
+                state.milestones.push(MilestoneState::new(title));
+            }
+            if state.milestones.is_empty() {
+                return rejected("nothing is queued: name the milestone to start on");
+            }
+            state.needs_you.retain(|i| i.kind != NeedsYouKind::Paused);
+            state.run_state = RunState::Running;
+            Ok(())
+        }
+        Command::Queue { milestone } => {
+            let title = milestone.trim();
+            if title.is_empty() {
+                return rejected("the milestone must not be empty");
+            }
+            if state.milestone(title).is_some() {
+                return rejected(format!("{title} is in the queue already"));
+            }
+            state.milestones.push(MilestoneState::new(title));
+            Ok(())
+        }
+        Command::Unqueue { milestone } => {
+            let title = milestone.trim();
+            if state.milestone(title).is_none() {
+                return rejected(format!("{title} is not in the queue"));
+            }
+            state.milestones.retain(|m| m.title != title);
+            // The flags GitHub decides are no longer read.
+            state.needs_you.retain(|item| {
+                item.kind != NeedsYouKind::Comment || item.issue.milestone.as_deref() != Some(title)
+            });
+            if state.milestones.is_empty() {
+                state.run_state = if state.running.is_empty() {
+                    RunState::Idle
+                } else {
+                    RunState::Pausing
+                };
+            }
+            Ok(())
+        }
+        Command::Move { milestone, to } => {
+            let title = milestone.trim();
+            let Some(from) = state.milestones.iter().position(|m| m.title == title) else {
+                return rejected(format!("{title} is not in the queue"));
+            };
+            let moved = state.milestones.remove(from);
+            let to = to.min(state.milestones.len());
+            state.milestones.insert(to, moved);
+            Ok(())
+        }
+        Command::SetParallel { issues } => {
+            if !(1..=MAX_PARALLEL).contains(&issues) {
+                return rejected(format!("from 1 to {MAX_PARALLEL} issues can run at once"));
+            }
+            state.parallel = issues;
+            Ok(())
         }
         Command::Pause => match state.run_state {
             RunState::Running => {
-                state.run_state = if state.running.is_some() {
-                    RunState::Pausing
-                } else {
-                    RunState::Paused
-                };
-                state.hold = None;
+                state.run_state = RunState::Pausing;
+                pause_when_done(state);
                 Ok(())
             }
             other => rejected(format!("cannot pause while {}", state_word(other))),
         },
-        Command::Stop { issue } => match state.run_state {
+        Command::Stop { issue: Some(issue) } => {
+            let Some(index) = state.running.iter().position(|r| r.issue.number == issue) else {
+                return rejected(format!("#{issue} no longer runs, so nothing was stopped"));
+            };
+            let running = state.running.remove(index);
+            stopped(state, running.issue);
+            pause_when_done(state);
+            Ok(())
+        }
+        Command::Stop { issue: None } => match state.run_state {
             RunState::Running | RunState::Pausing => {
-                let running = state.running.as_ref().map(|running| running.issue.number);
-                if let Some(issue) = issue
-                    && running != Some(issue)
-                {
-                    return rejected(format!("#{issue} no longer runs, so nothing was stopped"));
+                for running in std::mem::take(&mut state.running) {
+                    stopped(state, running.issue);
                 }
-                if let Some(running) = state.running.take() {
-                    returnable(state, running.issue.number);
-                    flag_once(
-                        state,
-                        NeedsYouItem {
-                            issue: running.issue,
-                            kind: NeedsYouKind::Stopped,
-                            reason: STOPPED_BY_OWNER.to_owned(),
-                        },
-                    );
-                }
-                state.hold = None;
                 state.run_state = RunState::Stopped;
                 Ok(())
             }
@@ -168,8 +203,11 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
                 NeedsYouKind::Comment => {
                     return rejected("GitHub decides which comments are flagged");
                 }
-                // The driver looks at the launched milestone's worktrees only.
-                NeedsYouKind::WorktreeKept if in_groups(state, issue) => {
+                // While it runs, the driver looks at the queued milestones' worktrees and would
+                // flag it again.
+                NeedsYouKind::WorktreeKept
+                    if state.run_state == RunState::Running && in_groups(state, issue) =>
+                {
                     return rejected("it goes away on its own once the worktree is gone");
                 }
                 _ => {}
@@ -192,11 +230,42 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
 
 fn state_word(state: RunState) -> &'static str {
     match state {
-        RunState::Idle => "nothing is launched",
+        RunState::Idle => "nothing is started",
         RunState::Running => "running",
         RunState::Pausing => "pausing",
         RunState::Paused => "paused",
         RunState::Stopped => "stopped",
+    }
+}
+
+/// Puts an issue the owner stopped in "needs you".
+fn stopped(state: &mut DashboardState, issue: IssueRef) {
+    returnable(state, &issue);
+    flag_once(
+        state,
+        NeedsYouItem {
+            issue,
+            kind: NeedsYouKind::Stopped,
+            reason: STOPPED_BY_OWNER.to_owned(),
+            question: None,
+        },
+    );
+}
+
+/// A pause comes into effect once nothing runs any more.
+fn pause_when_done(state: &mut DashboardState) {
+    if state.run_state == RunState::Pausing && state.running.is_empty() {
+        state.run_state = if state.milestones.is_empty() {
+            RunState::Idle
+        } else {
+            RunState::Paused
+        };
+    }
+}
+
+fn clear_holds(state: &mut DashboardState) {
+    for milestone in &mut state.milestones {
+        milestone.hold = None;
     }
 }
 
@@ -212,147 +281,198 @@ fn settle(state: &mut DashboardState, issue: u64) {
     });
 }
 
-/// Whether `issue` is in the launched milestone, as far as the last read of GitHub says.
+/// Whether `issue` is in a queued milestone, as far as the last read of GitHub says.
 fn in_groups(state: &DashboardState, issue: u64) -> bool {
-    state.open_issues.contains(&issue) || state.done.iter().any(|done| done.number == issue)
+    state
+        .milestones
+        .iter()
+        .any(|m| m.open_issues.contains(&issue) || m.done.iter().any(|done| done.number == issue))
 }
 
 /// Notes that the owner can hand `issue` back, before the next read of GitHub says so.
-fn returnable(state: &mut DashboardState, issue: u64) {
-    if !state.hand_back.contains(&issue) {
-        state.hand_back.push(issue);
+fn returnable(state: &mut DashboardState, issue: &IssueRef) {
+    if let Some(milestone) = issue
+        .milestone
+        .as_deref()
+        .and_then(|title| state.milestone_mut(title))
+        && !milestone.hand_back.contains(&issue.number)
+    {
+        milestone.hand_back.push(issue.number);
     }
 }
 
 /// Why the driver could do nothing with `issue` if the owner handed it back now, as far as
 /// the last read of GitHub says.
 fn not_returnable(state: &DashboardState, issue: u64) -> Option<String> {
-    let queued = state.ready_next.iter().any(|other| other.number == issue);
-    if queued || state.hand_back.contains(&issue) {
+    let takes = |m: &MilestoneState| {
+        m.hand_back.contains(&issue) || m.ready_next.iter().any(|other| other.number == issue)
+    };
+    if state.milestones.iter().any(takes) {
         return None;
     }
-    let Some(milestone) = state.milestone.as_deref() else {
-        return Some("nothing is launched: start a milestone first".to_owned());
-    };
-    if state.synced_at.is_none() {
-        return Some(format!(
-            "{milestone} has not been read from GitHub yet: try again in a moment"
-        ));
+    if state.milestones.is_empty() {
+        return Some("nothing is queued: add the issue's milestone first".to_owned());
     }
-    let listed = [
-        &state.waiting_for_merge,
-        &state.blocked,
-        &state.not_queued,
-        &state.done,
-    ];
-    let mut listed = listed.into_iter().flatten();
-    if !state.open_issues.contains(&issue) {
-        let closes = listed.find(|other| other.pr.as_ref().is_some_and(|pr| pr.number == issue));
-        return Some(if let Some(other) = closes {
+    let listed = |m: &MilestoneState| {
+        let groups = [&m.waiting_for_merge, &m.blocked, &m.not_queued, &m.done];
+        groups
+            .into_iter()
+            .flatten()
+            .find(|other| {
+                other.number == issue || other.pr.as_ref().is_some_and(|pr| pr.number == issue)
+            })
+            .cloned()
+    };
+    let open = |m: &&MilestoneState| m.open_issues.contains(&issue);
+    if let Some(milestone) = state.milestones.iter().find(open) {
+        let note = listed(milestone)
+            .filter(|other| other.number == issue)
+            .and_then(|other| other.note);
+        return Some(match note {
+            Some(note) => format!("afterhours cannot take #{issue}: {note}"),
+            None => format!("afterhours never worked on #{issue}, so it has nothing to go on with"),
+        });
+    }
+    if let Some(other) = state.milestones.iter().find_map(listed) {
+        return Some(if other.number == issue {
+            format!("#{issue} is closed")
+        } else {
             format!(
                 "#{issue} is the PR of issue #{0}: hand back #{0}",
                 other.number
             )
-        } else if state.done.iter().any(|done| done.number == issue) {
-            format!("#{issue} is closed")
-        } else {
-            format!("#{issue} is not an open issue of {milestone}, the launched milestone")
         });
     }
-    let note = listed
-        .find(|other| other.number == issue)
-        .and_then(|other| other.note.as_deref());
-    Some(match note {
-        Some(note) => format!("afterhours cannot take #{issue}: {note}"),
-        None => format!("afterhours never worked on #{issue}, so it has nothing to go on with"),
+    let unread: Vec<&str> = state
+        .milestones
+        .iter()
+        .filter(|m| m.synced_at.is_none())
+        .map(|m| m.title.as_str())
+        .collect();
+    Some(if unread.is_empty() {
+        format!(
+            "#{issue} is not an open issue of a queued milestone ({}): add its milestone first",
+            state.queue().join(", ")
+        )
+    } else {
+        format!(
+            "{} has not been read from GitHub yet: try again in a moment",
+            unread.join(", ")
+        )
     })
 }
 
-/// One read of a milestone from GitHub: its groups, or why the read failed.
+/// One read of the queued milestones from GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
-    pub milestone: String,
-    pub result: Result<Groups, String>,
+    /// Each milestone's groups, or why its read failed.
+    pub milestones: Vec<(String, Result<Groups, String>)>,
     /// When the read finished, in Unix seconds.
     pub at: u64,
     /// The driver's changes to GitHub that the read can have seen (see `Reads`).
     pub epoch: u64,
 }
 
-/// Publishes a read from GitHub. It replaces the groups and the "needs you" items GitHub
-/// decides; the driver's own items stay until their issue closes or, for a question, the
-/// owner removed `needs-design`. The running issue shows under Running now only.
+/// Publishes a read from GitHub. It replaces each milestone's groups and the "needs you"
+/// items GitHub decides; the driver's own items stay until their issue closes or, for a
+/// question, the owner removed `needs-design`. A running issue shows under Running now only.
 ///
-/// A read of a milestone that is no longer launched is dropped. A failed read keeps the last
-/// good groups and sets `github_error`. Returns whether the state changed.
+/// A milestone that is no longer queued is dropped. One whose read failed keeps its last good
+/// groups and gets `github_error`. Returns whether the state changed.
 pub fn apply_read(state: &mut DashboardState, read: Read) -> bool {
-    if state.milestone.as_deref() != Some(read.milestone.as_str()) {
-        return false;
-    }
-    match read.result {
-        Err(error) => {
-            if state.github_error.as_ref() == Some(&error) {
-                return false;
+    let mut changed = false;
+    for (title, result) in read.milestones {
+        let Some(milestone) = state.milestone_mut(&title) else {
+            continue;
+        };
+        match result {
+            Err(error) if milestone.github_error.as_ref() == Some(&error) => {}
+            Err(error) => {
+                milestone.github_error = Some(error);
+                changed = true;
             }
-            state.github_error = Some(error);
-        }
-        Ok(groups) => {
-            let known: HashSet<u64> = [
-                &groups.ready_next,
-                &groups.waiting_for_merge,
-                &groups.blocked,
-                &groups.not_queued,
-            ]
-            .into_iter()
-            .flatten()
-            .map(|issue| issue.number)
-            .collect();
-            let closed: HashSet<u64> = groups.done.iter().map(|issue| issue.number).collect();
-            state.needs_you.retain(|item| {
-                let number = item.issue.number;
-                match item.kind {
-                    NeedsYouKind::Comment => false,
-                    NeedsYouKind::WorktreeKept | NeedsYouKind::Paused => true,
-                    NeedsYouKind::Question => {
-                        !closed.contains(&number)
-                            && (!known.contains(&number) || groups.asking.contains(&number))
-                    }
-                    NeedsYouKind::Stopped | NeedsYouKind::Failed | NeedsYouKind::MergeRefused => {
-                        !closed.contains(&number)
-                    }
-                }
-            });
-            state.needs_you.extend(groups.needs_you);
-            state.ready_next = groups.ready_next;
-            state.waiting_for_merge = groups.waiting_for_merge;
-            state.blocked = groups.blocked;
-            state.done = groups.done;
-            state.not_queued = groups.not_queued;
-            state.open_issues = groups.open;
-            state.hand_back = groups.hand_back;
-            if let Some(running) = state.running.as_ref().map(|r| r.issue.number) {
-                leave_groups(state, running);
+            Ok(groups) => {
+                apply_groups(state, &title, groups, read.at);
+                changed = true;
             }
-            // One the driver already lists in "needs you" is not lost.
-            let listed: HashSet<u64> = state.needs_you.iter().map(|i| i.issue.number).collect();
-            state
-                .not_queued
-                .retain(|issue| !listed.contains(&issue.number));
-            state.synced_at = Some(read.at);
-            state.github_error = None;
         }
     }
-    true
+    changed
+}
+
+/// Puts a good read of milestone `title` into the state.
+fn apply_groups(state: &mut DashboardState, title: &str, groups: Groups, at: u64) {
+    let known: HashSet<u64> = [
+        &groups.ready_next,
+        &groups.waiting_for_merge,
+        &groups.blocked,
+        &groups.not_queued,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|issue| issue.number)
+    .collect();
+    let closed: HashSet<u64> = groups.done.iter().map(|issue| issue.number).collect();
+    state.needs_you.retain(|item| {
+        let number = item.issue.number;
+        match item.kind {
+            NeedsYouKind::Comment => item.issue.milestone.as_deref() != Some(title),
+            NeedsYouKind::WorktreeKept | NeedsYouKind::Paused => true,
+            NeedsYouKind::Question => {
+                !closed.contains(&number)
+                    && (!known.contains(&number) || groups.asking.contains(&number))
+            }
+            NeedsYouKind::Stopped | NeedsYouKind::Failed | NeedsYouKind::MergeRefused => {
+                !closed.contains(&number)
+            }
+        }
+    });
+    // It may have moved here from another milestone.
+    for item in &mut state.needs_you {
+        if known.contains(&item.issue.number) {
+            item.issue.milestone = Some(title.to_owned());
+        }
+    }
+    state.needs_you.extend(groups.needs_you);
+    // One the driver already lists in "needs you" is not lost.
+    let listed: HashSet<u64> = state.needs_you.iter().map(|i| i.issue.number).collect();
+    let running: Vec<u64> = state.running.iter().map(|r| r.issue.number).collect();
+    // The worker decides on a hold only while it picks issues.
+    let paused = state.run_state != RunState::Running;
+    let Some(milestone) = state.milestone_mut(title) else {
+        return;
+    };
+    milestone.ready_next = groups.ready_next;
+    milestone.waiting_for_merge = groups.waiting_for_merge;
+    milestone.blocked = groups.blocked;
+    milestone.done = groups.done;
+    milestone.not_queued = groups.not_queued;
+    milestone.open_issues = groups.open;
+    milestone.hand_back = groups.hand_back;
+    for number in running {
+        leave_groups(milestone, number);
+    }
+    milestone
+        .not_queued
+        .retain(|issue| !listed.contains(&issue.number));
+    if let Some(hold) = &milestone.hold
+        && paused
+        && milestone.waiting_for_merge.len() < hold.limit as usize
+    {
+        milestone.hold = None;
+    }
+    milestone.synced_at = Some(at);
+    milestone.github_error = None;
 }
 
 /// Takes an issue out of the groups GitHub gives, because it runs.
-fn leave_groups(state: &mut DashboardState, number: u64) {
+fn leave_groups(milestone: &mut MilestoneState, number: u64) {
     for group in [
-        &mut state.ready_next,
-        &mut state.waiting_for_merge,
-        &mut state.blocked,
-        &mut state.done,
-        &mut state.not_queued,
+        &mut milestone.ready_next,
+        &mut milestone.waiting_for_merge,
+        &mut milestone.blocked,
+        &mut milestone.done,
+        &mut milestone.not_queued,
     ] {
         group.retain(|issue| issue.number != number);
     }
@@ -373,7 +493,7 @@ fn drivers_own(state: &DashboardState) -> DashboardState {
 pub struct DriverConfig {
     /// The owner's GitHub login.
     pub owner: String,
-    /// Time between two reads of the launched milestone, and between two looks at CI.
+    /// Time between two reads of the queued milestones, and between two looks at CI.
     pub interval: Duration,
     /// The hard timeout of one session.
     pub step_timeout: Duration,
@@ -390,7 +510,8 @@ pub struct DriverConfig {
     pub merge_method: MergeMethod,
     /// The project's implement command, with `{issue}` for the issue's number.
     pub implement: String,
-    /// With this many PRs waiting for the owner no new issue starts; 0 means no limit.
+    /// With this many PRs of a milestone waiting for the owner, no new issue of it starts; 0
+    /// means no limit.
     pub max_waiting_prs: u32,
 }
 
@@ -398,7 +519,8 @@ pub struct DriverConfig {
 pub const MAX_FIX_CI: u32 = 3;
 /// Failures in a row that pause the pipeline.
 pub const MAX_FAILURES_IN_A_ROW: u32 = 2;
-/// Update-branch rounds per issue: a PR still behind main after them goes to "needs you".
+/// Update-branch rounds per issue, for each issue that runs at the same time (every merge puts
+/// the others behind): a PR still behind main after them goes to "needs you".
 pub const MAX_UPDATES: u32 = 3;
 /// Reads that may find GitHub undecided about whether a PR can merge before the gate's
 /// answer (wait) stands.
@@ -414,8 +536,8 @@ pub const LIMIT_RESET_PROMPT: &str =
     "The usage limit has reset. Carry on with your task where you left off.";
 /// The prompt that resumes a session after the driver or the PC died.
 pub const INTERRUPTED_PROMPT: &str = "This session was interrupted: the afterhours driver \
-     restarted. Check the worktree's and the PR's state, then carry on with your task where \
-     you left off.";
+     restarted. Check the worktree's and the PR's state, and read the owner's newest comments on \
+     the issue and the PR, then carry on with your task where you left off.";
 
 /// The prompt that resumes the session of an issue the owner stopped and handed back.
 pub const STOPPED_PROMPT: &str = "The owner stopped this session and has now handed the issue \
@@ -432,23 +554,44 @@ pub const HANDED_BACK_NOTE: &str = "The owner handed this PR back: first do what
 /// Added to the fix-ci prompt when the owner handed back an issue whose CI step failed.
 pub const HANDED_BACK_FIX_NOTE: &str = "The owner handed this PR back after its CI step ended \
      without a fix: read their comments on the PR and the issue first, and follow them.";
+/// Added to the fix-ci prompt when the PR conflicts with `main`.
+pub const CONFLICT_NOTE: &str = "The PR conflicts with its base branch, because something else \
+     merged first: resolve that as the section on conflicts says. Its checks may be green.";
+/// Stands before what the owner wrote to the session on the dashboard.
+pub const MESSAGE_INTRO: &str = "The owner wrote you this on the dashboard (it is also a comment \
+     of theirs on GitHub). It is their answer and decides what is open:";
 /// How long a hand-back waits for a stopped issue's session to end.
 const STOP_WAIT: Duration = Duration::from_secs(20);
+/// The longest message to a session: GitHub's limit for a comment, less some room.
+const MAX_REPLY: usize = 60_000;
 /// What `claude --resume` answers for a session it no longer has.
 const NO_CONVERSATION: &str = "No conversation found";
 
 /// "Needs you" reasons the driver gives.
 pub const STOPPED_BY_OWNER: &str = "stopped by the owner";
-pub const STOPPED_WITH_QUESTION: &str = "stopped with a question: answer it on the issue, \
-     then remove needs-design";
+pub const STOPPED_WITH_QUESTION: &str = "stopped with a question: answer it on the dashboard, \
+     or on the issue and remove needs-design there";
 pub const PAUSED_AFTER_FAILURES: &str = "two failures in a row: the pipeline paused";
+/// A step failed and the daemon ended before it could say why.
+const FAILED_BEFORE_RESTART: &str = "a step failed right before afterhours restarted";
 /// The start of the reason for a merged PR's worktree that the driver kept.
 pub const WORKTREE_KEPT: &str = "worktree kept after the merge";
 
 /// What the worker reports to the driver task while it takes an issue through its steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A step started (or carries on after a usage limit reset).
+    /// The worker takes an issue, whose run begins at `step`.
+    IssueStarted {
+        issue: IssueRef,
+        step: Step,
+        /// Unix seconds.
+        at: u64,
+        /// The API path of the worktree setup's output, when the run begins with it.
+        transcript: Option<String>,
+        /// It ran when the daemon ended. A pause lets it finish too.
+        resumed: bool,
+    },
+    /// A step of a running issue started (or carries on after a usage limit reset).
     StepStarted {
         issue: IssueRef,
         step: Step,
@@ -457,8 +600,9 @@ pub enum Event {
         /// The API path of the step's transcript, when a session runs.
         transcript: Option<String>,
     },
-    /// The running step waits for the usage limit to reset at `until` (Unix seconds).
-    WaitingForLimit { until: u64 },
+    /// The step of a running issue waits for the usage limit to reset at `until` (Unix
+    /// seconds).
+    WaitingForLimit { issue: u64, until: u64 },
     /// The issue is finished, one way or the other.
     IssueEnded { issue: IssueRef, ending: Ending },
     /// The driver kept a merged PR's worktree, for `reason`.
@@ -467,9 +611,10 @@ pub enum Event {
     WorktreeGone { issue: u64 },
     /// GitHub refused a merge the gate let through, outside the issue's own run.
     MergeRefused { issue: IssueRef, reason: String },
-    /// Whether an issue that could start waits because too many PRs wait for the owner.
-    Hold(Option<ReviewHold>),
-    /// The interrupted issue a restart was to go on with needs no more work.
+    /// The milestones with an issue that could start but waits because too many PRs wait for
+    /// the owner.
+    Holds(Vec<(String, ReviewHold)>),
+    /// The interrupted issues a restart was to go on with need no more work.
     NothingToResume,
 }
 
@@ -478,8 +623,9 @@ pub enum Event {
 pub enum Ending {
     /// Its PR is open, reviewed and green (or the project has no CI).
     Done,
-    /// The implement session stopped with a question for the owner. Not a failure.
-    Stopped,
+    /// The implement session stopped with a question for the owner, whose text the driver may
+    /// have read. Not a failure.
+    Stopped(Option<String>),
     /// Anything else; the reason goes to "needs you".
     Failed(String),
     /// The owner's Stop ended it.
@@ -492,18 +638,36 @@ pub enum Ending {
 /// count again.
 pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event) {
     match event {
-        Event::StepStarted {
+        Event::IssueStarted {
             issue,
             step,
             at,
             transcript,
+            resumed,
         } => {
-            // After a Stop the worker may still report a step it is about to give up.
-            if matches!(state.run_state, RunState::Running | RunState::Pausing) {
+            // A pause or stop may have come while the worker read GitHub.
+            // So may an order that takes its milestone off the queue or its place away. One
+            // that ran before a restart keeps both.
+            let queued = |state: &DashboardState| {
+                let title = issue.milestone.as_deref().unwrap_or_default();
+                state.milestone(title).is_some()
+            };
+            let accepted = match state.run_state {
+                RunState::Running => {
+                    resumed || (queued(state) && state.running.len() < state.parallel as usize)
+                }
+                RunState::Pausing => resumed,
+                _ => false,
+            };
+            if accepted && !state.runs(issue.number) {
                 settle(state, issue.number);
-                leave_groups(state, issue.number);
-                state.hold = None;
-                state.running = Some(RunningIssue {
+                for milestone in &mut state.milestones {
+                    leave_groups(milestone, issue.number);
+                    if issue.milestone.as_ref() == Some(&milestone.title) {
+                        milestone.hold = None;
+                    }
+                }
+                state.running.push(RunningIssue {
                     issue,
                     step,
                     step_started_at: at,
@@ -512,8 +676,25 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                 });
             }
         }
-        Event::WaitingForLimit { until } => {
-            if let Some(running) = &mut state.running {
+        Event::StepStarted {
+            issue,
+            step,
+            at,
+            transcript,
+        } => {
+            // After a Stop the worker may still report a step it is about to give up.
+            if let Some(running) = running_mut(state, issue.number) {
+                *running = RunningIssue {
+                    issue,
+                    step,
+                    step_started_at: at,
+                    transcript,
+                    waiting_for_limit_until: None,
+                };
+            }
+        }
+        Event::WaitingForLimit { issue, until } => {
+            if let Some(running) = running_mut(state, issue) {
                 running.waiting_for_limit_until = Some(until);
             }
         }
@@ -523,6 +704,7 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                 issue,
                 kind: NeedsYouKind::WorktreeKept,
                 reason: format!("{WORKTREE_KEPT}: {reason}"),
+                question: None,
             },
         ),
         Event::WorktreeGone { issue } => state
@@ -534,45 +716,42 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                 issue,
                 kind: NeedsYouKind::MergeRefused,
                 reason,
+                question: None,
             },
         ),
-        Event::NothingToResume => {
-            if state.run_state == RunState::Pausing {
-                state.run_state = RunState::Paused;
-            }
-        }
-        Event::Hold(hold) => {
+        Event::NothingToResume => pause_when_done(state),
+        Event::Holds(holds) => {
+            // Without the worker's picks, the last ones stay.
             if state.run_state == RunState::Running {
-                state.hold = hold;
+                clear_holds(state);
+                for (title, hold) in holds {
+                    if let Some(milestone) = state.milestone_mut(&title) {
+                        milestone.hold = Some(hold);
+                    }
+                }
             }
         }
-        Event::IssueEnded { issue, ending } => {
-            state.running = None;
-            if ending != Ending::Done {
-                returnable(state, issue.number);
+        Event::IssueEnded { mut issue, ending } => {
+            let running = &mut state.running;
+            if let Some(index) = running.iter().position(|r| r.issue.number == issue.number) {
+                // It may have got its PR while it ran.
+                issue.pr = running.remove(index).issue.pr.or(issue.pr);
             }
+            returnable(state, &issue);
             match ending {
                 Ending::Done => *failures = 0,
-                Ending::Stopped => flag_once(
+                Ending::Stopped(question) => flag_once(
                     state,
                     NeedsYouItem {
                         issue,
                         kind: NeedsYouKind::Question,
                         reason: STOPPED_WITH_QUESTION.to_owned(),
+                        question,
                     },
                 ),
-                Ending::Killed => {
-                    // Stop put the running issue in "needs you"; one killed before it showed
-                    // as running gets its item here.
-                    flag_once(
-                        state,
-                        NeedsYouItem {
-                            issue,
-                            kind: NeedsYouKind::Stopped,
-                            reason: STOPPED_BY_OWNER.to_owned(),
-                        },
-                    );
-                }
+                // Stop put the running issue in "needs you"; one killed before it showed as
+                // running gets its item here.
+                Ending::Killed => stopped(state, issue),
                 Ending::Failed(reason) => {
                     flag_once(
                         state,
@@ -580,30 +759,44 @@ pub fn apply_event(state: &mut DashboardState, failures: &mut u32, event: Event)
                             issue: issue.clone(),
                             kind: NeedsYouKind::Failed,
                             reason,
+                            question: None,
                         },
                     );
+                    // The pause these two caused is still open: the others only run out.
+                    if state
+                        .needs_you
+                        .iter()
+                        .any(|i| i.kind == NeedsYouKind::Paused)
+                    {
+                        pause_when_done(state);
+                        return;
+                    }
                     *failures += 1;
                     if *failures >= MAX_FAILURES_IN_A_ROW {
                         *failures = 0;
                         if matches!(state.run_state, RunState::Running | RunState::Pausing) {
-                            state.run_state = RunState::Paused;
+                            // Issues that still run finish first.
+                            state.run_state = RunState::Pausing;
                             flag_once(
                                 state,
                                 NeedsYouItem {
                                     issue,
                                     kind: NeedsYouKind::Paused,
                                     reason: PAUSED_AFTER_FAILURES.to_owned(),
+                                    question: None,
                                 },
                             );
                         }
                     }
                 }
             }
-            if state.run_state == RunState::Pausing {
-                state.run_state = RunState::Paused;
-            }
+            pause_when_done(state);
         }
     }
+}
+
+fn running_mut(state: &mut DashboardState, issue: u64) -> Option<&mut RunningIssue> {
+    state.running.iter_mut().find(|r| r.issue.number == issue)
 }
 
 /// What the merge gate decides for an issue's PR.
@@ -614,6 +807,9 @@ pub enum MergeDecision {
     /// Every condition holds but the PR is behind its base: the driver updates the branch,
     /// and CI must pass again before the merge.
     UpdateBranch,
+    /// Every condition holds but the PR conflicts with its base: a session resolves that, and
+    /// CI must pass again before the merge.
+    Conflict,
     /// Every condition holds as far as GitHub knows yet: ask again.
     Undecided,
     /// The PR waits for the owner, for this reason.
@@ -625,7 +821,8 @@ pub enum MergeDecision {
 /// (anyone can open one that closes the issue), it is open, not a draft, targets `main`,
 /// has no unresolved review thread, CI is green on its head commit, and GitHub reports it
 /// mergeable. A PR that lacks commits of `main` is updated first: by the driver's own
-/// comparison, since GitHub reports it only when branch protection asks for it.
+/// comparison, since GitHub reports it only when branch protection asks for it. One that
+/// conflicts with `main` first gets a session that resolves it.
 pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]) -> MergeDecision {
     let wait = |reason: String| MergeDecision::Wait(reason);
     if !issue.has_label(picker::AUTO_MERGE) {
@@ -667,12 +864,16 @@ pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]
         1 => return wait("1 unresolved review thread".to_owned()),
         n => return wait(format!("{n} unresolved review threads")),
     }
+    // GitHub starts no checks on a PR that conflicts, so waiting for them would never end.
+    if pr.merge_state == MergeState::Dirty && pr.ci == CiStatus::None {
+        return MergeDecision::Conflict;
+    }
     if pr.ci != CiStatus::Success {
         return wait("CI is not green on the head commit".to_owned());
     }
     match (pr.merge_state, pr.behind) {
         // Updating the branch would fail on these.
-        (MergeState::Dirty, _) => wait("conflicts with its base branch".to_owned()),
+        (MergeState::Dirty, _) => MergeDecision::Conflict,
         (MergeState::Draft, _) => wait("the PR is a draft".to_owned()),
         (MergeState::Behind, _) | (_, Some(1..)) => MergeDecision::UpdateBranch,
         (MergeState::Blocked, _) => wait("GitHub blocks the merge (branch protection)".to_owned()),
@@ -683,12 +884,17 @@ pub fn merge_gate(issue: &Issue, pr: &PullRequest, owner: &str, never: &[String]
 }
 
 /// Adds a "needs you" item. One of the same issue and kind with the same reason is only
-/// brought up to date: the issue may have a new title or PR.
+/// brought up to date: the issue may have a new title or PR. A kept worktree and a refused
+/// merge have one reason at a time, the newest.
 fn flag_once(state: &mut DashboardState, item: NeedsYouItem) {
     let listed = state.needs_you.iter_mut().find(|listed| {
         listed.issue.number == item.issue.number
             && listed.kind == item.kind
-            && listed.reason == item.reason
+            && (listed.reason == item.reason
+                || matches!(
+                    item.kind,
+                    NeedsYouKind::WorktreeKept | NeedsYouKind::MergeRefused
+                ))
     });
     match listed {
         Some(listed) => *listed = item,
@@ -820,8 +1026,17 @@ type Request = (Command, oneshot::Sender<Result<(), CommandError>>);
 /// An event with the driver task's answer once the state shows it.
 type Report = (Event, oneshot::Sender<()>);
 type SharedStore = Arc<Mutex<Store>>;
-type KillSlot = Arc<Mutex<Option<KillSwitch>>>;
+type KillSlots = Arc<Mutex<Kills>>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Where the driver task finds the switches a Stop or Pause has to pull.
+#[derive(Default)]
+struct Kills {
+    /// Ends the worker's pass between issues before its next write.
+    pass: Option<KillSwitch>,
+    /// By issue: ends its run.
+    issues: HashMap<u64, KillSwitch>,
+}
 
 /// What the API asks of GitHub on the owner's behalf, for a [`Handle`] that does not name
 /// the [`Github`] it was built with.
@@ -829,6 +1044,16 @@ trait Remote: Send + Sync {
     fn milestones(&self) -> BoxFuture<'_, anyhow::Result<Vec<MilestoneInfo>>>;
     /// Removes `needs-design`, then the owner's assignment, which makes the issue pickable.
     fn hand_back<'a>(&'a self, issue: u64, owner: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
+    /// Comments on an issue or a PR.
+    fn comment<'a>(&'a self, number: u64, text: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
+    /// The newest comments on an issue or a PR.
+    fn recent_comments(&self, number: u64) -> BoxFuture<'_, anyhow::Result<Vec<CommentText>>>;
+    /// The number of the issue's open PR.
+    fn open_pr<'a>(
+        &'a self,
+        issue: u64,
+        milestone: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<u64>>>;
 }
 
 impl<G: Github> Remote for G {
@@ -840,6 +1065,26 @@ impl<G: Github> Remote for G {
         Box::pin(async move {
             self.remove_label(issue, picker::NEEDS_DESIGN).await?;
             self.unassign(issue, owner).await
+        })
+    }
+
+    fn comment<'a>(&'a self, number: u64, text: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(Github::comment(self, number, text))
+    }
+
+    fn recent_comments(&self, number: u64) -> BoxFuture<'_, anyhow::Result<Vec<CommentText>>> {
+        Box::pin(Github::recent_comments(self, number))
+    }
+
+    fn open_pr<'a>(
+        &'a self,
+        issue: u64,
+        milestone: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Option<u64>>> {
+        Box::pin(async move {
+            let issues = self.milestone_issues(milestone).await?;
+            let found = issues.iter().find(|other| other.number == issue);
+            Ok(found.and_then(open_pr).map(|pr| pr.number))
         })
     }
 }
@@ -854,9 +1099,29 @@ struct Reads {
     epoch: AtomicU64,
     /// Counts the reads that arrived; the idle worker waits for the next.
     arrived: watch::Sender<u64>,
-    /// The issue the worker is on, until all it does about its end is done: after a Stop
-    /// that is later than the state says.
-    busy: watch::Sender<Option<u64>>,
+    /// The issues the worker is on, by number, until all it does about their end is done:
+    /// after a Stop that is later than the state says.
+    busy: watch::Sender<BTreeMap<u64, Busy>>,
+    /// The interrupted issues a restart still has to go on with. A pause waits for them too.
+    interrupted: AtomicUsize,
+    /// The issues whose refused merge the worker tries again, because the owner dismissed it.
+    retry_merge: Mutex<HashSet<u64>>,
+    /// The issues the owner is handing back right now. The worker takes none of them before
+    /// GitHub and the run log have all of it.
+    handing_back: Mutex<HashSet<u64>>,
+}
+
+/// Keeps the worker off an issue until it is dropped.
+struct HandingBack {
+    reads: Arc<Reads>,
+    issue: u64,
+}
+
+impl Drop for HandingBack {
+    fn drop(&mut self) {
+        let mut handing_back = self.reads.handing_back.lock().expect("lock poisoned");
+        handing_back.remove(&self.issue);
+    }
 }
 
 impl Default for Reads {
@@ -865,7 +1130,10 @@ impl Default for Reads {
             refresh: Notify::new(),
             epoch: AtomicU64::new(0),
             arrived: watch::channel(0).0,
-            busy: watch::channel(None).0,
+            busy: watch::channel(BTreeMap::new()).0,
+            interrupted: AtomicUsize::new(0),
+            retry_merge: Mutex::default(),
+            handing_back: Mutex::default(),
         }
     }
 }
@@ -875,6 +1143,34 @@ impl Reads {
     fn outdated(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.refresh.notify_one();
+    }
+
+    /// Notes that the worker takes this issue. `false` while the owner hands it back.
+    fn take(&self, issue: Busy) -> bool {
+        let handing_back = self.handing_back.lock().expect("lock poisoned");
+        let free = !handing_back.contains(&issue.number);
+        if free {
+            self.busy.send_modify(|on| {
+                on.insert(issue.number, issue);
+            });
+        }
+        free
+    }
+
+    /// Keeps the worker off `issue`. `None` when it is on it, or when another hand-back is
+    /// under way.
+    fn hold_back(self: &Arc<Self>, issue: u64) -> Option<HandingBack> {
+        let mut handing_back = self.handing_back.lock().expect("lock poisoned");
+        let free = !self.busy.borrow().contains_key(&issue) && handing_back.insert(issue);
+        free.then(|| HandingBack {
+            reads: Arc::clone(self),
+            issue,
+        })
+    }
+
+    /// The issues the worker is on.
+    fn busy(&self) -> Vec<Busy> {
+        self.busy.borrow().values().cloned().collect()
     }
 }
 
@@ -906,7 +1202,7 @@ impl Handle {
         self.remote.milestones().await
     }
 
-    /// Reads the milestone from GitHub now instead of at the next interval.
+    /// Reads the queued milestones from GitHub now instead of at the next interval.
     pub fn refresh(&self) {
         self.reads.refresh.notify_one();
     }
@@ -914,24 +1210,121 @@ impl Handle {
     /// Gives an issue back to the driver: removes `needs-design` and the owner's assignment
     /// on GitHub, and clears what the issue needed the owner for.
     pub async fn hand_back(&self, issue: u64) -> Result<(), CommandError> {
-        if let Some(running) = self.state().running
-            && running.issue.number == issue
-        {
+        self.to_the_end(move |handle| async move {
+            let _held = handle.hold_back(issue).await?;
+            handle.give_back(issue).await
+        })
+        .await
+    }
+
+    /// Hands an issue back with the owner's message for its session. The message also goes on
+    /// GitHub as the owner's comment, on the issue's open PR or else on the issue, because
+    /// later sessions read there what was decided.
+    pub async fn reply(&self, issue: u64, text: &str) -> Result<(), CommandError> {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return rejected("the message is empty");
+        }
+        if text.chars().count() > MAX_REPLY {
+            return rejected(format!(
+                "the message is too long: GitHub takes {MAX_REPLY} characters at most"
+            ));
+        }
+        self.to_the_end(move |handle| async move {
+            let _held = handle.hold_back(issue).await?;
+            handle.keep_message(issue, text).await?;
+            handle.give_back(issue).await
+        })
+        .await
+    }
+
+    /// Runs `work` in a task of its own: a phone that loses its connection must not leave a
+    /// message half sent.
+    async fn to_the_end<F>(
+        &self,
+        work: impl FnOnce(Self) -> F + Send + 'static,
+    ) -> Result<(), CommandError>
+    where
+        F: Future<Output = Result<(), CommandError>> + Send + 'static,
+    {
+        let task = tokio::spawn(work(self.clone()));
+        task.await.map_err(|_| CommandError::DriverGone)?
+    }
+
+    /// Keeps the owner's message for the issue's next session and posts it on GitHub.
+    async fn keep_message(&self, issue: u64, text: String) -> Result<(), CommandError> {
+        let storage = |error: anyhow::Error| CommandError::Storage(format!("{error:#}"));
+        let github = |error: anyhow::Error| CommandError::Github(format!("{error:#}"));
+        let kept = text.clone();
+        let message = with_store(&self.store, move |store| store.add_message(issue, &kept))
+            .await
+            .map_err(storage)?;
+        if message.posted {
+            return Ok(());
+        }
+        let state = self.state();
+        let lists =
+            |m: &&MilestoneState| m.open_issues.contains(&issue) || m.hand_back.contains(&issue);
+        let pr = match state.milestones.iter().find(lists) {
+            Some(milestone) => {
+                let open = self.remote.open_pr(issue, &milestone.title).await;
+                open.map_err(github)?
+            }
+            None => None,
+        };
+        let on = pr.unwrap_or(issue);
+        // An earlier try may have ended between the comment and its answer.
+        let there = message.tried && {
+            let comments = self.remote.recent_comments(on).await.map_err(github)?;
+            comments
+                .iter()
+                .any(|comment| self.by_owner(comment) && comment.body.trim() == text)
+        };
+        if !there {
+            self.remote.comment(on, &text).await.map_err(github)?;
+        }
+        with_store(&self.store, move |store| {
+            store.set_message_posted(message.id)
+        })
+        .await
+        .map_err(storage)
+    }
+
+    fn by_owner(&self, comment: &CommentText) -> bool {
+        let author = comment.author.as_deref();
+        author.is_some_and(|login| login.eq_ignore_ascii_case(&self.owner))
+    }
+
+    /// Keeps the worker off an issue for its hand-back. Rejects one that still runs or that
+    /// the driver could do nothing with.
+    async fn hold_back(&self, issue: u64) -> Result<HandingBack, CommandError> {
+        if self.state().runs(issue) {
             return rejected(format!("#{issue} is running"));
         }
         // Right after a Stop the worker still ends the session and keeps the issue assigned.
         let mut busy = self.reads.busy.subscribe();
-        let ended = async { busy.wait_for(|on| *on != Some(issue)).await.is_ok() };
+        let ended = async { busy.wait_for(|on| !on.contains_key(&issue)).await.is_ok() };
         if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
             return rejected(format!("#{issue} is still stopping: try again in a moment"));
         }
-        if let Some(reason) = not_returnable(&self.state(), issue) {
-            return rejected(reason);
+        let Some(held) = self.reads.hold_back(issue) else {
+            return rejected(format!("#{issue} is being handed back already"));
+        };
+        match not_returnable(&self.state(), issue) {
+            Some(reason) => rejected(reason),
+            None => Ok(held),
         }
+    }
+
+    async fn give_back(&self, issue: u64) -> Result<(), CommandError> {
         self.remote
             .hand_back(issue, &self.owner)
             .await
             .map_err(|error| CommandError::Github(format!("{error:#}")))?;
+        // One that a restart was to go on with starts from what the owner says now.
+        with_store(&self.store, move |store| store.set_ended(issue))
+            .await
+            .map_err(|error| CommandError::Storage(format!("{error:#}")))?;
         self.reads.outdated();
         self.send(Command::HandedBack { issue }).await
     }
@@ -970,17 +1363,36 @@ impl Handle {
 struct Loaded {
     state: DashboardState,
     failures: u32,
-    /// The step a restart goes on from.
-    resume: Option<StepRecord>,
+    /// The steps a restart goes on from, one per issue.
+    resume: Vec<Interrupted>,
+    /// Issues that were ending when the daemon ended.
+    ending: Vec<Unended>,
 }
 
-/// The step a restart goes on from, if the daemon died while an issue ran: the `newest` one
-/// in the run log, unless its issue had ended. It is unfinished, or it was done and the
-/// issue's next step had not started. An unfinished one also waits for the next Start when
-/// the pipeline was paused or stopped before the last restart could go on with it.
+/// An issue whose run had ended when the daemon did, but not all that follows from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unended {
+    issue: u64,
+    milestone: String,
+    /// How it ended, when the owner does not know yet.
+    ending: Option<Ending>,
+}
+
+/// An issue that ran when the daemon ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Interrupted {
+    /// Its last step in the run log.
+    step: StepRecord,
+    /// The milestone it was taken from, which may be off the queue since.
+    milestone: String,
+}
+
+/// The step a restart goes on from, for an issue that ran when the daemon died: its `newest`
+/// one in the run log, unless the issue had ended. It is unfinished, or it was done and the
+/// issue's next step had not started. While the pipeline is paused or stopped, it waits for
+/// the next Start.
 fn to_resume(state: &DashboardState, newest: Option<StepRecord>) -> Option<StepRecord> {
     let step = newest?;
-    let running = matches!(state.run_state, RunState::Running | RunState::Pausing);
     let ended = state.needs_you.iter().any(|item| {
         item.issue.number == step.issue
             && matches!(
@@ -994,12 +1406,73 @@ fn to_resume(state: &DashboardState, newest: Option<StepRecord>) -> Option<StepR
         Some(store::Outcome::Done) => step.step != Step::Ci || step.session_id.is_some(),
         Some(_) => false,
     };
-    let waits = step.outcome.is_none() && state.run_state != RunState::Idle;
-    ((running || waits) && !ended && goes_on).then_some(step)
+    (state.run_state != RunState::Idle && !ended && goes_on).then_some(step)
 }
 
-/// Loads the state from the run log and starts the driver on it (see [`spawn`]). An issue
-/// the run log shows unfinished while the pipeline was running goes on.
+/// The issues a restart goes on with, the one that started first on top, and those that were
+/// ending: stopped or failed, and maybe not assigned yet. The run log forgets the others.
+fn interrupted(
+    store: &mut Store,
+    state: &DashboardState,
+) -> anyhow::Result<(Vec<Interrupted>, Vec<Unended>)> {
+    let mut last = store.last_steps()?;
+    let mut resume = Vec::new();
+    let mut ending = Vec::new();
+    for (issue, milestone) in store.running()? {
+        let last = last.remove(&issue);
+        if let Some(step) = to_resume(state, last.clone()) {
+            resume.push(Interrupted { step, milestone });
+            continue;
+        }
+        let told = |kind| {
+            let mut items = state.needs_you.iter();
+            items.any(|item| item.issue.number == issue && item.kind == kind)
+        };
+        let outcome = last.as_ref().and_then(|step| step.outcome);
+        let stopped = told(NeedsYouKind::Stopped);
+        let known = stopped || told(NeedsYouKind::Failed) || told(NeedsYouKind::Question);
+        match (&last, outcome) {
+            (Some(step), None) => {
+                store.end_step(step.id, now_unix(), store::Outcome::Killed)?;
+            }
+            // The Stop came between two steps. The run log has to say so, or the PR could
+            // merge.
+            (_, None | Some(store::Outcome::Done)) if stopped => {
+                let row = store.start_step(&NewStep {
+                    issue,
+                    step: Step::Ci,
+                    attempt: store.next_attempt(issue, Step::Ci)?,
+                    session_id: None,
+                    worktree: last.as_ref().and_then(|step| step.worktree.clone()),
+                    branch: last.as_ref().and_then(|step| step.branch.clone()),
+                    started_at: now_unix(),
+                })?;
+                store.end_step(row, now_unix(), store::Outcome::Killed)?;
+            }
+            (_, Some(store::Outcome::Killed | store::Outcome::Failed)) => {}
+            (_, Some(store::Outcome::Stopped)) if !known => {}
+            _ => {
+                store.set_ended(issue)?;
+                continue;
+            }
+        }
+        let how = match outcome {
+            Some(store::Outcome::Stopped) => Ending::Stopped(None),
+            Some(store::Outcome::Failed) => Ending::Failed(FAILED_BEFORE_RESTART.to_owned()),
+            _ => Ending::Killed,
+        };
+        ending.push(Unended {
+            issue,
+            milestone,
+            ending: (!known).then_some(how),
+        });
+    }
+    resume.sort_by_key(|interrupted| interrupted.step.id);
+    Ok((resume, ending))
+}
+
+/// Loads the state from the run log and starts the driver on it (see [`spawn`]). The issues
+/// the run log shows unfinished while the pipeline was running go on.
 pub async fn start<G: Github, R: Runner, W: Workspace>(
     store: Store,
     github: Arc<G>,
@@ -1007,13 +1480,14 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
     workspace: Arc<W>,
     config: DriverConfig,
 ) -> anyhow::Result<Handle> {
+    let mut store = store;
     let (store, loaded) = task::spawn_blocking(move || {
         let mut state = store.load_state()?;
         let failures = store.load_run()?.consecutive_failures;
-        let resume = to_resume(&state, store.recent_steps(None, 1)?.pop());
-        if state.run_state == RunState::Pausing && resume.is_none() {
-            // The issue the pause waited for had ended.
-            state.run_state = RunState::Paused;
+        let (resume, ending) = interrupted(&mut store, &state)?;
+        if resume.is_empty() {
+            // The issues the pause waited for had ended.
+            pause_when_done(&mut state);
         }
         anyhow::Ok((
             store,
@@ -1021,6 +1495,7 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
                 state,
                 failures,
                 resume,
+                ending,
             },
         ))
     })
@@ -1031,7 +1506,7 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
 }
 
 /// Starts the driver with the given state, which `store` already holds: the task that owns
-/// the state, the poller that reads the launched milestone from `github`, and the worker
+/// the state, the poller that reads the queued milestones from `github`, and the worker
 /// that takes issues through their steps. All run until every [`Handle`] is dropped.
 pub fn spawn<G: Github, R: Runner, W: Workspace>(
     initial: DashboardState,
@@ -1044,7 +1519,8 @@ pub fn spawn<G: Github, R: Runner, W: Workspace>(
     let loaded = Loaded {
         state: initial,
         failures: 0,
-        resume: None,
+        resume: Vec::new(),
+        ending: Vec::new(),
     };
     spawn_loaded(loaded, store, github, runner, workspace, config)
 }
@@ -1062,8 +1538,11 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
     let (events_tx, mut events) = mpsc::channel::<Report>(16);
     let (state_tx, state_rx) = watch::channel(loaded.state);
     let store: SharedStore = Arc::new(Mutex::new(store));
-    let kill: KillSlot = Arc::default();
+    let kills: KillSlots = Arc::default();
     let shared_reads = Arc::new(Reads::default());
+    shared_reads
+        .interrupted
+        .store(loaded.resume.len(), Ordering::SeqCst);
     let handle = Handle {
         commands,
         state: state_rx.clone(),
@@ -1080,7 +1559,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
         state_rx.clone(),
         reads_tx,
     ));
-    let worker = Worker {
+    let worker = Arc::new(Worker {
         github,
         runner,
         workspace,
@@ -1088,9 +1567,10 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
         config,
         events: events_tx,
         reads: Arc::clone(&shared_reads),
-        kill: Arc::clone(&kill),
-    };
-    tokio::spawn(worker.work(state_rx, loaded.resume));
+        kills: Arc::clone(&kills),
+        merging: tokio::sync::Mutex::default(),
+    });
+    tokio::spawn(worker.work(state_rx, loaded.resume, loaded.ending));
 
     let mut failures = loaded.failures;
     tokio::spawn(async move {
@@ -1099,17 +1579,27 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
                 request = requests.recv() => {
                     let Some((command, reply)) = request else { break };
                     let mut next = state_tx.borrow().clone();
-                    let stop = matches!(command, Command::Stop { .. });
-                    // A pause while no issue runs also ends the pass between two issues.
-                    let stop = stop || (command == Command::Pause && next.running.is_none());
+                    let order = command.clone();
                     let mut result = apply(&mut next, command);
                     if result.is_ok() {
                         let to_save = drivers_own(&next);
                         match with_store(&store, move |store| store.save_state(&to_save)).await {
                             Ok(()) => {
-                                state_tx.send_replace(next);
-                                if stop && let Some(switch) = kill.lock().expect("kill lock poisoned").take() {
-                                    switch.kill();
+                                let before = state_tx.send_replace(next).queue();
+                                let queue = state_tx.borrow().queue();
+                                if queue.iter().any(|title| !before.contains(title)) {
+                                    shared_reads.refresh.notify_one();
+                                }
+                                kills.lock().expect("kill lock poisoned").obey(&order);
+                                if let Command::Dismiss {
+                                    issue,
+                                    kind: NeedsYouKind::MergeRefused,
+                                } = order
+                                {
+                                    let mut retry =
+                                        shared_reads.retry_merge.lock().expect("lock poisoned");
+                                    retry.insert(issue);
+                                    shared_reads.refresh.notify_one();
                                 }
                             }
                             Err(error) => {
@@ -1139,14 +1629,43 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
                 Some((event, applied)) = events.recv() => {
                     let mut next = state_tx.borrow().clone();
                     let mut next_failures = failures;
-                    let ended = matches!(event, Event::IssueEnded { .. });
+                    let ended = match &event {
+                        Event::IssueEnded { issue, .. } => Some(issue.number),
+                        _ => None,
+                    };
+                    let started = match &event {
+                        Event::IssueStarted { issue, .. } => Some(issue.clone()),
+                        _ => None,
+                    };
+                    let last = matches!(event, Event::NothingToResume);
                     apply_event(&mut next, &mut next_failures, event);
+                    let on = |state: RunState| {
+                        matches!(state, RunState::Running | RunState::Pausing)
+                    };
+                    if on(state_tx.borrow().run_state)
+                        && !on(next.run_state)
+                        && !last
+                        && shared_reads.interrupted.load(Ordering::SeqCst) > 0
+                    {
+                        // Interrupted issues still go on; NothingToResume ends the pause.
+                        next.run_state = RunState::Pausing;
+                    }
+                    // One the state did not take is not running.
+                    let started = started.filter(|issue| next.runs(issue.number));
                     let changed = *state_tx.borrow() != next;
-                    if changed || failures != next_failures {
+                    if changed || failures != next_failures || ended.is_some() {
                         let to_save = drivers_own(&next);
                         let saved = with_store(&store, move |store| {
+                            if let Some(issue) = started {
+                                let milestone = issue.milestone.as_deref().unwrap_or_default();
+                                store.set_running(issue.number, milestone)?;
+                            }
                             store.save_state(&to_save)?;
-                            store.save_failures(next_failures)
+                            store.save_failures(next_failures)?;
+                            if let Some(issue) = ended {
+                                store.set_ended(issue)?;
+                            }
+                            Ok(())
                         })
                         .await;
                         if let Err(error) = saved {
@@ -1155,7 +1674,7 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
                         }
                     }
                     failures = next_failures;
-                    if ended {
+                    if ended.is_some() {
                         shared_reads.outdated();
                     }
                     if changed {
@@ -1169,8 +1688,34 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
     handle
 }
 
-/// Reads the launched milestone from GitHub every `interval`, and at once when the launched
-/// milestone changes or a refresh is asked for. Ends when the driver task has ended.
+impl Kills {
+    /// Pulls the switches an accepted command asks for.
+    fn obey(&mut self, command: &Command) {
+        match command {
+            Command::Stop { issue: Some(issue) } => {
+                if let Some(switch) = self.issues.remove(issue) {
+                    switch.kill();
+                }
+            }
+            Command::Stop { issue: None } => {
+                let issues = self.issues.drain().map(|(_, switch)| switch);
+                issues
+                    .chain(self.pass.take())
+                    .for_each(|switch| switch.kill());
+            }
+            // It may be about to merge a PR of the milestone that leaves.
+            Command::Pause | Command::Unqueue { .. } => {
+                if let Some(switch) = self.pass.take() {
+                    switch.kill();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads the queued milestones from GitHub every `interval`, and at once when the queue gets
+/// a new one or a refresh is asked for. Ends when the driver task has ended.
 async fn poll_loop<G: Github>(
     github: Arc<G>,
     config: DriverConfig,
@@ -1180,36 +1725,38 @@ async fn poll_loop<G: Github>(
     reads: mpsc::Sender<Read>,
 ) {
     loop {
-        let milestone = state.borrow_and_update().milestone.clone();
-        let Some(milestone) = milestone else {
-            if state.wait_for(|s| s.milestone.is_some()).await.is_err() {
+        let queue = state.borrow_and_update().queue();
+        if queue.is_empty() {
+            if state.wait_for(|s| !s.milestones.is_empty()).await.is_err() {
                 return;
             }
             continue;
-        };
+        }
         let epoch = shared.epoch.load(Ordering::SeqCst);
-        let read = match github.milestone_issues(&milestone).await {
-            Ok(issues) => with_store(&store, |store| store.last_steps())
-                .await
-                .map(|log| (issues, log)),
-            Err(error) => Err(error),
-        };
-        let result = match read {
-            Ok((issues, log)) => Ok(picker::groups(
-                &issues,
-                &milestone,
-                &config.owner,
-                &config.no_auto_merge_labels,
-                &log,
-            )),
-            Err(error) => {
-                tracing::warn!(%milestone, "cannot read the milestone from GitHub: {error:#}");
-                Err(format!("{error:#}"))
-            }
-        };
+        // Before the read: one that ends meanwhile was still running for the picker's rules.
+        let busy = shared.busy();
+        let (issues, errors) = read_milestones(&*github, &queue).await;
+        let log = with_store(&store, |store| store.last_steps()).await;
+        let milestones = queue
+            .iter()
+            .map(|title| {
+                let groups = match (errors.get(title), &log) {
+                    (Some(error), _) => Err(error.clone()),
+                    (None, Err(error)) => Err(format!("{error:#}")),
+                    (None, Ok(log)) => Ok(picker::groups(
+                        &issues,
+                        title,
+                        &config.owner,
+                        &config.no_auto_merge_labels,
+                        log,
+                        &busy,
+                    )),
+                };
+                (title.clone(), groups)
+            })
+            .collect();
         let read = Read {
-            milestone: milestone.clone(),
-            result,
+            milestones,
             at: now_unix(),
             epoch,
         };
@@ -1219,13 +1766,29 @@ async fn poll_loop<G: Github>(
         tokio::select! {
             () = tokio::time::sleep(config.interval) => {}
             () = shared.refresh.notified() => {}
-            changed = state.wait_for(|s| s.milestone.as_deref() != Some(milestone.as_str())) => {
-                if changed.is_err() {
-                    return;
-                }
+            () = reads.closed() => return,
+        }
+    }
+}
+
+/// The issues of all these milestones in one list, so an issue finds a blocker's PR in another
+/// one, and why a milestone could not be read, by title.
+async fn read_milestones<G: Github>(
+    github: &G,
+    titles: &[String],
+) -> (Vec<Issue>, HashMap<String, String>) {
+    let mut issues = Vec::new();
+    let mut errors = HashMap::new();
+    for title in titles {
+        match github.milestone_issues(title).await {
+            Ok(read) => issues.extend(read),
+            Err(error) => {
+                tracing::warn!(milestone = %title, "cannot read it from GitHub: {error:#}");
+                errors.insert(title.clone(), format!("{error:#}"));
             }
         }
     }
+    (issues, errors)
 }
 
 /// Where an issue's run begins.
@@ -1329,13 +1892,61 @@ struct Tidy {
 /// What the between-issues pass leaves to do.
 enum Between {
     Nothing,
-    /// It changed the milestone: read it again before the pick.
+    /// It changed a milestone: read again before the pick.
     Changed,
-    /// An approved PR has to be updated and pass CI again before its merge.
+    /// An approved PR has to be brought up to date and pass CI again before its merge.
     Finish(Box<Job>),
 }
 
-/// The task that picks issues and takes each through its steps, one at a time.
+/// What came of starting a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launched {
+    Yes,
+    /// The owner's new orders came first: look at them.
+    Refused,
+    /// The owner is handing the issue back; the read after that shows what to do.
+    HandedBack,
+}
+
+/// The part of the state the worker acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Orders {
+    run_state: RunState,
+    parallel: usize,
+    queue: Vec<String>,
+    /// A running session waits for the usage limit, which holds for new ones too.
+    limited: bool,
+}
+
+impl From<&DashboardState> for Orders {
+    fn from(state: &DashboardState) -> Self {
+        Self {
+            run_state: state.run_state,
+            parallel: state.parallel as usize,
+            queue: state.queue(),
+            limited: state
+                .running
+                .iter()
+                .any(|r| r.waiting_for_limit_until.is_some()),
+        }
+    }
+}
+
+/// What the worker remembers while it takes issues.
+#[derive(Default)]
+struct Desk {
+    /// Interrupted issues a restart still has to go on with.
+    resume: Vec<Interrupted>,
+    /// Issues that were ending when the daemon ended, until that is finished.
+    ending: Vec<Unended>,
+    tidy: Tidy,
+    /// One task per running issue.
+    tasks: JoinSet<()>,
+    /// The issue of each task, for one that panics.
+    issues: HashMap<task::Id, IssueRef>,
+}
+
+/// The task that picks issues and starts a task for each one it takes.
 struct Worker<G, R, W> {
     github: Arc<G>,
     runner: Arc<R>,
@@ -1344,165 +1955,369 @@ struct Worker<G, R, W> {
     config: DriverConfig,
     events: mpsc::Sender<Report>,
     reads: Arc<Reads>,
-    /// Where the driver task finds the running issue's kill switch for Stop.
-    kill: KillSlot,
+    kills: KillSlots,
+    /// Held from the read that decides on a merge until the merge: another one in between
+    /// would put this PR behind `main` without anyone noticing.
+    merging: tokio::sync::Mutex<()>,
 }
 
 impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
-    /// While the pipeline runs: pick the next issue (or go on with the interrupted one), take
-    /// it through its steps, report how it ended; idle until the next read of GitHub when
-    /// nothing is ready. Ends when the driver task has ended.
+    /// While the pipeline runs and has room: pick the next issue (or go on with an interrupted
+    /// one) and start its task; then wait for the next read of GitHub, an issue that ends or a
+    /// new order from the owner. Ends when the driver task has ended.
     async fn work(
-        self,
+        self: Arc<Self>,
         mut state: watch::Receiver<DashboardState>,
-        mut resume: Option<StepRecord>,
+        resume: Vec<Interrupted>,
+        ending: Vec<Unended>,
     ) {
-        let mut tidy = Tidy::default();
+        let mut desk = Desk {
+            resume,
+            ending,
+            ..Desk::default()
+        };
         let mut reads = self.reads.arrived.subscribe();
         loop {
-            let resuming = resume.is_some();
-            let milestone = match state
-                .wait_for(|s| {
-                    s.run_state == RunState::Running
-                        || (resuming && s.run_state == RunState::Pausing)
-                })
-                .await
-            {
-                Ok(current) => current.milestone.clone(),
-                Err(_) => return,
-            };
+            // The switch comes first: a Stop from here on finds it.
             let switch = KillSwitch::default();
-            *self.kill.lock().expect("kill lock poisoned") = Some(switch.clone());
+            self.kills.lock().expect("kill lock poisoned").pass = Some(switch.clone());
             reads.borrow_and_update();
-            let signal = switch.signal();
-            let interrupted = resume.clone();
-            let job = match milestone.as_deref() {
-                Some(milestone) => {
-                    let next = self.next_job(milestone, &mut resume, &mut tidy, &signal);
-                    match next.await {
-                        Ok(Some(job)) => Some(job),
-                        Ok(None) => continue,
-                        Err(Idle) => None,
+            let orders = Orders::from(&*state.borrow_and_update());
+            let on = orders.run_state == RunState::Running
+                || (orders.run_state == RunState::Pausing && !desk.resume.is_empty());
+            self.finish_endings(&mut desk).await;
+            // Interrupted issues had their places before the restart.
+            if on
+                && (desk.tasks.len() < orders.parallel || !desk.resume.is_empty())
+                && self
+                    .take_issues(&orders, &state, &mut desk, &switch.signal())
+                    .await
+            {
+                continue;
+            }
+            let ended = tokio::select! {
+                read = reads.changed() => match read {
+                    Ok(()) => continue,
+                    Err(_) => return,
+                },
+                // Nobody else reads a milestone that left the queue while it was interrupted.
+                () = tokio::time::sleep(self.config.interval), if on && !desk.resume.is_empty() => {
+                    continue;
+                }
+                changed = state.wait_for(|s| Orders::from(s) != orders) => match changed {
+                    Ok(_) => continue,
+                    Err(_) => return,
+                },
+                Some(ended) = desk.tasks.join_next_with_id() => ended,
+            };
+            match ended {
+                Ok((id, ())) => {
+                    desk.issues.remove(&id);
+                }
+                Err(error) => {
+                    tracing::error!("an issue's task ended: {error}");
+                    if let Some(issue) = desk.issues.remove(&error.id()) {
+                        let bug = "afterhours itself failed while it ran: see its log";
+                        self.ended(issue, Ending::Failed(bug.to_owned())).await;
                     }
                 }
-                None => None,
-            };
-            let (Some(milestone), Some(job)) = (milestone, job) else {
-                if !idle(&mut state, &mut reads).await {
-                    return;
-                }
-                continue;
-            };
-            if signal.is_requested() {
-                resume = interrupted;
-                continue;
-            }
-            // Show the issue as running before any work on it, so a Pause from now on lets it
-            // finish. A state that drops the step was paused or stopped while GitHub was
-            // read: skip the issue.
-            let number = job.issue.number;
-            let mut issue = issue_ref(&job.issue);
-            issue.pr = open_pr(&job.issue).map(pr_link);
-            let log = (job.begin == Stage::Implement)
-                .then(|| format!("/api/transcripts/{number}/setup.log"));
-            self.reads.busy.send_replace(Some(number));
-            self.started(&issue, job.begin.step(), log).await;
-            if state
-                .borrow()
-                .running
-                .as_ref()
-                .is_none_or(|running| running.issue.number != number)
-            {
-                self.reads.busy.send_replace(None);
-                // The next Start goes on with an interrupted issue.
-                resume = interrupted;
-                continue;
-            }
-            if let Some(merges) = &job.merges {
-                tidy.taken.insert(merges.clone());
-            }
-            let ending = self.run_issue(&milestone, job, signal).await;
-            self.kill.lock().expect("kill lock poisoned").take();
-            tracing::info!(issue = number, ?ending, "the issue ended");
-            if matches!(ending, Ending::Failed(_) | Ending::Killed) {
-                self.keep_claimed(&milestone, number).await;
-            }
-            // The next pick waits until the state shows how this issue ended (a pause).
-            let applied = self.publish(Event::IssueEnded { issue, ending }).await;
-            self.reads.busy.send_replace(None);
-            if !applied {
-                return;
             }
         }
     }
 
-    /// The job to run now. `Ok(None)`: look again at once. `Err`: wait for the next read of
-    /// GitHub.
-    async fn next_job(
-        &self,
-        milestone: &str,
-        resume: &mut Option<StepRecord>,
-        tidy: &mut Tidy,
-        kill: &KillSignal,
-    ) -> Result<Option<Job>, Idle> {
-        let issues = match self.github.milestone_issues(milestone).await {
-            Ok(issues) => issues,
-            Err(error) => {
-                tracing::warn!(%milestone, "cannot read the milestone: {error:#}");
-                return Err(Idle);
-            }
+    /// Finishes what the end of the daemon cut off for the issues that were ending: keeps them
+    /// from being picked again, and tells the owner. Those it cannot do stay on the list.
+    async fn finish_endings(&self, desk: &mut Desk) {
+        if desk.ending.is_empty() {
+            return;
+        }
+        // The owner handed the others back meanwhile.
+        let Ok(running) = with_store(&self.store, |store| store.running()).await else {
+            return;
         };
-        if let Some(step) = resume.take() {
-            let job = self.resume_job(step, &issues).await;
-            if job.is_none() {
+        desk.ending
+            .retain(|on| running.iter().any(|(issue, _)| *issue == on.issue));
+        for unended in std::mem::take(&mut desk.ending) {
+            if let Err(error) = self.finish_ending(&unended).await {
+                tracing::warn!(
+                    issue = unended.issue,
+                    "cannot finish its end yet: {error:#}"
+                );
+                desk.ending.push(unended);
+            }
+        }
+    }
+
+    async fn finish_ending(&self, unended: &Unended) -> anyhow::Result<()> {
+        let number = unended.issue;
+        let issues = self.github.milestone_issues(&unended.milestone).await?;
+        let found = issues.iter().find(|issue| issue.number == number);
+        let Some(issue) = found.filter(|issue| issue.open) else {
+            self.forget_running(number).await;
+            return Ok(());
+        };
+        let mut ending = unended.ending.clone();
+        if let Some(Ending::Stopped(question)) = &mut ending {
+            if !issue.has_label(picker::NEEDS_DESIGN) {
+                self.github.add_label(number, picker::NEEDS_DESIGN).await?;
+            }
+            *question = self.question(number, None).await;
+        } else if issue.assignees.is_empty() {
+            self.github.assign(number, &self.config.owner).await?;
+        }
+        match ending {
+            Some(ending) => {
+                let mut issue_ref = issue_ref(issue);
+                issue_ref.pr = open_pr(issue).map(pr_link);
+                self.publish(Event::IssueEnded {
+                    issue: issue_ref,
+                    ending,
+                })
+                .await;
+            }
+            None => self.forget_running(number).await,
+        }
+        Ok(())
+    }
+
+    /// The run log no longer goes on with this issue after a restart.
+    async fn forget_running(&self, issue: u64) {
+        if let Err(error) = with_store(&self.store, move |store| store.set_ended(issue)).await {
+            tracing::error!("cannot write the run log: {error:#}");
+        }
+    }
+
+    /// Fills the free places with issues. `true`: look again at once. `false`: nothing more to
+    /// do until something changes.
+    async fn take_issues(
+        self: &Arc<Self>,
+        orders: &Orders,
+        state: &watch::Receiver<DashboardState>,
+        desk: &mut Desk,
+        kill: &KillSignal,
+    ) -> bool {
+        let mut titles = orders.queue.clone();
+        for interrupted in &desk.resume {
+            if !titles.contains(&interrupted.milestone) {
+                titles.push(interrupted.milestone.clone());
+            }
+        }
+        // A refused start is worth another look only when the owner's orders changed.
+        let reordered = || Orders::from(&*state.borrow()) != *orders;
+        // No issue's own merge comes between this read and what the pass does with it.
+        let turn = self.merging.lock().await;
+        // An issue that ends from here on looks as it did before it ended, so it waits for the
+        // next read, like one that is not kept assigned yet.
+        let mut before = self.reads.busy();
+        before.extend(desk.ending.iter().map(|unended| Busy {
+            number: unended.issue,
+            milestone: Some(unended.milestone.clone()),
+            auto_merge: true,
+            merging: false,
+        }));
+        let busy = || {
+            let mut busy = self.reads.busy();
+            let ended = |on: &&Busy| !busy.iter().any(|now| now.number == on.number);
+            let ended: Vec<Busy> = before.iter().filter(ended).cloned().collect();
+            busy.extend(ended);
+            busy
+        };
+        let (issues, errors) = read_milestones(&*self.github, &titles).await;
+
+        // First what a restart interrupted. One whose milestone cannot be read now waits.
+        let had = desk.resume.len();
+        match with_store(&self.store, |store| store.running()).await {
+            // The owner handed the others back meanwhile.
+            Ok(running) => desk
+                .resume
+                .retain(|on| running.iter().any(|(issue, _)| *issue == on.step.issue)),
+            Err(error) => {
+                tracing::error!("cannot read the run log: {error:#}");
+                return false;
+            }
+        }
+        while let Some(index) = desk
+            .resume
+            .iter()
+            .position(|interrupted| !errors.contains_key(&interrupted.milestone))
+        {
+            let interrupted = desk.resume.remove(index);
+            let step = interrupted.step.clone();
+            let number = step.issue;
+            match self.resume_job(step, &issues).await {
+                Some(job) => {
+                    let launched = self.launch(job, true, state, desk).await;
+                    if launched != Launched::Yes {
+                        // The next Start goes on with it.
+                        desk.resume.insert(index, interrupted);
+                        return launched == Launched::Refused && reordered();
+                    }
+                }
+                None => self.forget_running(number).await,
+            }
+        }
+        let left = desk.resume.len();
+        self.reads.interrupted.store(left, Ordering::SeqCst);
+        if left < had {
+            if desk.resume.is_empty() {
                 self.publish(Event::NothingToResume).await;
             }
-            return Ok(job);
+            return true;
         }
+        if orders.run_state != RunState::Running {
+            return false;
+        }
+
         let log = match with_store(&self.store, |store| store.last_steps()).await {
             Ok(log) => log,
             Err(error) => {
                 tracing::error!("cannot read the run log: {error:#}");
-                return Err(Idle);
+                return false;
             }
         };
-        match self.between_issues(&issues, &log, tidy, kill).await {
+        let between = self
+            .between_issues(&issues, &log, &busy(), &mut desk.tidy, kill)
+            .await;
+        drop(turn);
+        match between {
             Between::Nothing => {}
             Between::Changed => {
                 self.reads.outdated();
-                return Ok(None);
+                return true;
             }
-            Between::Finish(job) => return Ok(Some(*job)),
+            // It needs a place like any other issue. A session that waits for the usage limit
+            // does not matter: most need no session.
+            Between::Finish(job) if desk.tasks.len() < orders.parallel => {
+                return match self.launch(*job, false, state, desk).await {
+                    Launched::Yes => true,
+                    Launched::Refused => reordered(),
+                    Launched::HandedBack => false,
+                };
+            }
+            Between::Finish(_) => {}
         }
-        let choice = picker::choose(
-            &issues,
-            milestone,
-            &self.config.owner,
-            self.config.max_waiting_prs,
-            &log,
-        );
-        match choice {
-            Choice::Start(pick) => {
-                let last = log.get(&pick.issue.number);
-                Ok(Some(start_job(pick.issue, pick.base, last, |step| {
-                    self.session_id_of(step)
-                })))
+        loop {
+            let next = picker::choose(
+                &issues,
+                &orders.queue,
+                &self.config.owner,
+                self.config.max_waiting_prs,
+                &log,
+                &busy(),
+            );
+            self.publish(Event::Holds(next.holds)).await;
+            if orders.limited || desk.tasks.len() >= orders.parallel {
+                return false;
             }
-            Choice::Continue { issue, step } => {
-                let last = log.get(&issue.number);
-                Ok(continue_job(issue, step, last, |step| {
-                    self.session_id_of(step)
-                }))
-            }
-            Choice::Hold(hold) => {
-                self.publish(Event::Hold(Some(hold))).await;
-                Err(Idle)
-            }
-            Choice::Idle => {
-                self.publish(Event::Hold(None)).await;
-                Err(Idle)
+            let session = |step: &StepRecord| self.session_id_of(step);
+            let job = match next.choice {
+                Choice::Start(pick) => {
+                    let last = log.get(&pick.issue.number);
+                    start_job(pick.issue, pick.base, last, session)
+                }
+                Choice::Continue { issue, step } => {
+                    match continue_job(issue, step, log.get(&issue.number), session) {
+                        Some(job) => job,
+                        None => return false,
+                    }
+                }
+                Choice::Idle => return false,
+            };
+            match self.launch(job, false, state, desk).await {
+                Launched::Yes => {}
+                Launched::Refused => return reordered(),
+                Launched::HandedBack => return false,
             }
         }
+    }
+
+    /// Shows the job's issue as running and starts its task, unless an order of the owner's
+    /// came first: then nothing happened to the issue.
+    async fn launch(
+        self: &Arc<Self>,
+        job: Job,
+        resumed: bool,
+        state: &watch::Receiver<DashboardState>,
+        desk: &mut Desk,
+    ) -> Launched {
+        let number = job.issue.number;
+        let never = &self.config.no_auto_merge_labels;
+        let busy = Busy {
+            number,
+            milestone: job.issue.milestone.clone(),
+            auto_merge: job.issue.has_label(picker::AUTO_MERGE)
+                && !never.iter().any(|label| job.issue.has_label(label)),
+            merging: job.begin == Stage::Merge,
+        };
+        if !self.reads.take(busy) {
+            return Launched::HandedBack;
+        }
+        let switch = KillSwitch::default();
+        let signal = switch.signal();
+        self.kills
+            .lock()
+            .expect("kill lock poisoned")
+            .issues
+            .insert(number, switch);
+        // Show the issue as running before any work on it, so a Pause from now on lets it
+        // finish.
+        let mut issue = issue_ref(&job.issue);
+        issue.pr = open_pr(&job.issue).map(pr_link);
+        self.publish(Event::IssueStarted {
+            issue: issue.clone(),
+            step: job.begin.step(),
+            at: now_unix(),
+            transcript: (job.begin == Stage::Implement)
+                .then(|| format!("/api/transcripts/{number}/setup.log")),
+            resumed,
+        })
+        .await;
+        // The state does not take one after a pause. One that a Stop ended since goes through
+        // its run, which ends at once, so that it is recorded and stays with the owner.
+        if !state.borrow().runs(number) && !signal.is_requested() {
+            self.leave(number);
+            return Launched::Refused;
+        }
+        if let Some(merges) = &job.merges {
+            desk.tidy.taken.insert(merges.clone());
+        }
+        let worker = Arc::clone(self);
+        let shown = issue.clone();
+        let task = desk.tasks.spawn(async move {
+            let ending = worker.run_issue(job, signal).await;
+            match &ending {
+                // The whole question is too long for the log.
+                Ending::Stopped(_) => tracing::info!(issue = number, "stopped with a question"),
+                _ => tracing::info!(issue = number, ?ending, "the issue ended"),
+            }
+            if matches!(ending, Ending::Failed(_) | Ending::Killed) {
+                worker
+                    .keep_claimed(issue.milestone.as_deref().unwrap_or_default(), number)
+                    .await;
+            }
+            worker.ended(issue, ending).await;
+        });
+        desk.issues.insert(task.id(), shown);
+        Launched::Yes
+    }
+
+    /// Reports how an issue ended. The next pick waits until the state shows it (a pause).
+    async fn ended(&self, issue: IssueRef, ending: Ending) {
+        let number = issue.number;
+        self.publish(Event::IssueEnded { issue, ending }).await;
+        self.leave(number);
+    }
+
+    /// The worker is done with the issue.
+    fn leave(&self, number: u64) {
+        self.kills
+            .lock()
+            .expect("kill lock poisoned")
+            .issues
+            .remove(&number);
+        self.reads.busy.send_modify(|on| {
+            on.remove(&number);
+        });
     }
 
     /// The job that goes on with the issue a restart interrupted, or `None` (with the step
@@ -1536,7 +2351,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             self.end_row(step.id, store::Outcome::Stopped).await;
             self.publish(Event::IssueEnded {
                 issue: issue_ref(issue),
-                ending: Ending::Stopped,
+                ending: Ending::Stopped(self.question(issue.number, None).await),
             })
             .await;
             return None;
@@ -1595,37 +2410,50 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         if job.begin.step() == step.step {
             job.row = Some((step.id, step.attempt));
         } else {
+            self.return_messages(step.id).await;
             self.end_row(step.id, store::Outcome::Killed).await;
         }
         Some(job)
     }
 
-    /// Takes one issue through its worktree, implement, review, CI and the merge, from where
-    /// its job begins.
-    async fn run_issue(&self, milestone: &str, job: Job, kill: KillSignal) -> Ending {
+    /// Takes one issue through its steps. One that fails after the owner's Stop was stopped.
+    async fn run_issue(&self, job: Job, kill: KillSignal) -> Ending {
         let mut ctx = IssueCtx {
-            milestone: milestone.to_owned(),
+            milestone: job.issue.milestone.clone().unwrap_or_default(),
             number: job.issue.number,
             issue: issue_ref(&job.issue),
             worktree: self.workspace.path(&job.branch),
             branch: job.branch.clone(),
             kill,
         };
+        let ending = self.take_through(&mut ctx, job).await;
+        if !matches!(ending, Ending::Failed(_)) || !ctx.kill.is_requested() {
+            return ending;
+        }
+        match ctx.issue.pr {
+            Some(_) => self.stopped_before_the_merge(&ctx).await,
+            None => Ending::Killed,
+        }
+    }
+
+    /// Takes one issue through its worktree, implement, review, CI and the merge, from where
+    /// its job begins.
+    async fn take_through(&self, ctx: &mut IssueCtx, job: Job) -> Ending {
         // The first step's row comes before everything else, the claim included: whatever
         // ends the run, the run log knows that this round began.
         let mut row = match job.row {
             Some(row) => Some(row),
             None if job.begin == Stage::Merge => None,
-            None => match self.open_row(&ctx, job.begin.step()).await {
+            None => match self.open_row(ctx, job.begin.step()).await {
                 Ok(row) => Some(row),
                 Err(ending) => return ending,
             },
         };
-        ctx.worktree = match self.set_up(&ctx, &job).await {
+        ctx.worktree = match self.set_up(ctx, &job).await {
             Ok(worktree) => worktree,
             Err(ending) => {
                 if job.begin == Stage::Merge {
-                    row = self.open_row(&ctx, Step::Ci).await.ok();
+                    row = self.open_row(ctx, Step::Ci).await.ok();
                 }
                 return self.ended_early(row, ending).await;
             }
@@ -1643,13 +2471,13 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             }
             let start = start_of(&job, fresh);
             if let Err(ending) = self
-                .implement(&ctx, job.issue.comment_count, row.take(), start)
+                .implement(ctx, job.issue.comment_count, row.take(), start)
                 .await
             {
                 return ending;
             }
         }
-        let pr = match self.open_pr(&ctx).await {
+        let pr = match self.open_pr(ctx).await {
             Ok(pr) => pr,
             Err(ending) => return self.ended_early(row, ending).await,
         };
@@ -1662,7 +2490,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             } else {
                 Start::Fresh(fresh)
             };
-            if let Err(ending) = self.review(&ctx, row.take(), start).await {
+            if let Err(ending) = self.review(ctx, row.take(), start).await {
                 return ending;
             }
         }
@@ -1676,12 +2504,12 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     resume => Some(resume),
                 };
             }
-            let ending = self.ci(&ctx, pr, round).await;
+            let ending = self.ci(ctx, pr, round).await;
             if ending != Ending::Done {
                 return ending;
             }
         }
-        self.merge_or_hand_over(&ctx, pr).await
+        self.merge_or_hand_over(ctx, pr).await
     }
 
     /// Claims the job's issue, when no session will, and gets its worktree ready.
@@ -1740,18 +2568,44 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     /// gone; a merge GitHub refused is not tried again at the same head.
     ///
     /// It merges one PR per read: the merge puts the others behind their base, which only a
-    /// new read shows. A Stop or Pause (`kill`) ends the pass before its next write.
+    /// new read shows. Issues that run are left alone: their own run merges them. A Stop or
+    /// Pause (`kill`) ends the pass before its next write.
     async fn between_issues(
         &self,
         issues: &[Issue],
         log: &LastSteps,
+        busy: &[Busy],
         tidy: &mut Tidy,
         kill: &KillSignal,
     ) -> Between {
         let mut changed = false;
         let mut finish = None;
-        for issue in issues {
+        let retry = std::mem::take(&mut *self.reads.retry_merge.lock().expect("lock poisoned"));
+        for issue in issues.iter().filter(|issue| retry.contains(&issue.number)) {
             for pr in &issue.pull_requests {
+                tidy.taken.retain(|(number, _)| *number != pr.number);
+            }
+        }
+        // Two at a time would only put each other behind again.
+        let finishing = busy.iter().any(|on| on.merging);
+        let runs = |number: u64| busy.iter().any(|on| on.number == number);
+        // Another issue may list the PR or the branch a session works on too.
+        let in_use: Vec<&PullRequest> = issues
+            .iter()
+            .filter(|issue| runs(issue.number))
+            .flat_map(|issue| &issue.pull_requests)
+            .collect();
+        let taken_branches: Vec<&str> = busy
+            .iter()
+            .filter_map(|on| log.get(&on.number)?.branch.as_deref())
+            .chain(in_use.iter().map(|pr| pr.head_branch.as_str()))
+            .collect();
+        let free = |pr: &&PullRequest| {
+            !in_use.iter().any(|used| used.number == pr.number)
+                && !taken_branches.contains(&pr.head_branch.as_str())
+        };
+        for issue in issues.iter().filter(|issue| !runs(issue.number)) {
+            for pr in issue.pull_requests.iter().filter(free) {
                 if kill.is_requested() {
                     return Between::Changed;
                 }
@@ -1777,6 +2631,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         let decision = picker::merge_decision(
                             issue,
                             pr,
+                            issues,
                             &self.config.owner,
                             &self.config.no_auto_merge_labels,
                             log,
@@ -1801,10 +2656,13 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                                     }
                                 }
                             }
-                            MergeDecision::UpdateBranch if finish.is_none() => {
+                            MergeDecision::UpdateBranch | MergeDecision::Conflict
+                                if finish.is_none() && !finishing =>
+                            {
                                 finish = Some(finish_job(issue, pr));
                             }
                             MergeDecision::UpdateBranch
+                            | MergeDecision::Conflict
                             | MergeDecision::Undecided
                             | MergeDecision::Wait(_) => {}
                         }
@@ -1903,9 +2761,16 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     /// leaves it to the owner, whose "waiting for your merge" group shows it.
     async fn merge_or_hand_over(&self, ctx: &IssueCtx, pr: u64) -> Ending {
         let mut updates = 0;
+        // Counts the most issues that ran at once: those that are through by now put this PR
+        // behind too.
+        let mut most = 0;
         let mut undecided = 0;
+        let mut resolved = false;
         let mut kill = ctx.kill.clone();
         loop {
+            most = MAX_UPDATES.saturating_mul(self.running()).max(most);
+            // Until this round's merge or update is through, no other issue merges.
+            let turn = self.merging.lock().await;
             if kill.is_requested() {
                 return self.stopped_before_the_merge(ctx).await;
             }
@@ -1949,6 +2814,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 }
                 MergeDecision::Undecided => {
                     undecided += 1;
+                    drop(turn);
                     tokio::select! {
                         () = tokio::time::sleep(self.config.interval) => {}
                         () = kill.requested() => {}
@@ -1960,10 +2826,31 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         Err(error) => Ending::Failed(format!("cannot merge PR #{pr}: {error:#}")),
                     };
                 }
+                MergeDecision::Conflict if resolved => {
+                    // The failed step also keeps the next pass from trying again.
+                    self.failed_step(ctx).await;
+                    return Ending::Failed(format!(
+                        "PR #{pr} conflicts with main, and the session could not resolve it"
+                    ));
+                }
+                MergeDecision::Conflict => {
+                    drop(turn);
+                    tracing::info!(issue = ctx.number, pr, "conflicts with main");
+                    resolved = true;
+                    undecided = 0;
+                    let round = CiRound {
+                        fix: Some(Start::Fresh(conflict_prompt(pr))),
+                        ..CiRound::default()
+                    };
+                    let ending = self.ci(ctx, pr, round).await;
+                    if ending != Ending::Done {
+                        return ending;
+                    }
+                }
                 MergeDecision::UpdateBranch => {
-                    if updates >= MAX_UPDATES {
+                    if updates >= most {
                         return Ending::Failed(format!(
-                            "PR #{pr} fell behind main {MAX_UPDATES} times while CI ran: \
+                            "PR #{pr} fell behind main {updates} times while CI ran: \
                              merge it yourself"
                         ));
                     }
@@ -1973,6 +2860,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                             "cannot update PR #{pr} with main: {error:#}"
                         ));
                     }
+                    drop(turn);
                     tracing::info!(issue = ctx.number, pr, "updated with main");
                     updates += 1;
                     undecided = 0;
@@ -1986,6 +2874,18 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     }
                 }
             }
+        }
+    }
+
+    /// How many issues run now.
+    fn running(&self) -> u32 {
+        u32::try_from(self.reads.busy.borrow().len().max(1)).unwrap_or(u32::MAX)
+    }
+
+    /// Records that the merge failed between two steps.
+    async fn failed_step(&self, ctx: &IssueCtx) {
+        if let Ok((row, _)) = self.open_row(ctx, Step::Ci).await {
+            self.end_row(row, store::Outcome::Failed).await;
         }
     }
 
@@ -2042,6 +2942,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             }
         };
         let outcome = implement_outcome(comments_before, &after);
+        let new = Some(after.comment_count.saturating_sub(comments_before));
         self.end_row(row, outcome).await;
         match outcome {
             store::Outcome::Done => {
@@ -2055,10 +2956,10 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 Ok(())
             }
             store::Outcome::Stopped if after.has_label(picker::NEEDS_DESIGN) => {
-                Err(Ending::Stopped)
+                Err(Ending::Stopped(self.question(ctx.number, new).await))
             }
             store::Outcome::Stopped => Err(match self.add_needs_design(ctx).await {
-                Ok(()) => Ending::Stopped,
+                Ok(()) => Ending::Stopped(self.question(ctx.number, new).await),
                 Err(error) => Ending::Failed(format!(
                     "stopped with a question on the issue, but cannot add needs-design: \
                      {error:#}"
@@ -2293,6 +3194,21 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             timeout: self.config.step_timeout,
             kill: ctx.kill.clone(),
         };
+        // What the owner wrote on the dashboard goes to the issue's next session, whichever it
+        // is.
+        let messages = self.take_messages(ctx.number, row).await;
+        let start = match start {
+            Start::Fresh(prompt) => Start::Fresh(prompt + &messages),
+            Start::Resume {
+                session_id,
+                prompt,
+                fresh,
+            } => Start::Resume {
+                session_id,
+                prompt: prompt + &messages,
+                fresh: fresh + &messages,
+            },
+        };
         let (mut result, fresh_prompt) = match start {
             Start::Fresh(prompt) => (self.runner.run(spec(prompt.clone())).await, prompt),
             Start::Resume {
@@ -2323,12 +3239,14 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    self.return_messages(row).await;
                     self.end_row(row, store::Outcome::Failed).await;
                     return Err(Ending::Failed(format!("cannot run claude: {error:#}")));
                 }
             };
-            if let Some(session_id) = &outcome.session_id {
-                self.record_session(row, session_id).await;
+            match &outcome.session_id {
+                Some(session_id) => self.record_session(row, session_id).await,
+                None => self.return_messages(row).await,
             }
             let End::UsageLimit { resets_at } = outcome.end else {
                 return Ok(outcome);
@@ -2340,7 +3258,8 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 Some(_) => now + LIMIT_AGAIN_SECONDS,
                 None => now + LIMIT_RETRY_SECONDS,
             };
-            self.publish(Event::WaitingForLimit { until }).await;
+            let issue = ctx.number;
+            self.publish(Event::WaitingForLimit { issue, until }).await;
             let mut kill = ctx.kill.clone();
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(until - now)) => {}
@@ -2363,6 +3282,47 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 }
                 None => self.runner.run(spec(fresh_prompt.clone())).await,
             };
+        }
+    }
+
+    /// What the issue's session asked in one of the `new` comments, if the driver can tell. A
+    /// restart does not know how many are new: then only a marked one after the owner's last
+    /// words counts.
+    async fn question(&self, issue: u64, new: Option<u32>) -> Option<String> {
+        let comments = match self.github.recent_comments(issue).await {
+            Ok(comments) => comments,
+            Err(error) => {
+                tracing::warn!(issue, "cannot read the question: {error:#}");
+                return None;
+            }
+        };
+        let new = match new {
+            Some(new) => new as usize,
+            None => {
+                let marked = |comment: &&CommentText| comment.body.contains(plugin::MARK);
+                comments.iter().rev().take_while(marked).count()
+            }
+        };
+        question_of(&comments, &self.config.owner, new)
+    }
+
+    /// The owner's messages to the issue that no session got yet, ready to add to a prompt;
+    /// empty when there are none.
+    async fn take_messages(&self, issue: u64, row: i64) -> String {
+        match with_store(&self.store, move |store| store.take_messages(issue, row)).await {
+            Ok(messages) if messages.is_empty() => String::new(),
+            Ok(messages) => format!("\n\n{MESSAGE_INTRO}\n\n{}", messages.join("\n\n")),
+            Err(error) => {
+                tracing::error!(issue, "cannot read the owner's messages: {error:#}");
+                String::new()
+            }
+        }
+    }
+
+    /// The session of step `row` never began: the issue's next one gets the messages.
+    async fn return_messages(&self, row: i64) {
+        if let Err(error) = with_store(&self.store, move |store| store.return_messages(row)).await {
+            tracing::error!("cannot keep the owner's messages: {error:#}");
         }
     }
 
@@ -2456,9 +3416,13 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             match self.read_issue_once(ctx).await {
                 Ok(issue) => return Ok(issue),
                 Err(error) if tries >= 2 => return Err(error),
-                Err(_) => {
+                Err(error) => {
                     tries += 1;
-                    tokio::time::sleep(self.config.interval).await;
+                    let mut kill = ctx.kill.clone();
+                    tokio::select! {
+                        () = tokio::time::sleep(self.config.interval) => {}
+                        () = kill.requested() => return Err(error),
+                    }
                 }
             }
         }
@@ -2471,22 +3435,6 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             .into_iter()
             .find(|issue| issue.number == ctx.number)
             .ok_or_else(|| anyhow::anyhow!("#{} is no longer in the milestone", ctx.number))
-    }
-}
-
-/// Nothing to do until the next read of GitHub.
-struct Idle;
-
-/// Waits until GitHub was read again or the run state changed. `false` when the driver
-/// task has ended.
-async fn idle(
-    state: &mut watch::Receiver<DashboardState>,
-    reads: &mut watch::Receiver<u64>,
-) -> bool {
-    let run_state = state.borrow_and_update().run_state;
-    tokio::select! {
-        read = reads.changed() => read.is_ok(),
-        changed = state.wait_for(|s| s.run_state != run_state) => changed.is_ok(),
     }
 }
 
@@ -2662,6 +3610,31 @@ fn fix_ci_prompt(pr: u64, handed_back: bool) -> String {
     prompt
 }
 
+fn conflict_prompt(pr: u64) -> String {
+    format!("/{}:fix-ci {pr}\n\n{CONFLICT_NOTE}", plugin::NAME)
+}
+
+/// What a session asked: its newest comment, without the mark sessions leave. They post from
+/// the owner's account. Of the `new` comments since the session began, one without the mark
+/// counts too, because a project's own implement prompt may not ask for it.
+fn question_of(comments: &[CommentText], owner: &str, new: usize) -> Option<String> {
+    let by_owner = |comment: &&CommentText| {
+        let author = comment.author.as_deref();
+        author.is_some_and(|login| login.eq_ignore_ascii_case(owner))
+    };
+    let since = &comments[comments.len().saturating_sub(new)..];
+    let marked = |comment: &&CommentText| comment.body.contains(plugin::MARK);
+    let asked = since
+        .iter()
+        .rev()
+        .filter(by_owner)
+        .find(marked)
+        .or_else(|| since.iter().rev().find(by_owner))?;
+    let text = asked.body.replace(plugin::MARK, "");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// The session id a transcript reports, if it has one.
 fn session_id_in(transcript: &Path) -> Option<String> {
     let text = std::fs::read_to_string(transcript).ok()?;
@@ -2683,7 +3656,7 @@ mod tests {
 
     fn start(milestone: &str) -> Command {
         Command::Start {
-            milestone: milestone.to_owned(),
+            milestone: Some(milestone.to_owned()),
         }
     }
 
@@ -2694,21 +3667,36 @@ mod tests {
     }
 
     fn with_running_issue(mut state: DashboardState) -> DashboardState {
-        state.running = Some(RunningIssue {
-            issue: IssueRef::new(7, "Add the picker", "https://github.com/o/r/issues/7"),
+        state.running.push(running(7));
+        state
+    }
+
+    fn running(number: u64) -> RunningIssue {
+        RunningIssue {
+            issue: issue_ref(number),
             step: Step::Implement,
             step_started_at: 0,
             transcript: None,
             waiting_for_limit_until: None,
-        });
-        state
+        }
+    }
+
+    /// The worker takes issue `number` of M1.
+    fn taken(number: u64) -> Event {
+        Event::IssueStarted {
+            issue: issue_ref(number),
+            step: Step::Implement,
+            at: 5,
+            transcript: None,
+            resumed: false,
+        }
     }
 
     #[test]
     fn start_from_idle_runs_on_the_milestone() {
         let state = running_on(" M1 ");
         assert_eq!(state.run_state, RunState::Running);
-        assert_eq!(state.milestone.as_deref(), Some("M1"));
+        assert_eq!(state.queue(), ["M1"]);
     }
 
     #[test]
@@ -2719,10 +3707,215 @@ mod tests {
     }
 
     #[test]
-    fn start_while_running_is_rejected_and_keeps_the_milestone() {
+    fn start_while_running_queues_another_milestone_and_rejects_the_same() {
         let mut state = running_on("M1");
-        assert!(apply(&mut state, start("M2")).is_err());
-        assert_eq!(state.milestone.as_deref(), Some("M1"));
+        assert!(apply(&mut state, start("M1")).is_err());
+        assert!(apply(&mut state, Command::Start { milestone: None }).is_err());
+        apply(&mut state, start("M2")).unwrap();
+        assert_eq!(state.queue(), ["M1", "M2"]);
+        assert_eq!(state.run_state, RunState::Running);
+    }
+
+    #[test]
+    fn start_without_a_milestone_needs_a_queue() {
+        let mut state = DashboardState::default();
+        let go = Command::Start { milestone: None };
+        assert!(apply(&mut state, go.clone()).is_err());
+        apply(&mut state, queue("M1")).unwrap();
+        assert_eq!(state.run_state, RunState::Idle, "queueing starts nothing");
+        apply(&mut state, go).unwrap();
+        assert_eq!(state.run_state, RunState::Running);
+    }
+
+    fn queue(milestone: &str) -> Command {
+        Command::Queue {
+            milestone: milestone.to_owned(),
+        }
+    }
+
+    fn unqueue(milestone: &str) -> Command {
+        Command::Unqueue {
+            milestone: milestone.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_queue_takes_each_milestone_once_and_keeps_the_owners_order() {
+        let mut state = running_on("M1");
+        apply(&mut state, queue("M2")).unwrap();
+        apply(&mut state, queue(" M3 ")).unwrap();
+        assert!(apply(&mut state, queue("M2")).is_err());
+        assert!(apply(&mut state, queue(" ")).is_err());
+
+        let to = |milestone: &str, to| Command::Move {
+            milestone: milestone.to_owned(),
+            to,
+        };
+        apply(&mut state, to("M3", 0)).unwrap();
+        assert_eq!(state.queue(), ["M3", "M1", "M2"]);
+        apply(&mut state, to("M3", 99)).unwrap();
+        assert_eq!(state.queue(), ["M1", "M2", "M3"]);
+        assert!(apply(&mut state, to("M9", 0)).is_err());
+        assert!(apply(&mut state, unqueue("M9")).is_err());
+    }
+
+    #[test]
+    fn a_running_issue_of_a_removed_milestone_finishes() {
+        let mut state = with_running_issue(running_on("M1"));
+        apply(&mut state, queue("M2")).unwrap();
+        apply(&mut state, unqueue("M1")).unwrap();
+        assert_eq!(state.run_state, RunState::Running);
+        assert!(state.runs(7));
+
+        // With nothing left to go on with, the pipeline ends with its last issue.
+        apply(&mut state, unqueue("M2")).unwrap();
+        assert_eq!(state.run_state, RunState::Pausing);
+        apply_event(&mut state, &mut 0, ended(7, Ending::Done));
+        assert_eq!(state.run_state, RunState::Idle);
+
+        let mut state = running_on("M1");
+        apply(&mut state, unqueue("M1")).unwrap();
+        assert_eq!(state.run_state, RunState::Idle, "at once when nothing runs");
+    }
+
+    #[test]
+    fn a_removed_milestone_takes_githubs_flags_along() {
+        let mut state = running_on("M1");
+        state.needs_you = vec![flag(1, "alice")];
+        apply_event(&mut state, &mut 0, ended(3, Ending::Failed("x".to_owned())));
+        apply(&mut state, unqueue("M1")).unwrap();
+        let kinds: Vec<NeedsYouKind> = state.needs_you.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, [NeedsYouKind::Failed], "the driver's own stays");
+    }
+
+    #[test]
+    fn issues_at_once_stay_within_the_limits() {
+        let mut state = running_on("M1");
+        for issues in [0, MAX_PARALLEL + 1] {
+            assert!(apply(&mut state, Command::SetParallel { issues }).is_err());
+        }
+        assert_eq!(state.parallel, 1);
+        apply(&mut state, Command::SetParallel { issues: 3 }).unwrap();
+        assert_eq!(state.parallel, 3);
+    }
+
+    #[test]
+    fn stopping_one_issue_leaves_the_others_running() {
+        let mut state = with_running_issue(running_on("M1"));
+        state.running.push(running(8));
+        let stop = |issue| Command::Stop { issue: Some(issue) };
+        apply(&mut state, stop(7)).unwrap();
+        assert_eq!(state.run_state, RunState::Running);
+        assert!(state.runs(8) && !state.runs(7));
+        assert_eq!(state.needs_you[0].issue.number, 7);
+        assert!(apply(&mut state, stop(7)).is_err(), "it runs no more");
+
+        // The last one a pause waited for ends the pause.
+        apply(&mut state, Command::Pause).unwrap();
+        apply(&mut state, stop(8)).unwrap();
+        assert_eq!(state.run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn stopping_everything_puts_every_running_issue_in_needs_you() {
+        let mut state = with_running_issue(running_on("M1"));
+        state.running.push(running(8));
+        apply(&mut state, Command::Stop { issue: None }).unwrap();
+        assert_eq!(state.run_state, RunState::Stopped);
+        let stopped: Vec<u64> = state.needs_you.iter().map(|i| i.issue.number).collect();
+        assert_eq!(stopped, [7, 8]);
+    }
+
+    #[test]
+    fn a_pause_waits_for_every_running_issue() {
+        let mut state = with_running_issue(running_on("M1"));
+        state.running.push(running(8));
+        apply(&mut state, Command::Pause).unwrap();
+        apply_event(&mut state, &mut 0, ended(7, Ending::Done));
+        assert_eq!(state.run_state, RunState::Pausing);
+        apply_event(&mut state, &mut 0, ended(8, Ending::Done));
+        assert_eq!(state.run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn two_failures_pause_once_the_other_issues_are_through() {
+        let mut state = with_running_issue(running_on("M1"));
+        state.running.extend([running(8), running(9)]);
+        let mut failures = 0;
+        for number in [7, 8] {
+            let failed = Ending::Failed("x".to_owned());
+            apply_event(&mut state, &mut failures, ended(number, failed));
+        }
+        assert_eq!(state.run_state, RunState::Pausing);
+        assert!(state.runs(9));
+        apply_event(&mut state, &mut failures, ended(9, Ending::Done));
+        assert_eq!(state.run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn an_issue_taken_after_a_pause_does_not_run_unless_it_was_interrupted() {
+        let mut state = with_running_issue(running_on("M1"));
+        apply(&mut state, Command::Pause).unwrap();
+        apply_event(&mut state, &mut 0, taken(8));
+        assert!(!state.runs(8));
+        let resumed = Event::IssueStarted {
+            issue: issue_ref(8),
+            step: Step::Review,
+            at: 5,
+            transcript: None,
+            resumed: true,
+        };
+        apply_event(&mut state, &mut 0, resumed.clone());
+        assert!(state.runs(8));
+
+        apply(&mut state, Command::Stop { issue: None }).unwrap();
+        apply_event(&mut state, &mut 0, resumed);
+        assert!(state.running.is_empty(), "a stop holds for it too");
+    }
+
+    #[test]
+    fn each_milestone_has_its_own_read() {
+        let mut state = running_on("M1");
+        apply(&mut state, queue("M2")).unwrap();
+        let of = |number, milestone: &str| IssueRef {
+            milestone: Some(milestone.to_owned()),
+            ..issue_ref(number)
+        };
+        let ready = |issue: IssueRef| Groups {
+            needs_you: vec![NeedsYouItem {
+                issue: issue.clone(),
+                ..flag(issue.number, "alice")
+            }],
+            ready_next: vec![issue],
+            ..Groups::default()
+        };
+        let both = Read {
+            milestones: vec![
+                ("M1".to_owned(), Ok(ready(of(1, "M1")))),
+                ("M2".to_owned(), Ok(ready(of(2, "M2")))),
+            ],
+            at: 1,
+            epoch: 0,
+        };
+        apply_read(&mut state, both);
+        assert_eq!(state.needs_you.len(), 2);
+
+        // M2 fails: it keeps its groups and its flags while M1 goes on.
+        let one = Read {
+            milestones: vec![
+                ("M1".to_owned(), Ok(Groups::default())),
+                ("M2".to_owned(), Err("502".to_owned())),
+            ],
+            at: 2,
+            epoch: 0,
+        };
+        apply_read(&mut state, one);
+        assert!(state.milestones[0].ready_next.is_empty());
+        assert_eq!(state.milestones[1].ready_next, [of(2, "M2")]);
+        assert_eq!(state.milestones[1].github_error.as_deref(), Some("502"));
+        assert_eq!(state.milestones[1].synced_at, Some(1));
+        let flagged: Vec<u64> = state.needs_you.iter().map(|i| i.issue.number).collect();
+        assert_eq!(flagged, [2]);
     }
 
     #[test]
@@ -2737,7 +3930,7 @@ mod tests {
         let mut state = with_running_issue(running_on("M1"));
         apply(&mut state, Command::Pause).unwrap();
         assert_eq!(state.run_state, RunState::Pausing);
-        assert!(state.running.is_some());
+        assert!(state.running.len() == 1);
     }
 
     #[test]
@@ -2751,7 +3944,7 @@ mod tests {
         let mut state = with_running_issue(running_on("M1"));
         apply(&mut state, Command::Stop { issue: None }).unwrap();
         assert_eq!(state.run_state, RunState::Stopped);
-        assert!(state.running.is_none());
+        assert!(state.running.is_empty());
         assert_eq!(state.needs_you.len(), 1);
         assert_eq!(state.needs_you[0].issue.number, 7);
     }
@@ -2765,11 +3958,14 @@ mod tests {
     }
 
     fn issue_ref(number: u64) -> IssueRef {
-        IssueRef::new(
-            number,
-            "t",
-            format!("https://github.com/o/r/issues/{number}"),
-        )
+        IssueRef {
+            milestone: Some("M1".to_owned()),
+            ..IssueRef::new(
+                number,
+                "t",
+                format!("https://github.com/o/r/issues/{number}"),
+            )
+        }
     }
 
     fn flag(number: u64, login: &str) -> NeedsYouItem {
@@ -2777,13 +3973,13 @@ mod tests {
             issue: issue_ref(number),
             kind: NeedsYouKind::Comment,
             reason: format!("comment from {login}"),
+            question: None,
         }
     }
 
     fn good_read(milestone: &str, groups: Groups, at: u64) -> Read {
         Read {
-            milestone: milestone.to_owned(),
-            result: Ok(groups),
+            milestones: vec![(milestone.to_owned(), Ok(groups))],
             at,
             epoch: 0,
         }
@@ -2804,13 +4000,16 @@ mod tests {
             hand_back: Vec::new(),
         };
         assert!(apply_read(&mut state, good_read("M1", groups.clone(), 50)));
-        assert_eq!(state.ready_next, groups.ready_next);
-        assert_eq!(state.waiting_for_merge, groups.waiting_for_merge);
-        assert_eq!(state.blocked, groups.blocked);
-        assert_eq!(state.done, groups.done);
+        assert_eq!(state.milestones[0].ready_next, groups.ready_next);
+        assert_eq!(
+            state.milestones[0].waiting_for_merge,
+            groups.waiting_for_merge
+        );
+        assert_eq!(state.milestones[0].blocked, groups.blocked);
+        assert_eq!(state.milestones[0].done, groups.done);
         assert_eq!(state.needs_you, groups.needs_you);
-        assert_eq!(state.not_queued, groups.not_queued);
-        assert_eq!(state.synced_at, Some(50));
+        assert_eq!(state.milestones[0].not_queued, groups.not_queued);
+        assert_eq!(state.milestones[0].synced_at, Some(50));
     }
 
     #[test]
@@ -2855,51 +4054,25 @@ mod tests {
         apply_read(&mut state, good_read("M1", groups.clone(), 1));
 
         let failed = Read {
-            milestone: "M1".to_owned(),
-            result: Err("GitHub answered 502".to_owned()),
+            milestones: vec![("M1".to_owned(), Err("GitHub answered 502".to_owned()))],
             at: 2,
             epoch: 0,
         };
         assert!(apply_read(&mut state, failed.clone()));
-        assert_eq!(state.github_error.as_deref(), Some("GitHub answered 502"));
-        assert_eq!(state.ready_next, groups.ready_next);
-        assert_eq!(state.synced_at, Some(1));
+        assert_eq!(
+            state.milestones[0].github_error.as_deref(),
+            Some("GitHub answered 502")
+        );
+        assert_eq!(state.milestones[0].ready_next, groups.ready_next);
+        assert_eq!(state.milestones[0].synced_at, Some(1));
         assert!(
             !apply_read(&mut state, failed),
             "the same error again changes nothing"
         );
 
         apply_read(&mut state, good_read("M1", groups, 3));
-        assert_eq!(state.github_error, None);
-        assert_eq!(state.synced_at, Some(3));
-    }
-
-    #[test]
-    fn start_on_another_milestone_clears_the_groups() {
-        let mut state = running_on("M1");
-        apply_read(
-            &mut state,
-            good_read(
-                "M1",
-                Groups {
-                    ready_next: vec![issue_ref(1)],
-                    ..Groups::default()
-                },
-                1,
-            ),
-        );
-        apply(&mut state, Command::Pause).unwrap();
-        let mut same = state.clone();
-        apply(&mut same, start("M1")).unwrap();
-        assert_eq!(
-            same.ready_next.len(),
-            1,
-            "the same milestone keeps its groups"
-        );
-
-        apply(&mut state, start("M2")).unwrap();
-        assert!(state.ready_next.is_empty());
-        assert_eq!(state.synced_at, None);
+        assert_eq!(state.milestones[0].github_error, None);
+        assert_eq!(state.milestones[0].synced_at, Some(3));
     }
 
     fn test_config() -> DriverConfig {
@@ -2968,31 +4141,33 @@ mod tests {
             idea
         };
         let (driver, github) = spawn_with(FakeGithub::with("M1", vec![idea(1), blocked]));
-        assert_eq!(
-            driver.state().synced_at,
-            None,
-            "nothing is read before Start"
-        );
+        assert!(driver.state().milestones.is_empty(), "nothing is queued");
 
         driver.send(start("M1")).await.unwrap();
-        wait_until(&driver, |state| state.synced_at.is_some()).await;
+        wait_until(&driver, |state| state.milestones[0].synced_at.is_some()).await;
         let state = driver.state();
-        assert_eq!(state.not_queued[0].number, 1);
-        assert_eq!(state.blocked[0].number, 2);
+        assert_eq!(state.milestones[0].not_queued[0].number, 1);
+        assert_eq!(state.milestones[0].blocked[0].number, 2);
 
         let mut closed = issue(1, "owner");
         closed.open = false;
         github.set("M1", vec![closed, idea(2)]);
-        wait_until(&driver, |state| state.done.len() == 1).await;
-        assert_eq!(driver.state().not_queued[0].number, 2);
+        wait_until(&driver, |state| state.milestones[0].done.len() == 1).await;
+        assert_eq!(driver.state().milestones[0].not_queued[0].number, 2);
     }
 
     #[tokio::test]
     async fn a_failed_read_shows_on_the_dashboard() {
         let (driver, _github) = spawn_with(FakeGithub::default());
         driver.send(start("nope")).await.unwrap();
-        wait_until(&driver, |state| state.github_error.is_some()).await;
-        assert!(driver.state().github_error.unwrap().contains("nope"));
+        wait_until(&driver, |state| state.milestones[0].github_error.is_some()).await;
+        assert!(
+            driver.state().milestones[0]
+                .github_error
+                .as_ref()
+                .unwrap()
+                .contains("nope")
+        );
     }
 
     #[tokio::test]
@@ -3021,7 +4196,7 @@ mod tests {
         before.send(Command::Pause).await.unwrap();
 
         let after = start_on(name, FakeGithub::default()).await;
-        assert_eq!(after.state().milestone.as_deref(), Some("v0.1"));
+        assert_eq!(after.state().queue(), ["v0.1"]);
         assert_eq!(after.state().run_state, RunState::Paused);
     }
 
@@ -3089,7 +4264,7 @@ mod tests {
     fn a_green_pr_resets_the_failure_count_and_a_question_leaves_it() {
         let mut state = running_on("M1");
         let mut failures = 1;
-        apply_event(&mut state, &mut failures, ended(1, Ending::Stopped));
+        apply_event(&mut state, &mut failures, ended(1, Ending::Stopped(None)));
         assert_eq!(failures, 1);
         assert_eq!(state.needs_you[0].reason, STOPPED_WITH_QUESTION);
         apply_event(&mut state, &mut failures, ended(2, Ending::Done));
@@ -3128,7 +4303,7 @@ mod tests {
         apply(&mut state, Command::Pause).unwrap();
         apply_event(&mut state, &mut 0, ended(7, Ending::Done));
         assert_eq!(state.run_state, RunState::Paused);
-        assert!(state.running.is_none());
+        assert!(state.running.is_empty());
     }
 
     #[test]
@@ -3154,12 +4329,16 @@ mod tests {
             transcript: None,
         };
         apply_event(&mut state, &mut 0, started.clone());
-        assert!(state.running.is_none());
+        assert!(state.running.is_empty());
 
         let mut state = running_on("M1");
+        apply_event(&mut state, &mut 0, taken(1));
         apply_event(&mut state, &mut 0, started);
-        apply_event(&mut state, &mut 0, Event::WaitingForLimit { until: 99 });
-        let running = state.running.unwrap();
+        let limited = |issue| Event::WaitingForLimit { issue, until: 99 };
+        apply_event(&mut state, &mut 0, limited(2));
+        assert_eq!(state.running[0].waiting_for_limit_until, None, "another's");
+        apply_event(&mut state, &mut 0, limited(1));
+        let running = &state.running[0];
         assert_eq!((running.step, running.step_started_at), (Step::Review, 5));
         assert_eq!(running.waiting_for_limit_until, Some(99));
     }
@@ -3168,10 +4347,9 @@ mod tests {
     fn start_takes_back_a_pause_that_has_not_come_yet() {
         let mut state = with_running_issue(running_on("M1"));
         apply(&mut state, Command::Pause).unwrap();
-        assert!(apply(&mut state, start("M2")).is_err(), "M1 still runs");
         apply(&mut state, start("M1")).unwrap();
         assert_eq!(state.run_state, RunState::Running);
-        assert!(state.running.is_some());
+        assert!(state.running.len() == 1);
     }
 
     #[test]
@@ -3211,14 +4389,8 @@ mod tests {
             ..Groups::default()
         };
         apply_read(&mut state, good_read("M1", groups.clone(), 1));
-        let started = Event::StepStarted {
-            issue: issue_ref(7),
-            step: Step::Implement,
-            at: 5,
-            transcript: None,
-        };
-        apply_event(&mut state, &mut 0, started);
-        assert_eq!(state.ready_next, [issue_ref(8)], "at once");
+        apply_event(&mut state, &mut 0, taken(7));
+        assert_eq!(state.milestones[0].ready_next, [issue_ref(8)], "at once");
 
         for groups in [
             groups,
@@ -3233,9 +4405,9 @@ mod tests {
         ] {
             apply_read(&mut state, good_read("M1", groups, 2));
             let listed = [
-                &state.ready_next,
-                &state.waiting_for_merge,
-                &state.not_queued,
+                &state.milestones[0].ready_next,
+                &state.milestones[0].waiting_for_merge,
+                &state.milestones[0].not_queued,
             ];
             assert!(
                 listed
@@ -3260,7 +4432,7 @@ mod tests {
         let mut state = stopped.clone();
         apply_read(&mut state, good_read("M1", open, 1));
         assert_eq!(state.needs_you.len(), 1, "still open, still stopped");
-        assert!(state.not_queued.is_empty(), "listed once");
+        assert!(state.milestones[0].not_queued.is_empty(), "listed once");
 
         let closed = Groups {
             done: vec![issue_ref(7)],
@@ -3269,20 +4441,14 @@ mod tests {
         apply_read(&mut state, good_read("M1", closed, 2));
         assert!(state.needs_you.is_empty());
 
-        let started = Event::StepStarted {
-            issue: issue_ref(7),
-            step: Step::Review,
-            at: 5,
-            transcript: None,
-        };
-        apply_event(&mut stopped, &mut 0, started);
+        apply_event(&mut stopped, &mut 0, taken(7));
         assert!(stopped.needs_you.is_empty());
     }
 
     #[test]
     fn a_question_goes_once_needs_design_is_removed() {
         let mut state = running_on("M1");
-        apply_event(&mut state, &mut 0, ended(7, Ending::Stopped));
+        apply_event(&mut state, &mut 0, ended(7, Ending::Stopped(None)));
         let asking = Groups {
             blocked: vec![issue_ref(7)],
             asking: vec![7],
@@ -3299,29 +4465,32 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_ends_with_the_next_issue_or_a_pause() {
-        let hold = Event::Hold(Some(ReviewHold {
-            waiting: 3,
-            limit: 3,
-        }));
+    fn a_hold_outlasts_a_pause_until_a_pr_is_gone_and_ends_with_the_next_issue() {
+        let hold = Event::Holds(vec![(
+            "M1".to_owned(),
+            ReviewHold {
+                waiting: 3,
+                limit: 3,
+            },
+        )]);
         let mut held = running_on("M1");
-        apply_event(&mut held, &mut 0, hold.clone());
-        assert!(held.hold.is_some());
+        apply_event(&mut held, &mut 0, hold);
+        assert!(held.milestones[0].hold.is_some());
 
         let mut paused = held.clone();
         apply(&mut paused, Command::Pause).unwrap();
-        assert_eq!(paused.hold, None);
-        apply_event(&mut paused, &mut 0, hold);
-        assert_eq!(paused.hold, None, "nothing starts while paused anyway");
-
-        let started = Event::StepStarted {
-            issue: issue_ref(7),
-            step: Step::Implement,
-            at: 5,
-            transcript: None,
+        apply_event(&mut paused, &mut 0, Event::Holds(Vec::new()));
+        let waiting = |prs: u64| Groups {
+            waiting_for_merge: (1..=prs).map(issue_ref).collect(),
+            ..Groups::default()
         };
-        apply_event(&mut held, &mut 0, started);
-        assert_eq!(held.hold, None);
+        apply_read(&mut paused, good_read("M1", waiting(3), 1));
+        assert!(paused.milestones[0].hold.is_some());
+        apply_read(&mut paused, good_read("M1", waiting(2), 2));
+        assert_eq!(paused.milestones[0].hold, None);
+
+        apply_event(&mut held, &mut 0, taken(7));
+        assert_eq!(held.milestones[0].hold, None);
     }
 
     fn record(id: i64, step: Step, outcome: Option<StepOutcome>) -> StepRecord {
@@ -3404,7 +4573,7 @@ mod tests {
         let mut paused = running.clone();
         apply(&mut paused, Command::Pause).unwrap();
         assert!(to_resume(&paused, Some(review)).is_some());
-        assert!(to_resume(&paused, Some(record(1, Step::Review, done))).is_none());
+        assert!(to_resume(&paused, Some(record(1, Step::Review, done))).is_some());
         // It ended as failed right after its implement step, with no step after it.
         let mut failed = running.clone();
         apply_event(
@@ -3605,7 +4774,6 @@ mod tests {
     #[test]
     fn the_gate_never_merges_a_pr_github_does_not_report_mergeable() {
         for (state, why) in [
-            (MergeState::Dirty, "conflicts"),
             (MergeState::Blocked, "blocks the merge"),
             (MergeState::Unstable, "failing checks"),
             (MergeState::Draft, "draft"),
@@ -3645,7 +4813,12 @@ mod tests {
         // An update cannot help a PR in conflict.
         pr.merge_state = MergeState::Dirty;
         pr.behind = Some(1);
-        waits(gate(&issue, &pr), "conflicts");
+        assert_eq!(gate(&issue, &pr), MergeDecision::Conflict);
+        // GitHub runs no checks on it, so none may have reported.
+        pr.ci = CiStatus::None;
+        assert_eq!(gate(&issue, &pr), MergeDecision::Conflict);
+        pr.ci = CiStatus::Pending;
+        waits(gate(&issue, &pr), "CI is not green");
     }
 
     #[test]
@@ -3912,7 +5085,7 @@ mod tests {
             })
             .await;
             // The event that follows the row reaches the state shortly after.
-            wait_until(&self.driver, |state| state.running.is_none()).await;
+            wait_until(&self.driver, |state| state.running.is_empty()).await;
         }
     }
 
@@ -3969,10 +5142,10 @@ mod tests {
         })
         .await;
         wait_until(&world.driver, |state| {
-            state.running.as_ref().is_some_and(|r| r.step == Step::Ci)
+            state.running.first().is_some_and(|r| r.step == Step::Ci)
         })
         .await;
-        let running = world.driver.state().running.unwrap();
+        let running = world.driver.state().running.remove(0);
         assert_eq!(running.issue.number, 1);
         assert!(running.step_started_at > 0);
         assert_eq!(running.transcript, None, "no session runs while CI does");
@@ -4104,7 +5277,7 @@ mod tests {
         wait_until(&world.driver, |state| {
             state
                 .running
-                .as_ref()
+                .first()
                 .and_then(|r| r.transcript.as_deref())
                 .is_some_and(|t| t.ends_with("implement-1.jsonl"))
         })
@@ -4133,7 +5306,7 @@ mod tests {
         })
         .await;
         wait_until(&world.driver, |state| {
-            state.running.as_ref().is_some_and(|r| r.step == Step::Ci)
+            state.running.first().is_some_and(|r| r.step == Step::Ci)
         })
         .await;
         world.driver.send(Command::Pause).await.unwrap();
@@ -4156,7 +5329,10 @@ mod tests {
             vec![opens_pr(github, 1, CiStatus::Success), review_ok()]
         })
         .await;
-        wait_until(&world.driver, |state| state.synced_at.is_some()).await;
+        wait_until(&world.driver, |state| {
+            state.milestones[0].synced_at.is_some()
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(world.runner.calls().is_empty(), "nothing is ready");
 
@@ -4209,7 +5385,7 @@ mod tests {
         wait_until(&world.driver, |state| {
             state
                 .running
-                .as_ref()
+                .first()
                 .is_some_and(|r| r.waiting_for_limit_until.is_some())
         })
         .await;
@@ -4234,6 +5410,7 @@ mod tests {
         {
             let mut store = Store::open_shared_memory(log).unwrap();
             store.save_state(&running_on("M1")).unwrap();
+            store.set_running(1, "M1").unwrap();
             store
                 .start_step(&NewStep {
                     issue: 1,
@@ -4294,6 +5471,7 @@ mod tests {
         .unwrap();
         let mut store = Store::open_shared_memory(log).unwrap();
         store.save_state(&running_on("M1")).unwrap();
+        store.set_running(1, "M1").unwrap();
         store
             .start_step(&NewStep {
                 issue: 1,
@@ -4350,6 +5528,7 @@ mod tests {
         let log = "worker-restart-ci-budget";
         let mut store = Store::open_shared_memory(log).unwrap();
         store.save_state(&running_on("M1")).unwrap();
+        store.set_running(1, "M1").unwrap();
         // Three fix-ci sessions ran; the driver died waiting for CI after the third.
         for attempt in 1..=MAX_FIX_CI {
             let row = store
@@ -4415,6 +5594,7 @@ mod tests {
         let mut stopped = running_on("M1");
         apply(&mut stopped, Command::Stop { issue: None }).unwrap();
         store.save_state(&stopped).unwrap();
+        store.set_running(1, "M1").unwrap();
         store
             .start_step(&NewStep {
                 issue: 1,
@@ -4563,8 +5743,12 @@ mod tests {
         );
         assert!(world.reasons().is_empty());
         assert_eq!(world.failures(), 0);
-        wait_until(&world.driver, |state| state.done.len() == 1).await;
-        assert!(world.driver.state().waiting_for_merge.is_empty());
+        wait_until(&world.driver, |state| state.milestones[0].done.len() == 1).await;
+        assert!(
+            world.driver.state().milestones[0]
+                .waiting_for_merge
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -4633,8 +5817,11 @@ mod tests {
         })
         .await;
         world.until_last_step(1, StepOutcome::Done).await;
-        wait_until(&world.driver, |state| state.waiting_for_merge.len() == 1).await;
-        let waiting = &world.driver.state().waiting_for_merge[0];
+        wait_until(&world.driver, |state| {
+            state.milestones[0].waiting_for_merge.len() == 1
+        })
+        .await;
+        let waiting = &world.driver.state().milestones[0].waiting_for_merge[0];
         assert_eq!((waiting.number, waiting.note.as_deref()), (1, None));
         assert!(world.github.writes().is_empty());
         assert!(world.reasons().is_empty());
@@ -4653,9 +5840,14 @@ mod tests {
         })
         .await;
         world.until_last_step(1, StepOutcome::Done).await;
-        wait_until(&world.driver, |state| state.waiting_for_merge.len() == 1).await;
+        wait_until(&world.driver, |state| {
+            state.milestones[0].waiting_for_merge.len() == 1
+        })
+        .await;
         assert_eq!(
-            world.driver.state().waiting_for_merge[0].note.as_deref(),
+            world.driver.state().milestones[0].waiting_for_merge[0]
+                .note
+                .as_deref(),
             Some("labelled needs-gpu, which never auto-merges")
         );
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -4773,7 +5965,7 @@ mod tests {
             wait_until(&self.driver, |state| {
                 state
                     .running
-                    .as_ref()
+                    .first()
                     .is_some_and(|r| r.step == step && r.transcript.is_some())
             })
             .await;
@@ -4947,7 +6139,10 @@ mod tests {
             world.prompts()[2],
             format!("/afterhours:review 101\n\n{HANDED_BACK_NOTE}")
         );
-        wait_until(&world.driver, |state| state.waiting_for_merge.len() == 1).await;
+        wait_until(&world.driver, |state| {
+            state.milestones[0].waiting_for_merge.len() == 1
+        })
+        .await;
         assert_eq!(world.steps(1).last().unwrap().1, 2, "CI is step 2 now");
     }
 
@@ -4971,7 +6166,7 @@ mod tests {
             vec![until_killed("s1")]
         })
         .await;
-        wait_until(&world.driver, |state| state.running.is_some()).await;
+        wait_until(&world.driver, |state| state.running.len() == 1).await;
         assert!(matches!(
             world.driver.hand_back(1).await,
             Err(CommandError::Rejected(_))
@@ -5000,8 +6195,8 @@ mod tests {
         )
         .await;
         world.driver.send(start("M1")).await.unwrap();
-        wait_until(&world.driver, |state| state.hold.is_some()).await;
-        let hold = world.driver.state().hold.unwrap();
+        wait_until(&world.driver, |state| state.milestones[0].hold.is_some()).await;
+        let hold = world.driver.state().milestones[0].hold.unwrap();
         assert_eq!(hold.reason(), "1 PR waits for your review");
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(world.prompts().len(), 2, "#2 does not start");
@@ -5020,6 +6215,7 @@ mod tests {
         let log = "restart-between";
         let mut store = Store::open_shared_memory(log).unwrap();
         store.save_state(&running_on("M1")).unwrap();
+        store.set_running(1, "M1").unwrap();
         let row = store
             .start_step(&NewStep {
                 issue: 1,
@@ -5058,6 +6254,7 @@ mod tests {
         assert_eq!(driver.state().run_state, RunState::Paused);
 
         // Interrupted, but the owner closed the issue meanwhile.
+        store.set_running(1, "M1").unwrap();
         store
             .start_step(&NewStep {
                 issue: 1,
@@ -5071,7 +6268,7 @@ mod tests {
             .unwrap();
         let driver = start_on(log, FakeGithub::with("M1", vec![merged_by_owner()])).await;
         wait_until(&driver, |state| state.run_state == RunState::Paused).await;
-        assert!(driver.state().running.is_none());
+        assert!(driver.state().running.is_empty());
     }
 
     #[tokio::test]
@@ -5088,8 +6285,8 @@ mod tests {
             world.github.writes()[0],
             Write::UpdateBranch { pr: 101, .. }
         ));
-        wait_until(&world.driver, |state| state.running.is_some()).await;
-        let running = world.driver.state().running.unwrap();
+        wait_until(&world.driver, |state| state.running.len() == 1).await;
+        let running = world.driver.state().running.remove(0);
         assert_eq!(running.step, Step::Ci);
         assert_eq!(running.issue.pr.unwrap().number, 101);
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -5179,9 +6376,14 @@ mod tests {
             branch: Some("issue/101".to_owned()),
             started_at: 1,
         };
+        store.set_running(1, "M1").unwrap();
         let row = store.start_step(&new).unwrap();
         if let Some(outcome) = outcome {
             store.end_step(row, 2, outcome).unwrap();
+            if outcome != StepOutcome::Done {
+                // Such a step ended the issue.
+                store.set_ended(1).unwrap();
+            }
         }
     }
 
@@ -5289,7 +6491,7 @@ mod tests {
         eventually("the session", || !world.runner.calls().is_empty()).await;
         world
             .driver
-            .send(Command::Stop { issue: Some(1) })
+            .send(Command::Stop { issue: None })
             .await
             .unwrap();
         world.driver.hand_back(1).await.unwrap();
@@ -5482,7 +6684,7 @@ mod tests {
             Err(CommandError::Rejected(_))
         ));
         assert_eq!(state, before);
-        let running = before.running.unwrap().issue.number;
+        let running = before.running[0].issue.number;
         apply(
             &mut state,
             Command::Stop {
@@ -5490,8 +6692,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(state.run_state, RunState::Stopped);
-        assert_eq!(state.hand_back, [running]);
+        assert_eq!(state.run_state, RunState::Running, "the pipeline goes on");
+        assert_eq!(state.milestones[0].hand_back, [running]);
     }
 
     #[test]
@@ -5510,10 +6712,22 @@ mod tests {
             issue: 1,
             kind: NeedsYouKind::WorktreeKept,
         };
-        state.open_issues = vec![1];
+        state.milestones[0].open_issues = vec![1];
         assert!(apply(&mut state, dismiss.clone()).is_err());
+        let mut paused = state.clone();
+        paused.run_state = RunState::Paused;
+        apply(&mut paused, dismiss.clone()).unwrap();
+        assert!(paused.needs_you.is_empty(), "nothing looks at it meanwhile");
+        // Another reason replaces the old one.
+        let other = Event::WorktreeKept {
+            issue: IssueRef::new(1, "New title", "https://github.com/o/r/issues/1"),
+            reason: "it has commits the PR does not".to_owned(),
+        };
+        apply_event(&mut state, &mut 0, other);
+        assert_eq!(state.needs_you.len(), 1);
+        assert!(state.needs_you[0].reason.contains("commits"));
         // Another milestone runs: nothing looks at that worktree any more.
-        state.open_issues.clear();
+        state.milestones[0].open_issues.clear();
         apply(&mut state, dismiss).unwrap();
         assert!(state.needs_you.is_empty());
     }
@@ -5550,7 +6764,7 @@ mod tests {
         assert!(why(&state, 4).contains("labelled idea"));
         assert!(why(&state, 6).contains("closed"));
         assert!(why(&state, 12).contains("PR of issue #3"));
-        assert!(why(&state, 99).contains("not an open issue of M1"));
+        assert!(why(&state, 99).contains("not an open issue of a queued milestone (M1)"));
     }
     #[tokio::test]
     async fn a_branch_name_used_again_gets_its_own_worktree_removed() {
@@ -5568,7 +6782,10 @@ mod tests {
         )
         .await;
         world.driver.send(start("M1")).await.unwrap();
-        wait_until(&world.driver, |state| state.synced_at.is_some()).await;
+        wait_until(&world.driver, |state| {
+            state.milestones[0].synced_at.is_some()
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(world.workspace.has_worktree("feat/one"), "it is #2's");
 
@@ -5608,5 +6825,739 @@ mod tests {
         assert!(!left_over(&[merged.clone(), open.clone()], &log, pr));
         open.open = false;
         assert!(left_over(&[merged.clone(), open], &log, pr));
+    }
+
+    // Several issues at once, several milestones, and the owner's messages.
+
+    impl World {
+        async fn parallel(&self, issues: u32) {
+            let command = Command::SetParallel { issues };
+            self.driver.send(command).await.unwrap();
+        }
+
+        async fn until_running(&self, numbers: &[u64]) {
+            wait_until(&self.driver, |state| {
+                let mut on: Vec<u64> = state.running.iter().map(|r| r.issue.number).collect();
+                on.sort_unstable();
+                on == numbers
+            })
+            .await;
+        }
+
+        /// The issue each session so far worked on, in order.
+        fn session_issues(&self) -> Vec<String> {
+            let folder = |call: runner::fake::Call| {
+                let issue = call.transcript.parent().unwrap().file_name().unwrap();
+                issue.to_string_lossy().into_owned()
+            };
+            self.runner.calls().into_iter().map(folder).collect()
+        }
+    }
+
+    fn of_milestone(number: u64, milestone: &str) -> Issue {
+        Issue {
+            milestone: Some(milestone.to_owned()),
+            ..issue(number, "owner")
+        }
+    }
+
+    #[tokio::test]
+    async fn as_many_issues_run_at_once_as_the_owner_allows() {
+        let issues = vec![issue(1, "owner"), issue(2, "owner"), issue(3, "owner")];
+        let world = World::launched("two-at-once", issues, |_| {
+            vec![until_killed("s1"), until_killed("s2"), until_killed("s3")]
+        })
+        .await;
+        world.until_running(&[1]).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        world.until_running(&[1]).await;
+        // A higher limit takes effect at once.
+        world.parallel(2).await;
+        world.until_running(&[1, 2]).await;
+        eventually("both sessions", || world.runner.calls().len() == 2).await;
+
+        // One is stopped: the other goes on, and the place is used again.
+        let stop = Command::Stop { issue: Some(1) };
+        world.driver.send(stop).await.unwrap();
+        world.until_running(&[2, 3]).await;
+        assert_eq!(world.driver.state().run_state, RunState::Running);
+        assert_eq!(world.reasons(), [STOPPED_BY_OWNER]);
+        eventually("#1's kill", || {
+            world
+                .steps(1)
+                .last()
+                .is_some_and(|s| s.2 == Some(StepOutcome::Killed))
+        })
+        .await;
+        assert_eq!(world.steps(2).last().unwrap().2, None);
+
+        // A stop of everything ends both.
+        let stop = Command::Stop { issue: None };
+        world.driver.send(stop).await.unwrap();
+        for number in [2, 3] {
+            eventually("the kills", || {
+                world
+                    .steps(number)
+                    .last()
+                    .is_some_and(|s| s.2 == Some(StepOutcome::Killed))
+            })
+            .await;
+        }
+        assert_eq!(world.driver.state().run_state, RunState::Stopped);
+        assert_eq!(world.reasons().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn queued_milestones_run_side_by_side_or_one_after_the_other() {
+        let scripts = |_: &Arc<FakeGithub>| vec![until_killed("a"), until_killed("b")];
+        for (log, parallel, running) in [("side", 2, vec![1, 5]), ("after", 1, vec![1])] {
+            let world = World::new(
+                log,
+                vec![issue(1, "owner"), issue(2, "owner")],
+                scripts,
+                FakeWorkspace::new("C:/w"),
+            )
+            .await;
+            world.github.set("M2", vec![of_milestone(5, "M2")]);
+            world.parallel(parallel).await;
+            world.driver.send(queue("M1")).await.unwrap();
+            world.driver.send(queue("M2")).await.unwrap();
+            wait_until(&world.driver, |state| {
+                state.milestones.iter().all(|m| m.synced_at.is_some())
+            })
+            .await;
+            assert!(world.runner.calls().is_empty(), "queueing starts nothing");
+            let go = Command::Start { milestone: None };
+            world.driver.send(go).await.unwrap();
+            world.until_running(&running).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_milestone_takes_over_when_the_first_has_nothing_ready() {
+        let mut closed = issue(1, "owner");
+        closed.open = false;
+        let world = World::launched("next-milestone", vec![closed], |github| {
+            vec![opens_pr(github, 5, CiStatus::Success), review_ok()]
+        })
+        .await;
+        world.github.set("M2", vec![of_milestone(5, "M2")]);
+        wait_until(&world.driver, |s| !s.milestones[0].done.is_empty()).await;
+        world.driver.send(queue("M2")).await.unwrap();
+        world.until_last_step(5, StepOutcome::Done).await;
+        let state = world.driver.state();
+        assert_eq!(state.queue(), ["M1", "M2"], "a finished one stays");
+    }
+
+    #[tokio::test]
+    async fn a_milestone_github_cannot_read_does_not_hold_the_others() {
+        let world = World::new(
+            "one-unreadable",
+            vec![issue(1, "owner")],
+            |_| vec![until_killed("s")],
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.driver.send(queue("gone")).await.unwrap();
+        world.driver.send(start("M1")).await.unwrap();
+        world.until_running(&[1]).await;
+        wait_until(&world.driver, |s| s.milestones[0].github_error.is_some()).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_goes_on_with_every_running_issue() {
+        let log = "restart-both";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        let mut state = running_on("M1");
+        state.parallel = 2;
+        store.save_state(&state).unwrap();
+        for issue in [1, 2] {
+            store.set_running(issue, "M1").unwrap();
+            store
+                .start_step(&NewStep {
+                    issue,
+                    step: Step::Review,
+                    attempt: 1,
+                    session_id: Some(format!("s{issue}")),
+                    worktree: None,
+                    branch: Some(format!("issue/{issue}")),
+                    started_at: 1,
+                })
+                .unwrap();
+        }
+        let mut issues = vec![with_approved_pr(1), with_approved_pr(2), issue(3, "owner")];
+        issues[1].labels.clear();
+        let world = World::new(
+            log,
+            issues,
+            |_| vec![until_killed("s1"), until_killed("s2")],
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.until_running(&[1, 2]).await;
+        eventually("both sessions", || world.runner.calls().len() == 2).await;
+        let mut resumed: Vec<_> = world.runner.calls().into_iter().map(|c| c.resume).collect();
+        resumed.sort();
+        assert_eq!(resumed, [Some("s1".to_owned()), Some("s2".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_issue_of_a_removed_milestone_still_finishes() {
+        let log = "restart-unqueued";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        store.save_state(&running_on("M2")).unwrap();
+        log_step(log, Step::Review, Some("s"), None);
+        let mut own = with_approved_pr(1);
+        own.labels.clear();
+        let world = World::new(
+            log,
+            vec![own, issue(3, "owner")],
+            |_| vec![review_ok()],
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.github.set("M2", Vec::new());
+        world.until_last_step(1, StepOutcome::Done).await;
+        assert_eq!(world.session_issues(), ["1"], "nothing new of M1 starts");
+        assert_eq!(store.running().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn no_new_issue_starts_while_a_session_waits_for_the_usage_limit() {
+        let world = World::new(
+            "limit-holds",
+            vec![issue(1, "owner"), issue(2, "owner")],
+            |_| {
+                vec![Script::Outcome(runner::Outcome {
+                    session_id: Some("s1".to_owned()),
+                    end: End::UsageLimit {
+                        resets_at: Some(now_unix() + 3600),
+                    },
+                })]
+            },
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        wait_until(&world.driver, |state| {
+            let first = state.running.first();
+            first.is_some_and(|r| r.waiting_for_limit_until.is_some())
+        })
+        .await;
+        world.parallel(2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        world.until_running(&[1]).await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_goes_on_github_and_to_the_session_that_asked() {
+        let world = World::launched("reply", vec![issue(1, "owner")], |github| {
+            let asked = Arc::clone(github);
+            vec![
+                Script::Then(
+                    completed("s-ask"),
+                    Box::new(move || {
+                        asked.edit(1, |issue| {
+                            issue.assignees.clear();
+                            issue.comment_count += 2;
+                        });
+                        let question = "Red or **blue**?\n\n<!-- afterhours -->";
+                        asked.add_comment(1, "owner", question);
+                        asked.add_comment(1, "someone", "Blue!");
+                    }),
+                ),
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Stopped).await;
+        let question = world.driver.state().needs_you[0].question.clone();
+        assert_eq!(question.as_deref(), Some("Red or **blue**?"));
+
+        for bad in [" \n ".to_owned(), "x".repeat(MAX_REPLY + 1)] {
+            assert!(world.driver.reply(1, &bad).await.is_err());
+        }
+        // GitHub cannot take it: nothing happens, and the session never gets that text.
+        world.github.fail_comments(Some("502"));
+        assert!(matches!(
+            world.driver.reply(1, "Green").await,
+            Err(CommandError::Github(_))
+        ));
+        assert_eq!(world.reasons(), [STOPPED_WITH_QUESTION]);
+        world.github.fail_comments(None);
+
+        world.driver.reply(1, " Blue, please. ").await.unwrap();
+        world.until_last_step(1, StepOutcome::Done).await;
+        assert_eq!(world.github.comments(), [(1, "Blue, please.".to_owned())]);
+        let calls = world.runner.calls();
+        assert_eq!(calls[1].resume.as_deref(), Some("s-ask"));
+        let expected = format!("{ANSWERED_PROMPT}\n\n{MESSAGE_INTRO}\n\nBlue, please.");
+        assert_eq!(calls[1].prompt, expected);
+        assert!(!calls[2].prompt.contains("Blue"), "one session gets it");
+        assert!(world.reasons().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_about_a_waiting_pr_goes_on_the_pr_and_to_its_review() {
+        let log = "reply-pr";
+        let _keep = Store::open_shared_memory(log).unwrap();
+        log_step(log, Step::Ci, None, Some(StepOutcome::Done));
+        let mut waiting = with_approved_pr(1);
+        waiting.labels.clear();
+        let world = World::new(
+            log,
+            vec![waiting],
+            |_| vec![review_ok()],
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        wait_until(&world.driver, |state| {
+            !state.milestones[0].waiting_for_merge.is_empty()
+        })
+        .await;
+        world.driver.reply(1, "Rename it").await.unwrap();
+        eventually("the review", || !world.prompts().is_empty()).await;
+        assert_eq!(world.github.comments(), [(101, "Rename it".to_owned())]);
+        assert!(world.prompts()[0].starts_with("/afterhours:review 101\n"));
+        assert!(world.prompts()[0].ends_with("Rename it"));
+    }
+
+    #[tokio::test]
+    async fn a_running_issue_takes_no_message() {
+        let world = World::launched("reply-running", vec![issue(1, "owner")], |_| {
+            vec![until_killed("s")]
+        })
+        .await;
+        world.until_running(&[1]).await;
+        assert!(world.driver.reply(1, "hi").await.is_err());
+        assert!(world.github.comments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_approved_pr_that_conflicts_gets_one_session_then_merges_or_waits() {
+        for (log, resolves) in [("conflict-ok", true), ("conflict-stays", false)] {
+            let mut left = with_approved_pr(1);
+            left.pull_requests[0].merge_state = MergeState::Dirty;
+            let world = World::launched(log, vec![left], |github| {
+                let github = Arc::clone(github);
+                vec![Script::Then(
+                    completed("fix"),
+                    Box::new(move || {
+                        if resolves {
+                            github.edit(1, |issue| {
+                                issue.pull_requests[0].merge_state = MergeState::Clean;
+                                issue.pull_requests[0].head_commit = "merged".to_owned();
+                            });
+                        }
+                    }),
+                )]
+            })
+            .await;
+            if resolves {
+                eventually("the merge", || !world.github.writes().is_empty()).await;
+                assert!(matches!(
+                    world.github.writes()[0],
+                    Write::Merge { pr: 101, .. }
+                ));
+            } else {
+                wait_until(&world.driver, |state| !state.needs_you.is_empty()).await;
+                assert!(world.reasons()[0].contains("conflicts with main"));
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                assert!(world.github.writes().is_empty());
+            }
+            assert_eq!(world.prompts(), [conflict_prompt(101)], "one session");
+        }
+    }
+
+    // What a crash, a lost connection or bad timing must not break.
+
+    #[tokio::test]
+    async fn a_stop_the_daemon_did_not_live_to_finish_still_holds_after_the_restart() {
+        for (log, issue) in [
+            ("stop-crash-pr", with_approved_pr(1)),
+            ("stop-crash", issue(1, "owner")),
+        ] {
+            let mut store = Store::open_shared_memory(log).unwrap();
+            let mut state = running_on("M1");
+            state.running.push(running(1));
+            apply(&mut state, Command::Stop { issue: Some(1) }).unwrap();
+            store.save_state(&state).unwrap();
+            log_step(log, Step::Ci, None, None);
+            let world =
+                World::new(log, vec![issue], |_| Vec::new(), FakeWorkspace::new("C:/w")).await;
+            eventually("the end", || store.running().unwrap().is_empty()).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(world.assignees(1).await, ["owner"]);
+            assert_eq!(world.steps(1), [(Step::Ci, 1, Some(StepOutcome::Killed))]);
+            assert!(world.github.writes().is_empty(), "never merged");
+            assert!(world.runner.calls().is_empty(), "never started again");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pr_that_closes_a_running_issue_too_is_not_merged() {
+        let mut twin = with_approved_pr(2);
+        twin.pull_requests = with_approved_pr(1).pull_requests;
+        let mut first = with_approved_pr(1);
+        first.assignees.clear();
+        let log = "shared-pr";
+        let _keep = Store::open_shared_memory(log).unwrap();
+        log_step(log, Step::Review, Some("s"), None);
+        let world = restarted(log, vec![first, twin], |_| vec![until_killed("s")]).await;
+        world.parallel(2).await;
+        world.until_running(&[1]).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(world.github.writes().is_empty());
+        world.until_running(&[1]).await;
+    }
+
+    /// The driver after the session of #1 asked something.
+    async fn asked(log: &str) -> World {
+        let world = World::launched(log, vec![issue(1, "owner")], |github| {
+            let asked = Arc::clone(github);
+            let ask = move || {
+                asked.edit(1, |issue| {
+                    issue.assignees.clear();
+                    issue.comment_count += 1;
+                });
+                asked.add_comment(1, "owner", "Which one?");
+            };
+            vec![
+                Script::Then(completed("s-ask"), Box::new(ask)),
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+            ]
+        })
+        .await;
+        world.until_last_step(1, StepOutcome::Stopped).await;
+        world
+    }
+
+    #[tokio::test]
+    async fn a_reply_goes_through_when_its_connection_is_lost() {
+        let world = asked("reply-cut").await;
+        {
+            let mut reply = std::pin::pin!(world.driver.reply(1, "This one"));
+            let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(reply.as_mut().poll(cx)));
+            assert!(polled.await.is_pending());
+        }
+        world.until_last_step(1, StepOutcome::Done).await;
+        assert_eq!(world.github.comments(), [(1, "This one".to_owned())]);
+        assert!(world.prompts()[1].ends_with("This one"));
+    }
+
+    #[tokio::test]
+    async fn the_same_reply_twice_at_once_is_posted_once() {
+        let world = asked("reply-twice").await;
+        let (first, second) =
+            tokio::join!(world.driver.reply(1, "This"), world.driver.reply(1, "This"));
+        assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+        world.until_last_step(1, StepOutcome::Done).await;
+        assert_eq!(world.github.comments().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_reached_github_before_a_crash_is_not_posted_again() {
+        let world = asked("reply-again").await;
+        let mut store = Store::open_shared_memory("reply-again").unwrap();
+        store.add_message(1, "This one").unwrap();
+        world.github.add_comment(1, "owner", "This one\n");
+        world.driver.reply(1, "This one").await.unwrap();
+        world.until_last_step(1, StepOutcome::Done).await;
+        assert!(world.github.comments().is_empty());
+        assert!(world.prompts()[1].ends_with("This one"));
+    }
+
+    #[test]
+    fn the_worker_takes_no_issue_while_it_is_handed_back() {
+        let reads = Arc::new(Reads::default());
+        let busy = |number| Busy {
+            number,
+            milestone: None,
+            auto_merge: false,
+            merging: false,
+        };
+        let held = reads.hold_back(1).unwrap();
+        assert!(reads.hold_back(1).is_none(), "once at a time");
+        assert!(!reads.take(busy(1)));
+        assert!(reads.take(busy(2)));
+        assert!(reads.hold_back(2).is_none(), "it runs");
+        drop(held);
+        assert!(reads.take(busy(1)));
+    }
+
+    #[test]
+    fn the_question_is_the_sessions_newest_comment() {
+        let comment = |author: &str, body: &str| CommentText {
+            author: Some(author.to_owned()),
+            body: body.to_owned(),
+        };
+        let comments = [
+            comment("owner", "old one <!-- afterhours -->"),
+            comment("Owner", "Red or blue?\n\n<!-- afterhours -->"),
+            comment("owner", "I am thinking"),
+            comment("someone", "Blue <!-- afterhours -->"),
+        ];
+        let ask = |new| question_of(&comments, "owner", new);
+        assert_eq!(ask(3).as_deref(), Some("Red or blue?"));
+        assert_eq!(ask(9).as_deref(), Some("Red or blue?"));
+        assert_eq!(
+            ask(2).as_deref(),
+            Some("I am thinking"),
+            "a prompt without the mark"
+        );
+        assert_eq!(ask(1), None, "nobody else asks for the session");
+        assert_eq!(ask(0), None);
+    }
+
+    #[test]
+    fn a_start_is_refused_when_its_milestone_or_its_place_is_gone() {
+        let started = |number, milestone: &str, resumed| Event::IssueStarted {
+            issue: IssueRef {
+                milestone: Some(milestone.to_owned()),
+                ..issue_ref(number)
+            },
+            step: Step::Implement,
+            at: 1,
+            transcript: None,
+            resumed,
+        };
+        for (number, milestone, resumed, accepted) in [
+            (1, "M1", false, true),
+            (1, "M2", false, false),
+            (1, "M2", true, true),
+        ] {
+            let mut state = running_on("M1");
+            apply_event(&mut state, &mut 0, started(number, milestone, resumed));
+            assert_eq!(state.runs(number), accepted, "{milestone} {resumed}");
+        }
+        let mut full = with_running_issue(running_on("M1"));
+        apply_event(&mut full, &mut 0, started(1, "M1", false));
+        assert!(!full.runs(1));
+        apply_event(&mut full, &mut 0, started(1, "M1", true));
+        assert!(full.runs(1));
+    }
+
+    #[test]
+    fn issues_that_fail_after_the_pause_do_not_count_towards_another() {
+        let mut state = running_on("M1");
+        state.parallel = 4;
+        state.running = [1, 2, 3, 4].map(running).to_vec();
+        let mut failures = 0;
+        for number in 1..=4 {
+            let failed = Ending::Failed("no".to_owned());
+            apply_event(&mut state, &mut failures, ended(number, failed));
+        }
+        let paused = |item: &&NeedsYouItem| item.kind == NeedsYouKind::Paused;
+        assert_eq!(state.needs_you.iter().filter(paused).count(), 1);
+        assert_eq!(state.needs_you.len(), 5, "each failure is listed");
+        assert_eq!(state.run_state, RunState::Paused);
+    }
+
+    #[tokio::test]
+    async fn a_restart_goes_on_with_all_interrupted_issues_at_a_lower_limit() {
+        let log = "restart-lower";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        log_step(log, Step::Review, Some("s1"), None);
+        store.set_running(2, "M1").unwrap();
+        let second = NewStep {
+            issue: 2,
+            step: Step::Review,
+            attempt: 1,
+            session_id: Some("s2".to_owned()),
+            worktree: None,
+            branch: Some("issue/102".to_owned()),
+            started_at: 1,
+        };
+        store.start_step(&second).unwrap();
+        let world = restarted(log, vec![with_approved_pr(1), with_approved_pr(2)], |_| {
+            vec![until_killed("s1"), until_killed("s2")]
+        })
+        .await;
+        assert_eq!(world.driver.state().parallel, 1);
+        world.until_running(&[1, 2]).await;
+        world.driver.send(Command::Pause).await.unwrap();
+        assert_eq!(world.driver.state().run_state, RunState::Pausing);
+    }
+
+    #[tokio::test]
+    async fn a_milestone_queued_again_is_read_at_once() {
+        let config = DriverConfig {
+            interval: Duration::from_secs(3600),
+            ..test_config()
+        };
+        let world = World::with_config(
+            "queued-again",
+            vec![issue(1, "owner")],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w"),
+            config,
+        )
+        .await;
+        for _ in 0..3 {
+            world.driver.send(queue("M1")).await.unwrap();
+            wait_until(&world.driver, |state| {
+                state.milestones[0].synced_at.is_some()
+            })
+            .await;
+            let milestone = "M1".to_owned();
+            world
+                .driver
+                .send(Command::Unqueue { milestone })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_merge_holds_when_the_daemon_ends_at_once() {
+        let log = "stop-crash-merge";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        let mut state = running_on("M1");
+        state.running.push(running(1));
+        apply(&mut state, Command::Stop { issue: Some(1) }).unwrap();
+        store.save_state(&state).unwrap();
+        log_step(log, Step::Ci, None, Some(StepOutcome::Done));
+        let issues = vec![with_approved_pr(1)];
+        let world = World::new(log, issues, |_| Vec::new(), FakeWorkspace::new("C:/w")).await;
+        eventually("the end", || store.running().unwrap().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(world.github.writes().is_empty(), "never merged");
+        let last = world.steps(1).pop().unwrap();
+        assert_eq!((last.0, last.2), (Step::Ci, Some(StepOutcome::Killed)));
+    }
+
+    #[tokio::test]
+    async fn an_end_the_daemon_did_not_live_to_report_reaches_the_owner() {
+        for (log, step, outcome, kind) in [
+            (
+                "end-failed",
+                Step::Review,
+                StepOutcome::Failed,
+                NeedsYouKind::Failed,
+            ),
+            (
+                "end-asked",
+                Step::Implement,
+                StepOutcome::Stopped,
+                NeedsYouKind::Question,
+            ),
+        ] {
+            let mut store = Store::open_shared_memory(log).unwrap();
+            log_step(log, step, Some("s"), Some(outcome));
+            store.set_running(1, "M1").unwrap();
+            let world = restarted(log, vec![issue(1, "owner")], |_| Vec::new()).await;
+            wait_until(&world.driver, |state| !state.needs_you.is_empty()).await;
+            assert_eq!(world.driver.state().needs_you[0].kind, kind);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(world.runner.calls().is_empty(), "it waits for the owner");
+            assert!(store.running().unwrap().is_empty());
+            let asked = kind == NeedsYouKind::Question;
+            assert_eq!(world.github.labels_added().len(), usize::from(asked));
+            assert_eq!(world.assignees(1).await.is_empty(), asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pause_waits_for_every_interrupted_issue() {
+        let log = "restart-pausing";
+        let mut store = Store::open_shared_memory(log).unwrap();
+        let mut state = running_on("M1");
+        state.run_state = RunState::Pausing;
+        store.save_state(&state).unwrap();
+        // #1 had just asked; #2 was in its review.
+        log_step(log, Step::Implement, Some("s1"), None);
+        store.set_running(2, "M1").unwrap();
+        let second = NewStep {
+            issue: 2,
+            step: Step::Review,
+            attempt: 1,
+            session_id: Some("s2".to_owned()),
+            worktree: None,
+            branch: Some("issue/102".to_owned()),
+            started_at: 2,
+        };
+        store.start_step(&second).unwrap();
+        let mut asked = issue(1, "owner");
+        asked.labels = vec![picker::NEEDS_DESIGN.to_owned()];
+        let mut second = with_approved_pr(2);
+        second.labels.clear();
+        let world = World::new(
+            log,
+            vec![asked, second],
+            |_| vec![review_ok()],
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.until_last_step(2, StepOutcome::Done).await;
+        assert_eq!(world.session_issues(), ["2"]);
+        wait_until(&world.driver, |s| s.run_state == RunState::Paused).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_the_state_refuses_does_not_hold_up_the_others() {
+        // GitHub calls the first milestone something else by now.
+        let mut renamed = with_approved_pr(1);
+        renamed.milestone = Some("M1 renamed".to_owned());
+        renamed.pull_requests[0].merge_state = MergeState::Behind;
+        let config = DriverConfig {
+            interval: Duration::from_millis(50),
+            ..test_config()
+        };
+        let world = World::with_config(
+            "renamed",
+            vec![renamed],
+            |_| vec![until_killed("s")],
+            FakeWorkspace::new("C:/w"),
+            config,
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let reads = world.github.reads();
+        assert!(reads < 30, "it waits between reads: {reads}");
+        assert!(world.runner.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_merge_refusal_is_tried_again() {
+        let world = World::new(
+            "merge-again",
+            vec![with_approved_pr(1)],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        world.github.fail_merges("405");
+        world.driver.send(start("M1")).await.unwrap();
+        wait_until(&world.driver, |state| !state.needs_you.is_empty()).await;
+        world.github.allow_merges();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(world.github.writes().len(), 1, "once per head");
+        let dismiss = Command::Dismiss {
+            issue: 1,
+            kind: NeedsYouKind::MergeRefused,
+        };
+        world.driver.send(dismiss).await.unwrap();
+        eventually("the merge", || world.github.writes().len() == 2).await;
+        assert!(world.reasons().is_empty());
+    }
+
+    #[test]
+    fn a_needs_you_item_follows_its_issue_to_another_milestone() {
+        let mut state = running_on("M1");
+        apply(&mut state, queue("M2")).unwrap();
+        state.running.push(running(7));
+        apply(&mut state, Command::Stop { issue: Some(7) }).unwrap();
+        let moved = Groups {
+            not_queued: vec![issue_ref(7)],
+            open: vec![7],
+            ..Groups::default()
+        };
+        apply_read(&mut state, good_read("M2", moved, 1));
+        let milestone = state.needs_you[0].issue.milestone.as_deref();
+        assert_eq!(milestone, Some("M2"));
     }
 }

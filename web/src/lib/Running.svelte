@@ -1,14 +1,16 @@
 <script lang="ts">
   import { Feed } from './feed.svelte';
   import { clockTime, duration, stepName } from './format';
+  import Icon from './Icon.svelte';
   import { live } from './live.svelte';
+  import StepProgress from './StepProgress.svelte';
   import type { RunningIssue } from './types/RunningIssue';
   import type { TranscriptEntry } from './types/TranscriptEntry';
+  import Title from './Title.svelte';
 
-  let { running }: { running: RunningIssue } = $props();
+  let { running, milestone }: { running: RunningIssue; milestone: string | null } = $props();
 
-  const steps = ['implement', 'review', 'ci'] as const;
-  const at = $derived(steps.indexOf(running.step));
+  const { issue } = $derived(running);
   const setup = $derived(running.transcript?.endsWith('/setup.log') ?? false);
 
   // What the session does right now, from the end of its transcript.
@@ -42,26 +44,16 @@
   });
 </script>
 
-<section class="card" aria-label="Running now">
-  <div class="top">
-    <p class="small muted">Running now</p>
-    <h2>
-      <a href="#/issue/{running.issue.number}">
-        <span class="muted">#{running.issue.number}</span>
-        {running.issue.title}
-      </a>
-    </h2>
-  </div>
+<li class="card">
+  {#if milestone}<p class="small muted milestone">{milestone}</p>{/if}
+  <h3>
+    <a href="#/issue/{issue.number}">
+      <span class="muted">#{issue.number}</span>
+      <Title text={issue.title} />
+    </a>
+  </h3>
 
-  <ol>
-    {#each steps as step, index (step)}
-      <li class:done={index < at} class:now={index === at} aria-current={index === at ? 'step' : undefined}>
-        {stepName[step]}
-        {#if index < at}<span class="sr-only">done</span>{/if}
-      </li>
-    {/each}
-    <li>{running.issue.auto_merge ? 'Merge' : 'Your review'}</li>
-  </ol>
+  <div class="steps"><StepProgress {running} /></div>
 
   {#if running.waiting_for_limit_until !== null}
     <p class="limit small" role="status">
@@ -73,58 +65,48 @@
     <p class="activity small" title={activity}>{activity}</p>
   {/if}
 
-  <div class="foot small">
-    <span class="muted">{stepName[running.step]} for {duration(live.now - running.step_started_at)}</span>
-    {#if running.transcript}<a href="#/issue/{running.issue.number}">Follow the session</a>{/if}
-    {#if running.issue.pr}
-      <a href={running.issue.pr.url} target="_blank" rel="noreferrer">PR #{running.issue.pr.number}</a>
+  <p class="small muted time">{stepName[running.step]} for {duration(live.now - running.step_started_at)}</p>
+  <div class="actions">
+    <a class="button compact" href="#/issue/{issue.number}">Follow{' '}<span class="sr-only">#{issue.number}</span></a>
+    <a class="button compact" href={issue.url} target="_blank" rel="noreferrer" title="Issue on GitHub">
+      Issue{' '}<span class="sr-only">#{issue.number} on GitHub</span><Icon name="away" />
+    </a>
+    {#if issue.pr}
+      <a class="button compact" href={issue.pr.url} target="_blank" rel="noreferrer" title="Pull request on GitHub">
+        PR #{issue.pr.number}<Icon name="away" />
+      </a>
     {/if}
+    <button class="compact danger stop" onclick={() => live.askStop(issue.number)} disabled={live.busy['/api/stop']}>
+      Stop{' '}<span class="sr-only">#{issue.number}</span>
+    </button>
   </div>
-</section>
+</li>
 
 <style>
-  section {
+  .card {
+    display: flex;
+    flex-direction: column;
     padding: 14px 16px;
   }
-  h2 {
-    font-size: 1.125rem;
+  .milestone {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  h3 {
+    font-size: 1rem;
     font-weight: 650;
     overflow-wrap: anywhere;
   }
-  h2 a {
+  h3 a {
     color: inherit;
     text-decoration: none;
   }
-  h2 a:hover {
+  h3 a:hover {
     text-decoration: underline;
   }
-  ol {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 6px;
-    list-style: none;
-    margin: 14px 0 12px;
-    padding: 0;
-    font-size: 0.8125rem;
-    color: var(--muted);
-  }
-  ol li {
-    padding-top: 6px;
-    border-top: 4px solid var(--border);
-  }
-  ol li.done {
-    border-color: var(--good);
-  }
-  ol li.now {
-    border-color: var(--accent);
-    color: var(--text);
-    font-weight: 650;
-    animation: pulse 2s ease-in-out infinite;
-  }
-  @keyframes pulse {
-    50% {
-      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-    }
+  .steps {
+    margin: 12px 0;
   }
   .activity {
     font-family: var(--mono);
@@ -141,10 +123,18 @@
     border-radius: 8px;
     background: var(--warn-soft);
   }
-  .foot {
+  .time {
+    margin-top: 8px;
+  }
+  /* Cards side by side have their buttons on one line. */
+  .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 14px;
-    margin-top: 10px;
+    gap: 6px;
+    margin-top: auto;
+    padding-top: 8px;
+  }
+  .stop {
+    margin-left: auto;
   }
 </style>

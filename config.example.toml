@@ -18,7 +18,7 @@ repo = "owner/aegis-engine"
 # is flagged. Leave it out to use the `gh` login (`gh api user`).
 # owner = "your-github-login"
 
-# How often the driver reads the launched milestone from GitHub, in seconds.
+# How often the driver reads the queued milestones from GitHub, in seconds.
 poll_seconds = 120
 
 # Hard timeout of one claude session, in minutes: when it passes, the session and every
@@ -37,8 +37,8 @@ step_timeout_minutes = 120
 #   - never merge.
 # implement = "/afterhours:implement {issue} auto"
 
-# With this many PRs of the milestone waiting for the owner, no new issue starts until one is
-# merged or closed. 0 means no limit.
+# With this many PRs of a milestone waiting for the owner, no new issue of it starts until one
+# is merged or closed. 0 means no limit.
 # max_waiting_prs = 3
 
 # The project's main checkout. Each issue gets a worktree next to it, in

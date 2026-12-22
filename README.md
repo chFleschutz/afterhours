@@ -1,6 +1,6 @@
 # afterhours
 
-Runs autonomous agent loops over a GitHub milestone on your PC and shows them on a dashboard
+Runs autonomous agent loops over GitHub milestones on your PC and shows them on a dashboard
 you can open from the PC or your phone.
 
 ## Requirements
@@ -27,12 +27,25 @@ Copy `target/release/afterhours.exe` to a folder on your PATH that stays put.
 2. `afterhours serve` runs the daemon, with the dashboard at http://127.0.0.1:7400;
    `afterhours install` starts it at every logon instead.
 3. Put issues in a milestone, written as `plugin/skills/implement/ISSUE-FORMAT.md` describes,
-   and pick the milestone on the dashboard (or run `afterhours start <milestone>`).
+   and start the milestone on the dashboard (or run `afterhours start <milestone>`).
 
 An issue is **ready** when you wrote it, nobody is assigned, no open issue blocks it and it is not
-labelled `needs-design` or `idea`. afterhours takes the ready ones one at a time: it implements the
-issue, reviews the PR and waits for CI. A PR whose issue is labelled `auto-merge` is then merged;
-every other one waits for you.
+labelled `needs-design` or `idea`. For each ready one afterhours implements the issue, reviews the
+PR and waits for CI. A PR whose issue is labelled `auto-merge` is then merged; every other one waits
+for you.
+
+## Several milestones, several issues at once
+
+**Add** puts more milestones in the queue. **At once** says how many issues run at the same time,
+from 1 to 4:
+
+- With 1, the milestones run one after the other: an issue of the next one starts only when the
+  first has nothing ready.
+- With more, the milestones share the places: with 2 at once and two milestones, each gets one.
+
+Both can change while issues run. Sessions that run at once use up your Claude limit faster, and
+their PRs can conflict. An `auto-merge` PR that does gets a session that resolves the conflict before
+it merges; any other says so, and **Send back** has a session resolve it.
 
 ## When it needs you
 
@@ -41,18 +54,23 @@ the config).
 
 | What | What to do |
 |---|---|
-| A question on the issue | Answer in a comment, then **Hand back**; the session goes on |
-| A PR waits for your merge | Merge or close it. To have something changed, comment on the PR, then **Send back** |
-| You stopped an issue | **Continue**: the stopped session goes on and reads what you wrote meanwhile. Stopped while it waited for CI, the PR is reviewed again first |
-| An issue failed | See what the session did, then **Try again** |
-| Too many PRs wait (`max_waiting_prs`, default 3) | Merge or close one; the next issue then starts |
+| A session has a question | Read it on the dashboard and answer right there: **Answer and continue**. The session gets your text and goes on; it is also posted as your comment on the issue |
+| A PR waits for your merge | Merge or close it. To have something changed, **Send back** and write what |
+| You stopped an issue | **Continue**, with a message for the session if you like. Stopped while it waited for CI, the PR is reviewed again first |
+| An issue failed | See what the session did, then **Try again**, with a message if you like |
+| Too many PRs of a milestone wait (`max_waiting_prs`, default 3) | Merge or close one; its next issue then starts |
 
-Handing back means: unassign the issue and remove `needs-design`. You can do that on GitHub too.
+You can answer on GitHub too: comment, unassign the issue and remove `needs-design`.
 
-**Pause** lets the running issue finish and starts nothing after it; **Stop** ends its session at
-once. The PC stays awake while an issue runs.
+To tell a running session something, stop its issue, write and continue: the session goes on where
+it was, with your message.
 
-From a terminal: `afterhours status | start | pause | stop | hand-back <issue> | logs [issue]`.
+**Pause** lets the running issues finish and starts nothing after them; **Stop** ends every session
+at once, and **Stop** on an issue only that one. The PC stays awake while an issue runs.
+
+From a terminal: `afterhours status`, `start [milestone]`, `pause`, `stop [issue]`,
+`queue [add|remove|first <milestone>]`, `parallel <n>`, `reply <issue> "<text>"`,
+`hand-back <issue>` and `logs [issue]`.
 On the phone, reach the dashboard through [Tailscale](https://tailscale.com/kb/1312/serve)
 (`tailscale serve 7400`) and add it to the home screen.
 
