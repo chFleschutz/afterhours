@@ -79,6 +79,8 @@
 
   function confirmed() {
     const question = live.question;
+    // Answered: from now on it cannot become moot.
+    live.question = null;
     dialog?.close();
     question?.run();
   }
