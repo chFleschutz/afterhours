@@ -43,7 +43,7 @@ the config).
 |---|---|
 | A question on the issue | Answer in a comment, then **Hand back**; the session goes on |
 | A PR waits for your merge | Merge or close it. To have something changed, comment on the PR, then **Send back** |
-| You stopped an issue | **Continue** picks it up in the step it was in |
+| You stopped an issue | **Continue**: the stopped session goes on and reads what you wrote meanwhile. Stopped while it waited for CI, the PR is reviewed again first |
 | An issue failed | See what the session did, then **Try again** |
 | Too many PRs wait (`max_waiting_prs`, default 3) | Merge or close one; the next issue then starts |
 
