@@ -9,13 +9,28 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::model::{TranscriptEntry, TranscriptKind, TranscriptPage};
 
 /// The most entries one page holds; older ones are left out.
 pub const MAX_ENTRIES: usize = 400;
+
+/// The `type` of a line afterhours writes itself: the owner's words to the session, and what
+/// went wrong around it.
+pub const OWNER: &str = "afterhours_owner";
+pub const NOTE: &str = "afterhours_note";
+
+/// Adds a line of afterhours' own to the transcript that is there already.
+pub async fn append(path: &Path, kind: &str, text: &str) -> std::io::Result<()> {
+    let line = format!("{}\n", json!({"type": kind, "text": text}));
+    let mut options = tokio::fs::OpenOptions::new();
+    let mut file = options.append(true).open(path).await?;
+    // One write, so it cannot land inside a line of the session's.
+    file.write_all(line.as_bytes()).await?;
+    file.flush().await
+}
 
 /// The entries of `jsonl`, in order. Lines that are not JSON (`setup.log`) are kept as they
 /// are.
@@ -48,6 +63,14 @@ fn read_event(event: &Value, out: &mut Vec<TranscriptEntry>) {
                 TranscriptKind::Session,
                 format!("session started ({model})"),
             ));
+        }
+        Some(OWNER) => {
+            let text = event["text"].as_str().unwrap_or_default();
+            out.push(entry(TranscriptKind::Owner, text));
+        }
+        Some(NOTE) => {
+            let text = event["text"].as_str().unwrap_or_default();
+            out.push(entry(TranscriptKind::Session, text));
         }
         Some("assistant") => {
             for block in content.into_iter().flatten() {
@@ -166,6 +189,7 @@ pub fn render(entries: &[TranscriptEntry]) -> String {
         let indent = if entry.nested { "    " } else { "" };
         let mark = match entry.kind {
             TranscriptKind::Session => "-- ",
+            TranscriptKind::Owner => "You: ",
             TranscriptKind::Tool => "> ",
             TranscriptKind::Output => "  < ",
             TranscriptKind::Error => "  < error: ",
@@ -248,6 +272,21 @@ mod tests {
         assert_eq!(read("setup done\n"), "setup done\n");
         assert_eq!(shorten(&"x".repeat(200)).chars().count(), 160);
         assert_eq!(first_line("\n \n"), "(no output)");
+    }
+
+    #[tokio::test]
+    async fn the_owners_words_and_notes_show_in_a_transcript_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("implement-1.jsonl");
+        assert!(append(&path, OWNER, "hi").await.is_err());
+        std::fs::write(&path, "").unwrap();
+        append(&path, OWNER, "Why \"B\"?\nTell me.").await.unwrap();
+        append(&path, NOTE, "stopped by you").await.unwrap();
+        let jsonl = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            render(&entries(&jsonl)),
+            "You: Why \"B\"?\nTell me.\n-- stopped by you\n"
+        );
     }
 
     #[tokio::test]

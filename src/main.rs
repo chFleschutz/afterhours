@@ -57,8 +57,7 @@ enum Cmd {
     },
     /// Set how many issues run at once.
     Parallel { issues: u32 },
-    /// Answer or instruct an issue's session: the text goes to the session and on GitHub, and
-    /// the issue goes on.
+    /// Answer or instruct an issue's session, and hand the issue back: it goes on with the text.
     Reply { issue: u64, text: String },
     /// Give a stopped, failed or answered issue back to the driver: unassign it and remove
     /// `needs-design`. It goes on where it was.

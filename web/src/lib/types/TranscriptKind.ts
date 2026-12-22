@@ -3,4 +3,4 @@
 /**
  * What a [`TranscriptEntry`] is.
  */
-export type TranscriptKind = "session" | "say" | "tool" | "output" | "error" | "result" | "plain";
+export type TranscriptKind = "session" | "say" | "tool" | "output" | "error" | "result" | "plain" | "owner";

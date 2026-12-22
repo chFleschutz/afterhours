@@ -14,7 +14,9 @@
 //! | `POST /api/parallel` | How many issues run at once ([`ParallelRequest`] body) |
 //! | `POST /api/refresh` | Reads the queued milestones from GitHub now            |
 //! | `POST /api/issues/{issue}/hand-back` | Gives an issue back to the driver: unassigns the owner and removes `needs-design` |
-//! | `POST /api/issues/{issue}/reply` | The same with the owner's message for the issue's session, which also goes on GitHub as their comment ([`ReplyRequest`] body) |
+//! | `POST /api/issues/{issue}/reply` | The same with the owner's message for the session that goes on ([`ReplyRequest`] body) |
+//! | `POST /api/issues/{issue}/talk` | Gives the owner's message to the issue's session without handing it back: one that runs reads it at its next step, any other answers it now ([`ReplyRequest`] body) |
+//! | `POST /api/issues/{issue}/terminal` | Opens the issue's session in a terminal window on this PC |
 //! | `POST /api/issues/{issue}/dismiss` | Takes an item off "needs you" ([`DismissRequest`] body) |
 //! | `GET /api/milestones` | The repository's open milestones ([`MilestoneInfo`])  |
 //! | `GET /api/project` | The repository and the daemon's version ([`ProjectInfo`]) |
@@ -101,6 +103,8 @@ pub fn router(
         .route("/api/refresh", post(refresh))
         .route("/api/issues/{issue}/hand-back", post(hand_back))
         .route("/api/issues/{issue}/reply", post(reply))
+        .route("/api/issues/{issue}/talk", post(talk))
+        .route("/api/issues/{issue}/terminal", post(terminal))
         .route("/api/issues/{issue}/dismiss", post(dismiss))
         .route("/api/milestones", get(milestones))
         .with_state(driver.clone())
@@ -227,6 +231,18 @@ async fn reply(
     Json(request): Json<ReplyRequest>,
 ) -> Response {
     answer(driver.reply(issue, &request.text).await)
+}
+
+async fn talk(
+    State(driver): State<Handle>,
+    Path(issue): Path<u64>,
+    Json(request): Json<ReplyRequest>,
+) -> Response {
+    answer(driver.talk(issue, &request.text).await)
+}
+
+async fn terminal(State(driver): State<Handle>, Path(issue): Path<u64>) -> Response {
+    answer(driver.open_terminal(issue).await)
 }
 
 async fn dismiss(
@@ -844,6 +860,7 @@ mod tests {
             started_at,
             ended_at,
             outcome: Some(Outcome::Failed),
+            talked_to: None,
         };
         let shown = |record| step_entry(record, dir.path()).transcript;
         assert_eq!(

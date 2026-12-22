@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from 'svelte';
   import { draftKey, drafts } from './drafts.svelte';
-  import { openPr, type Ask } from './issues';
+  import type { Ask } from './issues';
   import { live } from './live.svelte';
   import type { IssueRef } from './types/IssueRef';
 
@@ -52,12 +52,6 @@
   $effect(() => live.openBox(number));
   let box = $state<HTMLTextAreaElement>();
 
-  const posted = $derived.by(() => {
-    const pr = live.dash && openPr(live.dash, number);
-    if (pr) return `on PR #${pr.number}`;
-    return ask === 'question' ? 'on the issue' : 'on GitHub';
-  });
-
   async function send(text: string) {
     if (sending || whyNot !== null) return;
     // The new state may take this box away before the daemon's answer is here.
@@ -95,15 +89,15 @@
     ></textarea>
     <p class="hint small muted" id="{id}-hint">
       {#if ask === 'question'}
-        Also posted as your comment {posted}.
+        The session goes on with your answer.
         {#if draft === ''}
-          Answered there already?
+          Answered on GitHub already?
           <button class="link" onclick={() => send('')} disabled={sending}>Continue without text</button>
         {/if}
       {:else if ask === 'review'}
-        The session reads your comments on the PR, too. What you write here is also posted there.
+        The session does this first, and what your comments on the PR ask for.
       {:else}
-        What you write is also posted as your comment {posted}.
+        The session goes on with your message.
       {/if}
       <span class="keys">Ctrl+Enter sends.</span>
     </p>

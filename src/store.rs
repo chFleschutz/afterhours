@@ -99,6 +99,11 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE run ADD COLUMN parallel INTEGER NOT NULL DEFAULT 1;
      ALTER TABLE needs_you ADD COLUMN milestone TEXT;
      ALTER TABLE needs_you ADD COLUMN question TEXT;",
+    // 4: the owner talks to sessions directly. A message GitHub did not take was refused.
+    "ALTER TABLE steps ADD COLUMN talked_to TEXT;
+     DELETE FROM messages WHERE posted = 0;
+     ALTER TABLE messages DROP COLUMN posted;
+     ALTER TABLE messages ADD COLUMN told INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version a fully migrated database has.
@@ -125,16 +130,6 @@ impl Default for RunRecord {
             consecutive_failures: 0,
         }
     }
-}
-
-/// What the owner wrote to an issue's session on the dashboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Message {
-    pub id: i64,
-    /// Whether it is on GitHub for sure.
-    pub posted: bool,
-    /// Whether an earlier try left it, which may have put it on GitHub.
-    pub tried: bool,
 }
 
 /// How a step ended, as the driver learns it from GitHub.
@@ -178,6 +173,8 @@ pub struct StepRecord {
     /// Unix seconds; `None` while the step runs or when it was interrupted.
     pub ended_at: Option<u64>,
     pub outcome: Option<Outcome>,
+    /// The session the owner talked to after this step, while no newer one ran.
+    pub talked_to: Option<String>,
 }
 
 /// The run log.
@@ -305,53 +302,32 @@ impl Store {
 
     // --- The owner's messages ---
 
-    /// Keeps a message for the issue's next session. The same text that still waits is not
-    /// kept twice: the owner sent it again after an error.
-    pub fn add_message(&mut self, issue: u64, text: &str) -> anyhow::Result<Message> {
-        let waiting = self
-            .conn
-            .query_row(
-                "SELECT id, posted FROM messages WHERE issue = ?1 AND text = ?2 AND step IS NULL",
-                params![to_sql_u64(issue)?, text],
-                |row| {
-                    Ok(Message {
-                        id: row.get(0)?,
-                        posted: row.get(1)?,
-                        tried: true,
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(waiting) = waiting {
-            return Ok(waiting);
-        }
-        self.conn.execute(
-            "INSERT INTO messages (issue, text) VALUES (?1, ?2)",
+    /// Keeps a message for the issue's next session and returns its id. `None` when the same
+    /// text waits already: the owner sent it again.
+    pub fn add_message(&mut self, issue: u64, text: &str) -> anyhow::Result<Option<i64>> {
+        let added = self.conn.execute(
+            "INSERT INTO messages (issue, text) SELECT ?1, ?2 WHERE NOT EXISTS
+                 (SELECT 1 FROM messages WHERE issue = ?1 AND text = ?2 AND step IS NULL)",
             params![to_sql_u64(issue)?, text],
         )?;
-        Ok(Message {
-            id: self.conn.last_insert_rowid(),
-            posted: false,
-            tried: false,
-        })
+        Ok((added == 1).then(|| self.conn.last_insert_rowid()))
     }
 
-    /// Records that a message is on GitHub.
-    pub fn set_message_posted(&mut self, id: i64) -> anyhow::Result<()> {
-        let changed = self
-            .conn
-            .execute("UPDATE messages SET posted = 1 WHERE id = ?1", [id])?;
-        expect_one(changed, id)
+    /// Forgets a message no session got.
+    pub fn drop_message(&mut self, id: i64) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM messages WHERE id = ?1 AND step IS NULL", [id])?;
+        Ok(())
     }
 
     /// The messages for an issue's session in step row `step`, oldest first: those no session
     /// got yet, and those this one got already, because a restart goes on with the same row.
-    /// One that may not have reached GitHub stays behind.
     pub fn take_messages(&mut self, issue: u64, step: i64) -> anyhow::Result<Vec<String>> {
         let issue = to_sql_u64(issue)?;
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE messages SET step = ?2 WHERE issue = ?1 AND step IS NULL AND posted = 1",
+            "UPDATE messages SET step = ?2, told = 0
+             WHERE issue = ?1 AND (step IS NULL OR step = ?2)",
             params![issue, step],
         )?;
         let texts = {
@@ -366,8 +342,56 @@ impl Store {
 
     /// The session of step row `step` never began, so the next one gets its messages.
     pub fn return_messages(&mut self, step: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET step = NULL, told = 0 WHERE step = ?1",
+            [step],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps what the owner says to the session that runs in step row `step`, until it is sure
+    /// that the session read it. Returns its id.
+    pub fn add_told(&mut self, issue: u64, step: i64, text: &str) -> anyhow::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO messages (issue, text, step, told) VALUES (?1, ?2, ?3, 1)",
+            params![to_sql_u64(issue)?, text, step],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Forgets one the session did not take.
+    pub fn drop_told(&mut self, id: i64) -> anyhow::Result<()> {
         self.conn
-            .execute("UPDATE messages SET step = NULL WHERE step = ?1", [step])?;
+            .execute("DELETE FROM messages WHERE id = ?1 AND told = 1", [id])?;
+        Ok(())
+    }
+
+    /// The session of step row `step` ended its turn, so it read what it was told.
+    pub fn settle_told(&mut self, step: i64) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM messages WHERE step = ?1 AND told = 1", [step])?;
+        Ok(())
+    }
+
+    /// What the session of step row `step` was told and may not have read, for the prompt it
+    /// goes on with.
+    pub fn take_told(&mut self, step: i64) -> anyhow::Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "UPDATE messages SET told = 0 WHERE step = ?1 AND told = 1 RETURNING id, text",
+        )?;
+        let rows = statement.query_map([step], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut told = rows.collect::<Result<Vec<(i64, String)>, _>>()?;
+        told.sort_unstable();
+        Ok(told.into_iter().map(|(_, text)| text).collect())
+    }
+
+    /// The session of step row `step` was cut off and may not have read what it was told: the
+    /// issue's next one gets it.
+    pub fn return_told(&mut self, step: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET step = NULL, told = 0 WHERE step = ?1 AND told = 1",
+            [step],
+        )?;
         Ok(())
     }
 
@@ -396,11 +420,14 @@ impl Store {
         .collect()
     }
 
-    /// Records a step as it starts and returns its id.
+    /// Records a step as it starts and returns its id. It takes over that the owner talked to
+    /// a session, until [`Store::clear_talked_to`].
     pub fn start_step(&mut self, step: &NewStep) -> anyhow::Result<i64> {
         self.conn.execute(
-            "INSERT INTO steps (issue, step, attempt, session_id, worktree, branch, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO steps
+                 (issue, step, attempt, session_id, worktree, branch, started_at, talked_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                 (SELECT talked_to FROM steps WHERE issue = ?1 ORDER BY id DESC LIMIT 1))",
             params![
                 to_sql_u64(step.issue)?,
                 step_name(step.step),
@@ -412,6 +439,24 @@ impl Store {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Records that the owner talks to `session_id` after the issue's newest step: the issue
+    /// goes on in that session.
+    pub fn set_talked_to(&mut self, issue: u64, session_id: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE steps SET talked_to = ?2
+             WHERE id = (SELECT MAX(id) FROM steps WHERE issue = ?1)",
+            params![to_sql_u64(issue)?, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The session of this step ran, so the issue went on after the talk.
+    pub fn clear_talked_to(&mut self, step_id: i64) -> anyhow::Result<()> {
+        self.conn
+            .execute("UPDATE steps SET talked_to = NULL WHERE id = ?1", [step_id])?;
+        Ok(())
     }
 
     /// Records the session id once the runner knows it.
@@ -657,7 +702,7 @@ fn same_row(a: &NeedsYouItem, b: &NeedsYouItem) -> bool {
 }
 
 const STEP_COLUMNS: &str = "SELECT id, issue, step, attempt, session_id, worktree, branch, \
-                            started_at, ended_at, outcome FROM steps";
+                            started_at, ended_at, outcome, talked_to FROM steps";
 
 /// A `steps` row before its text columns are parsed.
 struct RawStep {
@@ -671,6 +716,7 @@ struct RawStep {
     started_at: i64,
     ended_at: Option<i64>,
     outcome: Option<String>,
+    talked_to: Option<String>,
 }
 
 impl RawStep {
@@ -686,6 +732,7 @@ impl RawStep {
             started_at: row.get(7)?,
             ended_at: row.get(8)?,
             outcome: row.get(9)?,
+            talked_to: row.get(10)?,
         })
     }
 
@@ -701,6 +748,7 @@ impl RawStep {
             started_at: from_sql_u64(self.started_at)?,
             ended_at: self.ended_at.map(from_sql_u64).transpose()?,
             outcome: self.outcome.as_deref().map(parse_outcome).transpose()?,
+            talked_to: self.talked_to,
         })
     }
 }
@@ -1042,6 +1090,7 @@ mod tests {
                     started_at: 1_000,
                     ended_at: Some(1_500),
                     outcome: Some(Outcome::Done),
+                    talked_to: None,
                 },
                 StepRecord {
                     id: second,
@@ -1054,6 +1103,7 @@ mod tests {
                     started_at: 1_600,
                     ended_at: None,
                     outcome: None,
+                    talked_to: None,
                 },
             ]
         );
@@ -1191,35 +1241,29 @@ mod tests {
         assert_eq!(store.load_state().unwrap(), state);
     }
 
-    #[test]
-    fn a_message_goes_to_one_session_once_it_is_on_github() {
-        let mut store = Store::open_in_memory().unwrap();
-        let mut row = || {
-            let step = NewStep {
-                issue: 4,
-                step: Step::Implement,
-                attempt: 1,
-                session_id: None,
-                worktree: None,
-                branch: None,
-                started_at: 1,
-            };
-            store.start_step(&step).unwrap()
-        };
-        let (one, two) = (row(), row());
-        let first = store.add_message(4, "use A").unwrap();
-        assert_eq!((first.posted, first.tried), (false, false));
-        assert!(store.take_messages(4, one).unwrap().is_empty(), "not sent");
-        store.set_message_posted(first.id).unwrap();
-        // Sent again after an error behind the comment: the same message.
-        let again = store.add_message(4, "use A").unwrap();
-        assert_eq!(
-            (again.id, again.posted, again.tried),
-            (first.id, true, true)
-        );
+    fn step_of(issue: u64) -> NewStep {
+        NewStep {
+            issue,
+            step: Step::Implement,
+            attempt: 1,
+            session_id: None,
+            worktree: None,
+            branch: None,
+            started_at: 1,
+        }
+    }
 
-        let second = store.add_message(4, "and B").unwrap();
-        store.set_message_posted(second.id).unwrap();
+    #[test]
+    fn a_message_goes_to_one_session() {
+        let mut store = Store::open_in_memory().unwrap();
+        let one = store.start_step(&step_of(4)).unwrap();
+        let two = store.start_step(&step_of(4)).unwrap();
+        assert!(store.add_message(4, "use A").unwrap().is_some());
+        assert_eq!(store.add_message(4, "use A").unwrap(), None, "sent again");
+        store.add_message(4, "and B").unwrap();
+        let refused = store.add_message(4, "or C").unwrap().unwrap();
+        store.drop_message(refused).unwrap();
+
         assert!(store.take_messages(5, one).unwrap().is_empty());
         let both = ["use A", "and B"];
         assert_eq!(store.take_messages(4, one).unwrap(), both);
@@ -1227,7 +1271,56 @@ mod tests {
         assert!(store.take_messages(4, two).unwrap().is_empty(), "once");
         store.return_messages(one).unwrap();
         assert_eq!(store.take_messages(4, two).unwrap(), both);
-        assert!(!store.add_message(4, "use A").unwrap().posted, "a new one");
+        assert!(
+            store.add_message(4, "use A").unwrap().is_some(),
+            "a new one"
+        );
+    }
+
+    #[test]
+    fn a_talk_belongs_to_the_issues_newest_step() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.start_step(&step_of(4)).unwrap();
+        store.start_step(&step_of(4)).unwrap();
+        store.start_step(&step_of(5)).unwrap();
+        store.set_talked_to(4, "s").unwrap();
+        let talked = |store: &Store, issue| store.last_steps().unwrap()[&issue].talked_to.clone();
+        assert_eq!(talked(&store, 4).as_deref(), Some("s"));
+        assert_eq!(talked(&store, 5), None);
+        let next = store.start_step(&step_of(4)).unwrap();
+        assert_eq!(talked(&store, 4).as_deref(), Some("s"), "it may end early");
+        store.clear_talked_to(next).unwrap();
+        assert_eq!(talked(&store, 4), None);
+        store.start_step(&step_of(4)).unwrap();
+        assert_eq!(talked(&store, 4), None);
+    }
+
+    #[test]
+    fn what_a_session_was_told_is_kept_until_it_read_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        let one = store.start_step(&step_of(4)).unwrap();
+        let two = store.start_step(&step_of(4)).unwrap();
+        let tell = |store: &mut Store, text| store.add_told(4, one, text).unwrap();
+        tell(&mut store, "read");
+        store.settle_told(one).unwrap();
+        let refused = tell(&mut store, "refused");
+        store.drop_told(refused).unwrap();
+        assert!(store.take_messages(4, one).unwrap().is_empty());
+
+        tell(&mut store, "a");
+        tell(&mut store, "b");
+        assert_eq!(
+            store.take_told(one).unwrap(),
+            ["a", "b"],
+            "the same session"
+        );
+        assert!(store.take_told(one).unwrap().is_empty(), "once");
+        tell(&mut store, "c");
+        store.return_told(one).unwrap();
+        assert_eq!(store.take_messages(4, two).unwrap(), ["c"], "the next one");
+        store.add_told(4, two, "d").unwrap();
+        let again = store.take_messages(4, two).unwrap();
+        assert_eq!(again, ["c", "d"], "after a restart");
     }
 
     #[test]

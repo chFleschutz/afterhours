@@ -160,6 +160,23 @@ pub struct DashboardState {
     pub needs_you: Vec<NeedsYouItem>,
     /// The issues that run now, the one that started first on top.
     pub running: Vec<RunningIssue>,
+    /// The sessions the owner talks to outside a run of their issue.
+    pub talks: Vec<Talk>,
+}
+
+/// A session that answers the owner, or that they have open in a terminal. Its issue does not
+/// go on meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Talk {
+    #[ts(type = "number")]
+    pub issue: u64,
+    /// URL path of the transcript it goes on in.
+    pub transcript: String,
+    /// Unix seconds.
+    #[ts(type = "number")]
+    pub since: u64,
+    pub terminal: bool,
 }
 
 impl Default for DashboardState {
@@ -170,6 +187,7 @@ impl Default for DashboardState {
             milestones: Vec::new(),
             needs_you: Vec::new(),
             running: Vec::new(),
+            talks: Vec::new(),
         }
     }
 }
@@ -187,6 +205,10 @@ impl DashboardState {
     /// The titles of the queued milestones, in order.
     pub fn queue(&self) -> Vec<String> {
         self.milestones.iter().map(|m| m.title.clone()).collect()
+    }
+
+    pub fn talk(&self, issue: u64) -> Option<&Talk> {
+        self.talks.iter().find(|talk| talk.issue == issue)
     }
 
     pub fn runs(&self, issue: u64) -> bool {
@@ -304,6 +326,8 @@ pub enum TranscriptKind {
     Result,
     /// A line that is no session event, such as the setup command's output.
     Plain,
+    /// What the owner wrote to the session.
+    Owner,
 }
 
 /// Part of a transcript, as `GET /api/transcripts/{issue}/{file}/entries` answers.

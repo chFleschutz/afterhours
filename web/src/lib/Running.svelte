@@ -67,7 +67,7 @@
 
   <p class="small muted time">{stepName[running.step]} for {duration(live.now - running.step_started_at)}</p>
   <div class="actions">
-    <a class="button compact" href="#/issue/{issue.number}">Follow{' '}<span class="sr-only">#{issue.number}</span></a>
+    <a class="button compact" href="#/issue/{issue.number}">Open session{' '}<span class="sr-only">of #{issue.number}</span></a>
     <a class="button compact" href={issue.url} target="_blank" rel="noreferrer" title="Issue on GitHub">
       Issue{' '}<span class="sr-only">#{issue.number} on GitHub</span><Icon name="away" />
     </a>

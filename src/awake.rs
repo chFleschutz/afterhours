@@ -6,9 +6,9 @@ use tokio::sync::watch;
 
 use crate::model::DashboardState;
 
-/// Whether the PC must stay awake in this state.
+/// Whether the PC must stay awake in this state: an issue runs, or a session answers the owner.
 pub fn needed(state: &DashboardState) -> bool {
-    !state.running.is_empty()
+    !state.running.is_empty() || state.talks.iter().any(|talk| !talk.terminal)
 }
 
 /// Follows the driver's state until the driver is gone.
@@ -60,7 +60,7 @@ fn keep_awake(_on: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{IssueRef, RunState, RunningIssue, Step};
+    use crate::model::{IssueRef, RunState, RunningIssue, Step, Talk};
 
     #[test]
     fn only_a_running_issue_keeps_the_pc_awake() {
@@ -77,5 +77,16 @@ mod tests {
             waiting_for_limit_until: None,
         });
         assert!(needed(&state));
+
+        state.running.clear();
+        state.talks.push(Talk {
+            issue: 1,
+            transcript: String::new(),
+            since: 0,
+            terminal: false,
+        });
+        assert!(needed(&state), "it answers the owner");
+        state.talks[0].terminal = true;
+        assert!(!needed(&state), "the owner sits at the PC");
     }
 }

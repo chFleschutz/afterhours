@@ -12,6 +12,7 @@ import type { QueueRequest } from './types/QueueRequest';
 import type { ReplyRequest } from './types/ReplyRequest';
 import type { StartRequest } from './types/StartRequest';
 import type { StopRequest } from './types/StopRequest';
+import type { Talk } from './types/Talk';
 
 /** A question the owner has to confirm before a command goes out. */
 export interface Question {
@@ -284,8 +285,13 @@ class Live {
     };
   }
 
-  /** Whether the driver takes the issue when the owner hands it back. */
+  /** Whether the driver takes the issue when the owner hands it back now. */
   canHandBack(issue: number): boolean {
+    return this.talkOf(issue) === null && this.takesBack(issue);
+  }
+
+  /** The same, once its session has answered the owner. */
+  takesBack(issue: number): boolean {
     const dash = this.dash;
     if (!dash || dash.running.some((running) => running.issue.number === issue)) return false;
     return dash.milestones.some(
@@ -313,6 +319,12 @@ class Live {
     const { number } = issue;
     if (!this.dash || this.canHandBack(number)) return null;
     if (this.dash.running.some((running) => running.issue.number === number)) return `#${number} runs now.`;
+    const talk = this.talkOf(number);
+    if (talk) {
+      return talk.terminal
+        ? 'Its session is open in a terminal on the PC. Close that window to go on.'
+        : 'Its session is answering you. It can go on after that.';
+    }
     if (this.isElsewhere(issue)) {
       if (this.isQueued(issue.milestone)) {
         return `#${number} is no longer in ${issue.milestone}. Put it back on GitHub to go on with it.`;
@@ -331,9 +343,32 @@ class Live {
       : `afterhours cannot go on with #${number} yet. Check its labels, assignee and PR on GitHub, then refresh.`;
   }
 
+  /** The issue's session while it answers the owner or is open in a terminal. */
+  talkOf(issue: number): Talk | null {
+    return this.dash?.talks.find((talk) => talk.issue === issue) ?? null;
+  }
+
   /** Whether a message to the issue or its hand-back is under way. */
   isSending(issue: number): boolean {
-    return Boolean(this.busy[`/api/issues/${issue}/reply`] || this.busy[`/api/issues/${issue}/hand-back`]);
+    return ['reply', 'hand-back', 'talk', 'terminal'].some((what) => this.busy[`/api/issues/${issue}/${what}`]);
+  }
+
+  /** Gives the owner's words to the issue's session, which does not go on because of them. */
+  async talk(issue: number, text: string): Promise<boolean> {
+    const words = text.trim();
+    if (!words || this.isSending(issue)) return false;
+    delete this.replyErrors[issue];
+    const error = await this.#send(`/api/issues/${issue}/talk`, { text: words } satisfies ReplyRequest);
+    if (error !== null) this.replyErrors[issue] = error;
+    return error === null;
+  }
+
+  stopTalk(issue: number) {
+    return this.#post('/api/stop', { issue } satisfies StopRequest);
+  }
+
+  openTerminal(issue: number) {
+    return this.#post(`/api/issues/${issue}/terminal`);
   }
 
   /** A box that writes to the issue shows, until the returned function is called. */
@@ -351,9 +386,10 @@ class Live {
 
   /**
    * Gives the issue back to its session, with the owner's words when there are any. Answers
-   * whether it worked; why it did not shows in the issue's box, or as a notice without one.
+   * whether it worked; why it did not shows in the issue's box, or as a notice without one or
+   * for a button somewhere else.
    */
-  async reply(issue: number, text: string): Promise<boolean> {
+  async reply(issue: number, text: string, inBox = true): Promise<boolean> {
     if (this.isSending(issue)) return false;
     delete this.replyErrors[issue];
     const words = text.trim();
@@ -362,7 +398,7 @@ class Live {
       ? await this.#send(`/api/issues/${issue}/reply`, { text: words } satisfies ReplyRequest)
       : await this.#send(`/api/issues/${issue}/hand-back`);
     if (error !== null) {
-      if (this.#boxes.get(issue)) this.replyErrors[issue] = error;
+      if (inBox && this.#boxes.get(issue)) this.replyErrors[issue] = error;
       else this.say(`${words ? `Your text did not reach #${issue}` : `#${issue} was not handed back`}: ${error}`, true);
       return false;
     }

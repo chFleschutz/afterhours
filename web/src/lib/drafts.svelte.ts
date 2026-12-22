@@ -6,7 +6,7 @@ const KEY = 'afterhours.drafts';
  * What a text answers: an old answer must not come back in the box for the next question, or
  * for something else about the same issue.
  */
-export function draftKey(issue: number, ask: Ask, question: string | null): string {
+export function draftKey(issue: number, ask: Ask | 'talk', question: string | null): string {
   let hash = 0;
   for (const char of question ?? '') hash = (Math.imul(hash, 31) + (char.codePointAt(0) ?? 0)) | 0;
   return `${issue}:${ask}:${hash}`;

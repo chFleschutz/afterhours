@@ -54,16 +54,29 @@ the config).
 
 | What | What to do |
 |---|---|
-| A session has a question | Read it on the dashboard and answer right there: **Answer and continue**. The session gets your text and goes on; it is also posted as your comment on the issue |
+| A session has a question | Read it on the dashboard and answer right there: **Answer and continue**. Not sure yet? **Talk to the session** first |
 | A PR waits for your merge | Merge or close it. To have something changed, **Send back** and write what |
 | You stopped an issue | **Continue**, with a message for the session if you like. Stopped while it waited for CI, the PR is reviewed again first |
 | An issue failed | See what the session did, then **Try again**, with a message if you like |
 | Too many PRs of a milestone wait (`max_waiting_prs`, default 3) | Merge or close one; its next issue then starts |
 
-You can answer on GitHub too: comment, unassign the issue and remove `needs-design`.
+### Talk to a session
 
-To tell a running session something, stop its issue, write and continue: the session goes on where
-it was, with your message.
+Open an issue on the dashboard to read along with its session and write to it, from the phone too.
+
+- **While it works,** it reads your message at its next step, answers and works on.
+- **When it does not** (it asked something, you stopped it, it failed, its PR waits for you),
+  **Send** gets you an answer and nothing else happens. **Continue** lets it go on with what you
+  agreed on. This works while afterhours is paused, too.
+- **Open in terminal** (on the PC only) opens the same session in Claude Code. The issue waits until
+  you close that window.
+
+What you write stays between you and the session. When it changes the task, the session notes the
+decision on the issue or PR in a comment that begins with `Decided with the owner:`, because later
+sessions do not see your conversation. A PR that would merge on its own waits for you once you
+talked about it.
+
+You can answer on GitHub too: comment, unassign the issue and remove `needs-design`.
 
 **Pause** lets the running issues finish and starts nothing after them; **Stop** ends every session
 at once, and **Stop** on an issue only that one. The PC stays awake while an issue runs.

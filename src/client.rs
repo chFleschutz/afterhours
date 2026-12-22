@@ -413,6 +413,7 @@ mod tests {
                 },
                 MilestoneState::new("M2"),
             ],
+            talks: Vec::new(),
         };
         let text = render_status(&state, 1_000 + 4 * 60);
         let order = [

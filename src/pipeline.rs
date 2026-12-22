@@ -36,12 +36,15 @@ use crate::github::{
 };
 use crate::model::{
     DashboardState, IssueRef, MAX_PARALLEL, MilestoneInfo, MilestoneState, NeedsYouItem,
-    NeedsYouKind, PrLink, ReviewHold, RunState, RunningIssue, Step,
+    NeedsYouKind, PrLink, ReviewHold, RunState, RunningIssue, Step, Talk,
 };
 use crate::picker::{self, Base, Busy, Choice, Groups, LastSteps, issue_ref, open_pr, pr_link};
 use crate::plugin;
-use crate::runner::{self, End, KillSignal, KillSwitch, RunSpec, Runner, StreamParser};
+use crate::runner::{
+    self, End, Inbox, KillSignal, KillSwitch, RunSpec, Runner, Said, StreamParser,
+};
 use crate::store::{self, NewStep, StepRecord, Store};
+use crate::transcript;
 use crate::worktree::{self, Prepared, Removal, Workspace};
 
 /// A command from the owner, sent by the dashboard or the CLI.
@@ -53,7 +56,7 @@ pub enum Command {
     /// Let the running issues finish, then wait.
     Pause,
     /// With `issue`, kill that one's session now, put it in "needs you" and go on with the
-    /// others. Without, kill every running session and stop the pipeline.
+    /// others; a session that only answers the owner just ends. Without, kill every running session and stop the pipeline.
     Stop { issue: Option<u64> },
     /// Put a milestone at the end of the queue.
     Queue { milestone: String },
@@ -67,6 +70,10 @@ pub enum Command {
     Dismiss { issue: u64, kind: NeedsYouKind },
     /// The owner handed the issue back: what it needed them for is settled.
     HandedBack { issue: u64 },
+    /// A session answers the owner, or shows in a terminal.
+    Talk(Talk),
+    /// That is over.
+    TalkEnded { issue: u64 },
 }
 
 /// Why a command was not carried out.
@@ -180,6 +187,12 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
             other => rejected(format!("cannot pause while {}", state_word(other))),
         },
         Command::Stop { issue: Some(issue) } => {
+            match state.talk(issue) {
+                Some(talk) if talk.terminal => return rejected(in_terminal(issue)),
+                // Its own task takes it off the state once the session has ended.
+                Some(_) => return Ok(()),
+                None => {}
+            }
             let Some(index) = state.running.iter().position(|r| r.issue.number == issue) else {
                 return rejected(format!("#{issue} no longer runs, so nothing was stopped"));
             };
@@ -225,6 +238,31 @@ pub fn apply(state: &mut DashboardState, command: Command) -> Result<(), Command
             settle(state, issue);
             Ok(())
         }
+        Command::Talk(talk) => {
+            state.talks.retain(|other| other.issue != talk.issue);
+            state.talks.push(talk);
+            Ok(())
+        }
+        Command::TalkEnded { issue } => {
+            state.talks.retain(|talk| talk.issue != issue);
+            Ok(())
+        }
+    }
+}
+
+fn in_terminal(issue: u64) -> String {
+    format!("the session of #{issue} is open in a terminal on the PC: close that window first")
+}
+
+/// Why no message reaches the running issue right now.
+fn no_listener(running: &RunningIssue) -> String {
+    let number = running.issue.number;
+    if running.waiting_for_limit_until.is_some() {
+        format!("the session of #{number} waits for the usage limit: write to it after that")
+    } else if running.step == Step::Ci && running.transcript.is_none() {
+        format!("#{number} waits for CI and no session works on it: stop it to talk to its session")
+    } else {
+        format!("the session of #{number} is just starting or ending: send it again in a moment")
     }
 }
 
@@ -557,12 +595,41 @@ pub const HANDED_BACK_FIX_NOTE: &str = "The owner handed this PR back after its 
 /// Added to the fix-ci prompt when the PR conflicts with `main`.
 pub const CONFLICT_NOTE: &str = "The PR conflicts with its base branch, because something else \
      merged first: resolve that as the section on conflicts says. Its checks may be green.";
-/// Stands before what the owner wrote to the session on the dashboard.
-pub const MESSAGE_INTRO: &str = "The owner wrote you this on the dashboard (it is also a comment \
-     of theirs on GitHub). It is their answer and decides what is open:";
+/// Resumes an implement session the owner talked to and handed back.
+pub const TALKED_PROMPT: &str = "The owner talked with you here and has now handed the issue \
+     back to you. What they decided in this conversation is settled, but later sessions do not \
+     see it. So claim the issue again, then note each decision that changes the task, unless you \
+     noted it already, in one short comment on the issue that begins with `Decided with the \
+     owner:`. Read the issue's body, its labels and the owner's newest comments again too: they \
+     may have answered there. Check the worktree's state and whether its base branch moved on, \
+     then carry on with your task where you left off. If something is still open, stop with a new \
+     question.";
+/// Added to the prompt of another step that goes on in a session the owner talked to.
+pub const TALKED_NOTE: &str = "The owner talked with you here before they handed this back. What \
+     they decided in this conversation is settled, but later sessions do not see it: do it, and \
+     unless you noted it already, note it in one short comment, on the PR if there is an open one \
+     and else on the issue, that begins with `Decided with the owner:`.";
+/// Stands before what the owner wrote when they handed the issue back.
+pub const MESSAGE_INTRO: &str = "The owner wrote you this on the dashboard. It is their answer and \
+     decides what is open. Later sessions do not see it: if it changes the task, note it in one \
+     short comment, on the PR if there is one and else on the issue, that begins with `Decided \
+     with the owner:`. They write:";
+/// Stands before what the owner writes to a session while it works.
+pub const LIVE_INTRO: &str = "The owner follows this session on the dashboard and writes to you. \
+     Answer in text here before you do anything else, not on GitHub, then go on with your task \
+     with that in mind. If you have just stopped with a question and this answers it, claim the \
+     issue again and remove `needs-design` first. Later sessions do not see this: if it changes \
+     the task, note it in one short comment, on the PR if there is one and else on the issue, \
+     that begins with `Decided with the owner:`. They write:";
+/// Stands before what the owner writes to a session that does not work on its task.
+pub const TALK_INTRO: &str = "The owner opened this session on the dashboard to talk to you, and \
+     reads your answer here. Answer them here, not on GitHub, and do what they ask. Do not go on \
+     with your task on your own: they press Continue when you should. They write:";
+/// How a session's comment about what the owner told it begins. It asks nothing.
+const DECIDED: &str = "Decided with the owner:";
 /// How long a hand-back waits for a stopped issue's session to end.
 const STOP_WAIT: Duration = Duration::from_secs(20);
-/// The longest message to a session: GitHub's limit for a comment, less some room.
+/// The longest message to a session, in characters.
 const MAX_REPLY: usize = 60_000;
 /// What `claude --resume` answers for a session it no longer has.
 const NO_CONVERSATION: &str = "No conversation found";
@@ -1036,6 +1103,8 @@ struct Kills {
     pass: Option<KillSwitch>,
     /// By issue: ends its run.
     issues: HashMap<u64, KillSwitch>,
+    /// By issue: ends the session that answers the owner.
+    talks: HashMap<u64, KillSwitch>,
 }
 
 /// What the API asks of GitHub on the owner's behalf, for a [`Handle`] that does not name
@@ -1044,16 +1113,46 @@ trait Remote: Send + Sync {
     fn milestones(&self) -> BoxFuture<'_, anyhow::Result<Vec<MilestoneInfo>>>;
     /// Removes `needs-design`, then the owner's assignment, which makes the issue pickable.
     fn hand_back<'a>(&'a self, issue: u64, owner: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
-    /// Comments on an issue or a PR.
-    fn comment<'a>(&'a self, number: u64, text: &'a str) -> BoxFuture<'a, anyhow::Result<()>>;
-    /// The newest comments on an issue or a PR.
-    fn recent_comments(&self, number: u64) -> BoxFuture<'_, anyhow::Result<Vec<CommentText>>>;
-    /// The number of the issue's open PR.
-    fn open_pr<'a>(
+}
+
+/// The sessions the owner talks to, for a [`Handle`] that does not name the [`Runner`] it was
+/// built with.
+trait Sessions: Send + Sync {
+    fn resume<'a>(
         &'a self,
-        issue: u64,
-        milestone: &'a str,
-    ) -> BoxFuture<'a, anyhow::Result<Option<u64>>>;
+        session_id: &'a str,
+        spec: RunSpec,
+    ) -> BoxFuture<'a, anyhow::Result<runner::Outcome>>;
+    fn can_resume_in(&self, cwd: &Path) -> anyhow::Result<()>;
+    fn open_terminal<'a>(
+        &'a self,
+        session_id: &'a str,
+        cwd: &'a Path,
+        plugin_dir: &'a Path,
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
+}
+
+impl<R: Runner> Sessions for R {
+    fn resume<'a>(
+        &'a self,
+        session_id: &'a str,
+        spec: RunSpec,
+    ) -> BoxFuture<'a, anyhow::Result<runner::Outcome>> {
+        Box::pin(Runner::resume(self, session_id, spec))
+    }
+
+    fn can_resume_in(&self, cwd: &Path) -> anyhow::Result<()> {
+        Runner::can_resume_in(self, cwd)
+    }
+
+    fn open_terminal<'a>(
+        &'a self,
+        session_id: &'a str,
+        cwd: &'a Path,
+        plugin_dir: &'a Path,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(Runner::open_terminal(self, session_id, cwd, plugin_dir))
+    }
 }
 
 impl<G: Github> Remote for G {
@@ -1065,26 +1164,6 @@ impl<G: Github> Remote for G {
         Box::pin(async move {
             self.remove_label(issue, picker::NEEDS_DESIGN).await?;
             self.unassign(issue, owner).await
-        })
-    }
-
-    fn comment<'a>(&'a self, number: u64, text: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(Github::comment(self, number, text))
-    }
-
-    fn recent_comments(&self, number: u64) -> BoxFuture<'_, anyhow::Result<Vec<CommentText>>> {
-        Box::pin(Github::recent_comments(self, number))
-    }
-
-    fn open_pr<'a>(
-        &'a self,
-        issue: u64,
-        milestone: &'a str,
-    ) -> BoxFuture<'a, anyhow::Result<Option<u64>>> {
-        Box::pin(async move {
-            let issues = self.milestone_issues(milestone).await?;
-            let found = issues.iter().find(|other| other.number == issue);
-            Ok(found.and_then(open_pr).map(|pr| pr.number))
         })
     }
 }
@@ -1109,6 +1188,48 @@ struct Reads {
     /// The issues the owner is handing back right now. The worker takes none of them before
     /// GitHub and the run log have all of it.
     handing_back: Mutex<HashSet<u64>>,
+    /// The replies whose hand-back failed, by issue: their ids in the run log. The issue may
+    /// have gone back all the same; else the owner's next hand-back replaces them.
+    unsent: Mutex<HashMap<u64, i64>>,
+    /// The ways to the sessions that run now, by issue.
+    lines: Mutex<HashMap<u64, Listener>>,
+}
+
+/// A session that takes the owner's messages.
+#[derive(Debug)]
+struct Listener {
+    inbox: Inbox,
+    /// Stands before every message.
+    intro: &'static str,
+    /// The row of its step, for one that works on its issue.
+    row: Option<i64>,
+}
+
+/// A session takes the owner's messages until this is dropped.
+struct Line<'a> {
+    reads: &'a Reads,
+    issue: u64,
+}
+
+impl Drop for Line<'_> {
+    fn drop(&mut self) {
+        let mut lines = self.reads.lines.lock().expect("lock poisoned");
+        lines.remove(&self.issue);
+    }
+}
+
+/// The owner talks to the issue's session: the worker stays off it until this is dropped.
+struct Talking {
+    reads: Arc<Reads>,
+    issue: u64,
+}
+
+impl Drop for Talking {
+    fn drop(&mut self) {
+        self.reads.busy.send_modify(|on| {
+            on.remove(&self.issue);
+        });
+    }
 }
 
 /// Keeps the worker off an issue until it is dropped.
@@ -1134,6 +1255,8 @@ impl Default for Reads {
             interrupted: AtomicUsize::new(0),
             retry_merge: Mutex::default(),
             handing_back: Mutex::default(),
+            unsent: Mutex::default(),
+            lines: Mutex::default(),
         }
     }
 }
@@ -1145,10 +1268,12 @@ impl Reads {
         self.refresh.notify_one();
     }
 
-    /// Notes that the worker takes this issue. `false` while the owner hands it back.
+    /// Notes that the worker takes this issue. `false` while the owner hands it back or talks
+    /// to its session.
     fn take(&self, issue: Busy) -> bool {
         let handing_back = self.handing_back.lock().expect("lock poisoned");
-        let free = !handing_back.contains(&issue.number);
+        let free = !handing_back.contains(&issue.number)
+            && !self.busy.borrow().contains_key(&issue.number);
         if free {
             self.busy.send_modify(|on| {
                 on.insert(issue.number, issue);
@@ -1168,7 +1293,48 @@ impl Reads {
         })
     }
 
-    /// The issues the worker is on.
+    /// Keeps the worker off `issue` while the owner talks to its session. `None` when the
+    /// worker is on it or it is being handed back.
+    fn talk(self: &Arc<Self>, issue: u64) -> Option<Talking> {
+        // It takes no place of the milestone's.
+        let talking = Busy {
+            number: issue,
+            milestone: None,
+            auto_merge: false,
+            merging: false,
+            talking: true,
+        };
+        self.take(talking).then(|| Talking {
+            reads: Arc::clone(self),
+            issue,
+        })
+    }
+
+    /// Lets the owner write to the issue's session.
+    fn listen(&self, issue: u64, listener: Listener) -> Line<'_> {
+        let mut lines = self.lines.lock().expect("lock poisoned");
+        lines.insert(issue, listener);
+        Line { reads: self, issue }
+    }
+
+    /// The step row of the session that works on `issue` and takes messages.
+    fn row_of(&self, issue: u64) -> Option<i64> {
+        let lines = self.lines.lock().expect("lock poisoned");
+        lines.get(&issue)?.row
+    }
+
+    /// Gives the owner's words to the session that runs for `issue`, if one takes them.
+    fn tell(&self, issue: u64, words: &str) -> bool {
+        let lines = self.lines.lock().expect("lock poisoned");
+        lines.get(&issue).is_some_and(|to| {
+            to.inbox.send(Said {
+                words: words.to_owned(),
+                prompt: format!("{}\n\n{words}", to.intro),
+            })
+        })
+    }
+
+    /// The issues the worker is on, and those whose sessions the owner talks to.
     fn busy(&self) -> Vec<Busy> {
         self.busy.borrow().values().cloned().collect()
     }
@@ -1192,8 +1358,10 @@ pub struct Handle {
     state: watch::Receiver<DashboardState>,
     store: SharedStore,
     remote: Arc<dyn Remote>,
+    sessions: Arc<dyn Sessions>,
     reads: Arc<Reads>,
-    owner: String,
+    kills: KillSlots,
+    config: DriverConfig,
 }
 
 impl Handle {
@@ -1212,30 +1380,212 @@ impl Handle {
     pub async fn hand_back(&self, issue: u64) -> Result<(), CommandError> {
         self.to_the_end(move |handle| async move {
             let _held = handle.hold_back(issue).await?;
+            handle.forget_unsent(issue).await?;
             handle.give_back(issue).await
         })
         .await
     }
 
-    /// Hands an issue back with the owner's message for its session. The message also goes on
-    /// GitHub as the owner's comment, on the issue's open PR or else on the issue, because
-    /// later sessions read there what was decided.
+    /// Hands an issue back with the owner's message for its next session. It does not go on
+    /// GitHub: the session notes there what it decides.
     pub async fn reply(&self, issue: u64, text: &str) -> Result<(), CommandError> {
-        let text = text.trim().to_owned();
-        if text.is_empty() {
-            return rejected("the message is empty");
-        }
-        if text.chars().count() > MAX_REPLY {
-            return rejected(format!(
-                "the message is too long: GitHub takes {MAX_REPLY} characters at most"
-            ));
-        }
+        let text = message(text)?;
         self.to_the_end(move |handle| async move {
             let _held = handle.hold_back(issue).await?;
-            handle.keep_message(issue, text).await?;
-            handle.give_back(issue).await
+            handle.forget_unsent(issue).await?;
+            // Before GitHub: once the issue is handed back, it may start.
+            let id = handle
+                .stored(move |store| store.add_message(issue, &text))
+                .await?;
+            let given = handle.give_back(issue).await;
+            if let (Err(CommandError::Github(_)), Some(id)) = (&given, id) {
+                let mut unsent = handle.reads.unsent.lock().expect("lock poisoned");
+                unsent.insert(issue, id);
+            }
+            given
         })
         .await
+    }
+
+    /// Drops the reply whose hand-back failed: the owner hands the issue back anew, maybe in
+    /// other words.
+    async fn forget_unsent(&self, issue: u64) -> Result<(), CommandError> {
+        let unsent = {
+            let mut unsent = self.reads.unsent.lock().expect("lock poisoned");
+            unsent.remove(&issue)
+        };
+        match unsent {
+            Some(id) => self.stored(move |store| store.drop_message(id)).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `work` on the run log for a command.
+    async fn stored<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, CommandError> {
+        with_store(&self.store, work)
+            .await
+            .map_err(|error| CommandError::Storage(format!("{error:#}")))
+    }
+
+    /// Gives the owner's words to the issue's session. One that works on its issue reads them
+    /// at its next step. Any other answers them now and nothing else: the issue goes on when
+    /// the owner hands it back. The answer is in the session's transcript.
+    pub async fn talk(&self, issue: u64, text: &str) -> Result<(), CommandError> {
+        let text = message(text)?;
+        self.to_the_end(move |handle| async move {
+            // First in the run log: a session that is cut off before it reads this does not
+            // take it along.
+            let kept = match handle.reads.row_of(issue) {
+                Some(row) => {
+                    let text = text.clone();
+                    let add = move |store: &mut Store| store.add_told(issue, row, &text);
+                    Some(handle.stored(add).await?)
+                }
+                None => None,
+            };
+            if handle.reads.tell(issue, &text) {
+                return Ok(());
+            }
+            if let Some(id) = kept {
+                handle.stored(move |store| store.drop_told(id)).await?;
+            }
+            handle.open_talk(issue, Some(text)).await
+        })
+        .await
+    }
+
+    /// Opens the issue's session in a terminal window on this PC. The issue does not go on
+    /// before the window is closed.
+    pub async fn open_terminal(&self, issue: u64) -> Result<(), CommandError> {
+        self.to_the_end(move |handle| async move { handle.open_talk(issue, None).await })
+            .await
+    }
+
+    /// Resumes the issue's newest session with the owner's words, or in a terminal without.
+    async fn open_talk(&self, issue: u64, words: Option<String>) -> Result<(), CommandError> {
+        let state = self.state();
+        if let Some(running) = state.running.iter().find(|r| r.issue.number == issue) {
+            return rejected(match words {
+                Some(_) => no_listener(running),
+                None => format!("#{issue} is running: stop it first"),
+            });
+        }
+        self.until_free(issue, &state).await?;
+        let Some(talking) = self.reads.talk(issue) else {
+            return rejected(format!("#{issue} is just going on: try again in a moment"));
+        };
+        let (steps, running) = self
+            .stored(move |store| Ok((store.steps_for_issue(issue)?, store.running()?)))
+            .await?;
+        if running.iter().any(|(number, _)| *number == issue) {
+            return rejected(format!(
+                "a restart interrupted #{issue}: it goes on by itself once the pipeline runs \
+                 and GitHub answers. Write to it then"
+            ));
+        }
+        let Some((step, session_id)) = steps.iter().rev().find_map(|step| {
+            let session_id = session_id_of(&self.config.data_dir, step)?;
+            Some((step, session_id))
+        }) else {
+            return rejected(format!("no session has worked on #{issue} yet"));
+        };
+        let Some(worktree) = step.worktree.clone() else {
+            return rejected(format!("the worktree of #{issue} is not known"));
+        };
+        if let Err(error) = self.sessions.can_resume_in(&worktree) {
+            return rejected(format!("the session of #{issue} cannot go on: {error:#}"));
+        }
+        let id = session_id.clone();
+        self.stored(move |store| store.set_talked_to(issue, &id))
+            .await?;
+
+        let transcript = transcript_of(&self.config.data_dir, step);
+        self.send(Command::Talk(Talk {
+            issue,
+            transcript: transcript_url(issue, step.step, step.attempt),
+            since: now_unix(),
+            terminal: words.is_none(),
+        }))
+        .await?;
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let ended = match words {
+                Some(words) => {
+                    let end = handle.answer(issue, &session_id, words, worktree, &transcript);
+                    end.await
+                }
+                None => {
+                    let config = &handle.config;
+                    note(&transcript, "opened in a terminal on the PC").await;
+                    let window =
+                        handle
+                            .sessions
+                            .open_terminal(&session_id, &worktree, &config.plugin_dir);
+                    Some(match window.await {
+                        Ok(()) => "the terminal is closed".to_owned(),
+                        Err(error) => format!("{error:#}"),
+                    })
+                }
+            };
+            if let Some(text) = ended {
+                note(&transcript, &text).await;
+            }
+            // Fails only when the daemon ends.
+            let _ = handle.send(Command::TalkEnded { issue }).await;
+            drop(talking);
+            // The session may have pushed or commented.
+            handle.reads.outdated();
+        });
+        Ok(())
+    }
+
+    /// Runs one turn of a session that answers the owner. Returns what the owner has to know
+    /// when it did not end by itself.
+    async fn answer(
+        &self,
+        issue: u64,
+        session_id: &str,
+        words: String,
+        worktree: PathBuf,
+        transcript: &Path,
+    ) -> Option<String> {
+        let switch = KillSwitch::default();
+        let kill = switch.signal();
+        let talks = |change: &mut dyn FnMut(&mut HashMap<u64, KillSwitch>)| {
+            change(&mut self.kills.lock().expect("kill lock poisoned").talks);
+        };
+        talks(&mut |talks| {
+            talks.insert(issue, switch.clone());
+        });
+        let inbox = Inbox::default();
+        let listener = Listener {
+            inbox: inbox.clone(),
+            intro: TALK_INTRO,
+            row: None,
+        };
+        let line = self.reads.listen(issue, listener);
+        let spec = RunSpec {
+            cwd: worktree,
+            prompt: format!("{TALK_INTRO}\n\n{words}"),
+            says: vec![words],
+            inbox,
+            plugin_dir: self.config.plugin_dir.clone(),
+            transcript: transcript.to_owned(),
+            timeout: self.config.step_timeout,
+            kill,
+        };
+        let outcome = self.sessions.resume(session_id, spec).await;
+        drop(line);
+        talks(&mut |talks| {
+            talks.remove(&issue);
+        });
+        match outcome {
+            Ok(outcome) => talk_note(&outcome.end, now_unix()),
+            Err(error) => Some(format!("the session did not start: {error:#}")),
+        }
     }
 
     /// Runs `work` in a task of its own: a phone that loses its connection must not leave a
@@ -1251,62 +1601,14 @@ impl Handle {
         task.await.map_err(|_| CommandError::DriverGone)?
     }
 
-    /// Keeps the owner's message for the issue's next session and posts it on GitHub.
-    async fn keep_message(&self, issue: u64, text: String) -> Result<(), CommandError> {
-        let storage = |error: anyhow::Error| CommandError::Storage(format!("{error:#}"));
-        let github = |error: anyhow::Error| CommandError::Github(format!("{error:#}"));
-        let kept = text.clone();
-        let message = with_store(&self.store, move |store| store.add_message(issue, &kept))
-            .await
-            .map_err(storage)?;
-        if message.posted {
-            return Ok(());
-        }
-        let state = self.state();
-        let lists =
-            |m: &&MilestoneState| m.open_issues.contains(&issue) || m.hand_back.contains(&issue);
-        let pr = match state.milestones.iter().find(lists) {
-            Some(milestone) => {
-                let open = self.remote.open_pr(issue, &milestone.title).await;
-                open.map_err(github)?
-            }
-            None => None,
-        };
-        let on = pr.unwrap_or(issue);
-        // An earlier try may have ended between the comment and its answer.
-        let there = message.tried && {
-            let comments = self.remote.recent_comments(on).await.map_err(github)?;
-            comments
-                .iter()
-                .any(|comment| self.by_owner(comment) && comment.body.trim() == text)
-        };
-        if !there {
-            self.remote.comment(on, &text).await.map_err(github)?;
-        }
-        with_store(&self.store, move |store| {
-            store.set_message_posted(message.id)
-        })
-        .await
-        .map_err(storage)
-    }
-
-    fn by_owner(&self, comment: &CommentText) -> bool {
-        let author = comment.author.as_deref();
-        author.is_some_and(|login| login.eq_ignore_ascii_case(&self.owner))
-    }
-
     /// Keeps the worker off an issue for its hand-back. Rejects one that still runs or that
     /// the driver could do nothing with.
     async fn hold_back(&self, issue: u64) -> Result<HandingBack, CommandError> {
-        if self.state().runs(issue) {
+        let state = self.state();
+        if state.runs(issue) {
             return rejected(format!("#{issue} is running"));
         }
-        // Right after a Stop the worker still ends the session and keeps the issue assigned.
-        let mut busy = self.reads.busy.subscribe();
-        let ended = async { busy.wait_for(|on| !on.contains_key(&issue)).await.is_ok() };
-        if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
-            return rejected(format!("#{issue} is still stopping: try again in a moment"));
-        }
+        self.until_free(issue, &state).await?;
         let Some(held) = self.reads.hold_back(issue) else {
             return rejected(format!("#{issue} is being handed back already"));
         };
@@ -1316,9 +1618,30 @@ impl Handle {
         }
     }
 
+    /// Waits until nothing works on an issue that does not run. Rejects one whose session is
+    /// with the owner.
+    async fn until_free(&self, issue: u64, state: &DashboardState) -> Result<(), CommandError> {
+        match state.talk(issue) {
+            Some(talk) if talk.terminal => return rejected(in_terminal(issue)),
+            Some(_) => {
+                return rejected(format!(
+                    "the session of #{issue} still answers you: wait until it is done, or stop it"
+                ));
+            }
+            None => {}
+        }
+        // Right after a Stop the worker still ends the session and keeps the issue assigned.
+        let mut busy = self.reads.busy.subscribe();
+        let ended = async { busy.wait_for(|on| !on.contains_key(&issue)).await.is_ok() };
+        if tokio::time::timeout(STOP_WAIT, ended).await.is_err() {
+            return rejected(format!("#{issue} is still stopping: try again in a moment"));
+        }
+        Ok(())
+    }
+
     async fn give_back(&self, issue: u64) -> Result<(), CommandError> {
         self.remote
-            .hand_back(issue, &self.owner)
+            .hand_back(issue, &self.config.owner)
             .await
             .map_err(|error| CommandError::Github(format!("{error:#}")))?;
         // One that a restart was to go on with starts from what the owner says now.
@@ -1356,6 +1679,55 @@ impl Handle {
         limit: u32,
     ) -> anyhow::Result<Vec<StepRecord>> {
         with_store(&self.store, move |store| store.recent_steps(issue, limit)).await
+    }
+}
+
+/// The owner's messages as the end of a prompt.
+fn with_intro(messages: &[String]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    format!("\n\n{MESSAGE_INTRO}\n\n{}", messages.join("\n\n"))
+}
+
+/// The owner's text without the space around it, when a session can take it.
+fn message(text: &str) -> Result<String, CommandError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return rejected("the message is empty");
+    }
+    if text.chars().count() > MAX_REPLY {
+        return rejected(format!(
+            "the message is too long: a session takes {MAX_REPLY} characters at most"
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+/// What the owner has to know about the end of a session that answered them.
+fn talk_note(end: &End, now: u64) -> Option<String> {
+    Some(match end {
+        End::Completed { .. } => return None,
+        End::Killed => "stopped by you".to_owned(),
+        End::TimedOut => "stopped: it ran past the step timeout".to_owned(),
+        End::UsageLimit { resets_at } => match resets_at.and_then(|at| at.checked_sub(now)) {
+            Some(left) => format!(
+                "the usage limit is reached: write again in {} min",
+                left / 60 + 1
+            ),
+            None => "the usage limit is reached: write again later".to_owned(),
+        },
+        End::Failed { error, .. } if error.contains(NO_CONVERSATION) => {
+            "claude no longer has this session: Continue starts a new one".to_owned()
+        }
+        End::Failed { error, .. } => format!("the session failed: {error}"),
+    })
+}
+
+/// Writes a line about the talk into its transcript.
+async fn note(transcript: &Path, text: &str) {
+    if let Err(error) = transcript::append(transcript, transcript::NOTE, text).await {
+        tracing::warn!("cannot write to {}: {error}", transcript.display());
     }
 }
 
@@ -1548,8 +1920,10 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
         state: state_rx.clone(),
         store: Arc::clone(&store),
         remote: Arc::clone(&github) as Arc<dyn Remote>,
+        sessions: Arc::clone(&runner) as Arc<dyn Sessions>,
         reads: Arc::clone(&shared_reads),
-        owner: config.owner.clone(),
+        kills: Arc::clone(&kills),
+        config: config.clone(),
     };
     tokio::spawn(poll_loop(
         Arc::clone(&github),
@@ -1583,7 +1957,13 @@ fn spawn_loaded<G: Github, R: Runner, W: Workspace>(
                     let mut result = apply(&mut next, command);
                     if result.is_ok() {
                         let to_save = drivers_own(&next);
-                        match with_store(&store, move |store| store.save_state(&to_save)).await {
+                        // Talks end with the daemon. They must not fail with the run log: one that
+                        // cannot end would hold its issue for good.
+                        let saved = match &order {
+                            Command::Talk(_) | Command::TalkEnded { .. } => Ok(()),
+                            _ => with_store(&store, move |store| store.save_state(&to_save)).await,
+                        };
+                        match saved {
                             Ok(()) => {
                                 let before = state_tx.send_replace(next).queue();
                                 let queue = state_tx.borrow().queue();
@@ -1693,13 +2073,13 @@ impl Kills {
     fn obey(&mut self, command: &Command) {
         match command {
             Command::Stop { issue: Some(issue) } => {
-                if let Some(switch) = self.issues.remove(issue) {
-                    switch.kill();
-                }
+                let switches = [self.issues.remove(issue), self.talks.remove(issue)];
+                switches.iter().flatten().for_each(KillSwitch::kill);
             }
             Command::Stop { issue: None } => {
-                let issues = self.issues.drain().map(|(_, switch)| switch);
+                let issues = self.issues.drain().chain(self.talks.drain());
                 issues
+                    .map(|(_, switch)| switch)
                     .chain(self.pass.take())
                     .for_each(|switch| switch.kill());
             }
@@ -1734,7 +2114,9 @@ async fn poll_loop<G: Github>(
         }
         let epoch = shared.epoch.load(Ordering::SeqCst);
         // Before the read: one that ends meanwhile was still running for the picker's rules.
-        let busy = shared.busy();
+        let mut busy = shared.busy();
+        // The dashboard says itself which session the owner talks to.
+        busy.retain(|on| !on.talking);
         let (issues, errors) = read_milestones(&*github, &queue).await;
         let log = with_store(&store, |store| store.last_steps()).await;
         let milestones = queue
@@ -1833,8 +2215,9 @@ struct Job {
     begin: Stage,
     /// The run log's row of the unfinished step a restart goes on with, and its attempt.
     row: Option<(i64, u32)>,
-    /// The session to go on with instead of starting a fresh one, and what to tell it.
-    session: Option<(String, &'static str)>,
+    /// The session to go on with instead of starting a fresh one, and what to tell it: without
+    /// a prompt what a fresh one gets, after a talk with the owner.
+    session: Option<(String, Option<&'static str>)>,
     /// What a fresh implement session has to know about earlier work on the issue.
     note: Option<String>,
     /// The owner handed back the issue's PR: its review begins with their comments.
@@ -2114,6 +2497,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             milestone: Some(unended.milestone.clone()),
             auto_merge: true,
             merging: false,
+            talking: false,
         }));
         let busy = || {
             let mut busy = self.reads.busy();
@@ -2209,7 +2593,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             if orders.limited || desk.tasks.len() >= orders.parallel {
                 return false;
             }
-            let session = |step: &StepRecord| self.session_id_of(step);
+            let session = |step: &StepRecord| session_id_of(&self.config.data_dir, step);
             let job = match next.choice {
                 Choice::Start(pick) => {
                     let last = log.get(&pick.issue.number);
@@ -2248,6 +2632,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             auto_merge: job.issue.has_label(picker::AUTO_MERGE)
                 && !never.iter().any(|label| job.issue.has_label(label)),
             merging: job.begin == Stage::Merge,
+            talking: false,
         };
         if !self.reads.take(busy) {
             return Launched::HandedBack;
@@ -2336,7 +2721,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             return None;
         };
         let interrupted = step.outcome.is_none();
-        let session = self.session_id_of(&step).filter(|_| interrupted);
+        let session = session_id_of(&self.config.data_dir, &step).filter(|_| interrupted);
         if interrupted
             && session.is_none()
             && let Some(job) = self.begin_again(&step, issue, issues).await
@@ -2374,7 +2759,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             issue: issue.clone(),
             base,
             begin,
-            session: session.map(|session_id| (session_id, INTERRUPTED_PROMPT)),
+            session: session.map(|session_id| (session_id, Some(INTERRUPTED_PROMPT))),
             note: None,
             handed_back: false,
             // An implement session claims the issue itself.
@@ -2397,7 +2782,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         if previous.is_some_and(|previous| follows(previous, step)) {
             return None;
         }
-        let session = |step: &StepRecord| self.session_id_of(step);
+        let session = |step: &StepRecord| session_id_of(&self.config.data_dir, step);
         let mut job = match (step.step, open_pr(issue)) {
             (Step::Implement, None) => {
                 start_job(issue, picker::base_of(issues, issue), previous, session)
@@ -2898,19 +3283,6 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         Ending::Killed
     }
 
-    /// A step's session id: from the run log, else from its transcript.
-    fn session_id_of(&self, step: &StepRecord) -> Option<String> {
-        step.session_id.clone().or_else(|| {
-            let transcript = runner::transcript_path(
-                &self.config.data_dir,
-                step.issue,
-                step_slug(step.step),
-                step.attempt,
-            );
-            session_id_in(&transcript)
-        })
-    }
-
     /// Implement: a session runs the project's implement command, then GitHub says how it
     /// went. `row` is the step's row in the run log and its attempt, when it has one.
     async fn implement(
@@ -3181,9 +3553,11 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             transcript: transcript.clone(),
         })
         .await;
-        let spec = |prompt: String| RunSpec {
+        let spec = |prompt: String, says: &[String]| RunSpec {
             cwd: ctx.worktree.clone(),
             prompt,
+            says: says.to_vec(),
+            inbox: Inbox::default(),
             plugin_dir: self.config.plugin_dir.clone(),
             transcript: runner::transcript_path(
                 &self.config.data_dir,
@@ -3196,7 +3570,8 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         };
         // What the owner wrote on the dashboard goes to the issue's next session, whichever it
         // is.
-        let messages = self.take_messages(ctx.number, row).await;
+        let says = self.take_messages(ctx.number, row).await;
+        let messages = with_intro(&says);
         let start = match start {
             Start::Fresh(prompt) => Start::Fresh(prompt + &messages),
             Start::Resume {
@@ -3210,14 +3585,19 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             },
         };
         let (mut result, fresh_prompt) = match start {
-            Start::Fresh(prompt) => (self.runner.run(spec(prompt.clone())).await, prompt),
+            Start::Fresh(prompt) => {
+                let result = self.run(ctx, row, None, spec(prompt.clone(), &says)).await;
+                (result, prompt)
+            }
             Start::Resume {
                 session_id,
                 prompt,
                 fresh,
             } => {
                 self.record_session(row, &session_id).await;
-                let result = self.runner.resume(&session_id, spec(prompt)).await;
+                let result = self
+                    .run(ctx, row, Some(&session_id), spec(prompt, &says))
+                    .await;
                 let gone = matches!(
                     &result,
                     Ok(runner::Outcome { end: End::Failed { error, .. }, .. })
@@ -3229,7 +3609,10 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         %session_id,
                         "claude no longer has the session: starting a fresh one"
                     );
-                    (self.runner.run(spec(fresh.clone())).await, fresh)
+                    // The transcript shows the owner's words already.
+                    let fresh = fresh + &self.told_again(row).await;
+                    let result = self.run(ctx, row, None, spec(fresh.clone(), &[])).await;
+                    (result, fresh)
                 } else {
                     (result, fresh)
                 }
@@ -3245,11 +3628,22 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 }
             };
             match &outcome.session_id {
-                Some(session_id) => self.record_session(row, session_id).await,
+                Some(session_id) => {
+                    self.record_session(row, session_id).await;
+                    self.log(move |store| store.clear_talked_to(row)).await;
+                }
                 None => self.return_messages(row).await,
             }
-            let End::UsageLimit { resets_at } = outcome.end else {
-                return Ok(outcome);
+            let resets_at = match outcome.end {
+                End::UsageLimit { resets_at } => resets_at,
+                End::Completed { .. } => {
+                    self.log(move |store| store.settle_told(row)).await;
+                    return Ok(outcome);
+                }
+                _ => {
+                    self.log(move |store| store.return_told(row)).await;
+                    return Ok(outcome);
+                }
             };
             let now = now_unix();
             let until = match resets_at {
@@ -3264,6 +3658,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(until - now)) => {}
                 () = kill.requested() => {
+                    self.log(move |store| store.return_told(row)).await;
                     return Ok(runner::Outcome { session_id: outcome.session_id, end: End::Killed });
                 }
             }
@@ -3274,14 +3669,37 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 transcript: transcript.clone(),
             })
             .await;
+            let told = self.told_again(row).await;
             result = match outcome.session_id {
                 Some(session_id) => {
-                    self.runner
-                        .resume(&session_id, spec(LIMIT_RESET_PROMPT.to_owned()))
-                        .await
+                    let spec = spec(format!("{LIMIT_RESET_PROMPT}{told}"), &[]);
+                    self.run(ctx, row, Some(&session_id), spec).await
                 }
-                None => self.runner.run(spec(fresh_prompt.clone())).await,
+                None => {
+                    let spec = spec(format!("{fresh_prompt}{told}"), &[]);
+                    self.run(ctx, row, None, spec).await
+                }
             };
+        }
+    }
+
+    /// Runs one turn of a session that takes the owner's messages meanwhile.
+    async fn run(
+        &self,
+        ctx: &IssueCtx,
+        row: i64,
+        resume: Option<&str>,
+        spec: RunSpec,
+    ) -> anyhow::Result<runner::Outcome> {
+        let listener = Listener {
+            inbox: spec.inbox.clone(),
+            intro: LIVE_INTRO,
+            row: Some(row),
+        };
+        let _line = self.reads.listen(ctx.number, listener);
+        match resume {
+            Some(session_id) => self.runner.resume(session_id, spec).await,
+            None => self.runner.run(spec).await,
         }
     }
 
@@ -3306,23 +3724,35 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         question_of(&comments, &self.config.owner, new)
     }
 
-    /// The owner's messages to the issue that no session got yet, ready to add to a prompt;
-    /// empty when there are none.
-    async fn take_messages(&self, issue: u64, row: i64) -> String {
-        match with_store(&self.store, move |store| store.take_messages(issue, row)).await {
-            Ok(messages) if messages.is_empty() => String::new(),
-            Ok(messages) => format!("\n\n{MESSAGE_INTRO}\n\n{}", messages.join("\n\n")),
-            Err(error) => {
+    /// The owner's messages to the issue that no session got yet.
+    async fn take_messages(&self, issue: u64, row: i64) -> Vec<String> {
+        with_store(&self.store, move |store| store.take_messages(issue, row))
+            .await
+            .unwrap_or_else(|error| {
                 tracing::error!(issue, "cannot read the owner's messages: {error:#}");
-                String::new()
-            }
-        }
+                Vec::new()
+            })
     }
 
     /// The session of step `row` never began: the issue's next one gets the messages.
     async fn return_messages(&self, row: i64) {
-        if let Err(error) = with_store(&self.store, move |store| store.return_messages(row)).await {
-            tracing::error!("cannot keep the owner's messages: {error:#}");
+        self.log(move |store| store.return_messages(row)).await;
+    }
+
+    /// What the owner told the session of step `row` without a sign that it read it, for the
+    /// end of its next prompt.
+    async fn told_again(&self, row: i64) -> String {
+        let told = with_store(&self.store, move |store| store.take_told(row)).await;
+        with_intro(&told.unwrap_or_else(|error| {
+            tracing::error!("cannot read the owner's messages: {error:#}");
+            Vec::new()
+        }))
+    }
+
+    /// Notes something in the run log. The issue goes on without it.
+    async fn log(&self, work: impl FnOnce(&mut Store) -> anyhow::Result<()> + Send + 'static) {
+        if let Err(error) = with_store(&self.store, work).await {
+            tracing::error!("cannot write the run log: {error:#}");
         }
     }
 
@@ -3453,6 +3883,11 @@ fn start_job(
         .map(|pr| pr.number)
         .max();
     let session = last.and_then(|step| {
+        if let Some(session_id) = &step.talked_to {
+            // Any other session needs to hear that a new PR is its task now.
+            let on = step.step == Step::Implement && closed.is_none();
+            return Some((session_id.clone(), on.then_some(TALKED_PROMPT)));
+        }
         let prompt = match (step.step, step.outcome) {
             (Step::Implement, Some(store::Outcome::Stopped)) => ANSWERED_PROMPT,
             (Step::Implement, Some(store::Outcome::Killed) | None) if closed.is_none() => {
@@ -3460,7 +3895,7 @@ fn start_job(
             }
             _ => return None,
         };
-        Some((session_id(step)?, prompt))
+        Some((session_id(step)?, Some(prompt)))
     });
     let note = match (closed, last) {
         (Some(pr), _) => Some(format!(
@@ -3498,12 +3933,14 @@ fn continue_job(
     last: Option<&StepRecord>,
     session_id: impl Fn(&StepRecord) -> Option<String>,
 ) -> Option<Job> {
-    let session = last
+    let talked = last.and_then(|last| last.talked_to.clone());
+    let stopped = last
         .filter(|last| {
             last.step == step && matches!(last.outcome, Some(store::Outcome::Killed) | None)
         })
         .and_then(session_id)
-        .map(|session_id| (session_id, STOPPED_PROMPT));
+        .map(|session_id| (session_id, Some(STOPPED_PROMPT)));
+    let session = talked.map(|session_id| (session_id, None)).or(stopped);
     Some(Job {
         session,
         handed_back: true,
@@ -3542,7 +3979,10 @@ fn start_of(job: &Job, fresh: String) -> Start {
     match &job.session {
         Some((session_id, prompt)) => Start::Resume {
             session_id: session_id.clone(),
-            prompt: (*prompt).to_owned(),
+            prompt: match prompt {
+                Some(prompt) => (*prompt).to_owned(),
+                None => format!("{fresh}\n\n{TALKED_NOTE}"),
+            },
             fresh,
         },
         None => Start::Fresh(fresh),
@@ -3624,15 +4064,28 @@ fn question_of(comments: &[CommentText], owner: &str, new: usize) -> Option<Stri
     };
     let since = &comments[comments.len().saturating_sub(new)..];
     let marked = |comment: &&CommentText| comment.body.contains(plugin::MARK);
+    let asks = |comment: &&CommentText| {
+        by_owner(comment) && !comment.body.trim_start().starts_with(DECIDED)
+    };
     let asked = since
         .iter()
         .rev()
-        .filter(by_owner)
+        .filter(asks)
         .find(marked)
-        .or_else(|| since.iter().rev().find(by_owner))?;
+        .or_else(|| since.iter().rev().find(asks))?;
     let text = asked.body.replace(plugin::MARK, "");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// A step's session id: from the run log, else from its transcript.
+fn session_id_of(data_dir: &Path, step: &StepRecord) -> Option<String> {
+    let id = step.session_id.clone();
+    id.or_else(|| session_id_in(&transcript_of(data_dir, step)))
+}
+
+fn transcript_of(data_dir: &Path, step: &StepRecord) -> PathBuf {
+    runner::transcript_path(data_dir, step.issue, step_slug(step.step), step.attempt)
 }
 
 /// The session id a transcript reports, if it has one.
@@ -4505,6 +4958,7 @@ mod tests {
             started_at: 1,
             ended_at: None,
             outcome,
+            talked_to: None,
         }
     }
 
@@ -4599,11 +5053,17 @@ mod tests {
         };
 
         let stopped = start(&plain, Some(StepOutcome::Killed));
-        assert_eq!(stopped.session, Some(("s1".to_owned(), STOPPED_PROMPT)));
+        assert_eq!(
+            stopped.session,
+            Some(("s1".to_owned(), Some(STOPPED_PROMPT)))
+        );
         assert_eq!(stopped.branch, "feat/recorded");
         assert!(stopped.claim, "no fresh session claims it");
         let answered = start(&plain, Some(StepOutcome::Stopped));
-        assert_eq!(answered.session, Some(("s1".to_owned(), ANSWERED_PROMPT)));
+        assert_eq!(
+            answered.session,
+            Some(("s1".to_owned(), Some(ANSWERED_PROMPT)))
+        );
 
         let failed = start(&plain, Some(StepOutcome::Failed));
         assert_eq!(failed.session, None);
@@ -6372,7 +6832,7 @@ mod tests {
             step,
             attempt: store.next_attempt(1, step).unwrap(),
             session_id: session.map(str::to_owned),
-            worktree: None,
+            worktree: Some("C:/w/issue-101".into()),
             branch: Some("issue/101".to_owned()),
             started_at: 1,
         };
@@ -6819,6 +7279,7 @@ mod tests {
                 started_at: 1,
                 ended_at: None,
                 outcome: None,
+                talked_to: None,
             },
         );
         let mut open = issue(3, "owner");
@@ -7050,7 +7511,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_goes_on_github_and_to_the_session_that_asked() {
+    async fn an_answer_goes_to_the_session_that_asked_and_not_on_github() {
         let world = World::launched("reply", vec![issue(1, "owner")], |github| {
             let asked = Arc::clone(github);
             vec![
@@ -7077,62 +7538,319 @@ mod tests {
 
         for bad in [" \n ".to_owned(), "x".repeat(MAX_REPLY + 1)] {
             assert!(world.driver.reply(1, &bad).await.is_err());
+            assert!(world.driver.talk(1, &bad).await.is_err());
         }
-        // GitHub cannot take it: nothing happens, and the session never gets that text.
-        world.github.fail_comments(Some("502"));
+        // GitHub cannot take the issue back: the session never gets that text.
+        world.github.fail_hand_backs(Some("502"));
         assert!(matches!(
             world.driver.reply(1, "Green").await,
             Err(CommandError::Github(_))
         ));
         assert_eq!(world.reasons(), [STOPPED_WITH_QUESTION]);
-        world.github.fail_comments(None);
+        world.github.fail_hand_backs(None);
 
         world.driver.reply(1, " Blue, please. ").await.unwrap();
         world.until_last_step(1, StepOutcome::Done).await;
-        assert_eq!(world.github.comments(), [(1, "Blue, please.".to_owned())]);
         let calls = world.runner.calls();
         assert_eq!(calls[1].resume.as_deref(), Some("s-ask"));
         let expected = format!("{ANSWERED_PROMPT}\n\n{MESSAGE_INTRO}\n\nBlue, please.");
         assert_eq!(calls[1].prompt, expected);
+        assert_eq!(calls[1].says, ["Blue, please."]);
         assert!(!calls[2].prompt.contains("Blue"), "one session gets it");
         assert!(world.reasons().is_empty());
     }
 
-    #[tokio::test]
-    async fn a_message_about_a_waiting_pr_goes_on_the_pr_and_to_its_review() {
-        let log = "reply-pr";
-        let _keep = Store::open_shared_memory(log).unwrap();
+    /// The driver with a PR of #1 that waits for the owner after its review session.
+    async fn waiting_pr(log: &str, script: Vec<Script>) -> World {
+        log_step(log, Step::Review, Some("s-review"), Some(StepOutcome::Done));
         log_step(log, Step::Ci, None, Some(StepOutcome::Done));
         let mut waiting = with_approved_pr(1);
         waiting.labels.clear();
-        let world = World::new(
-            log,
-            vec![waiting],
-            |_| vec![review_ok()],
-            FakeWorkspace::new("C:/w"),
-        )
-        .await;
+        let world = World::new(log, vec![waiting], |_| script, FakeWorkspace::new("C:/w")).await;
         world.driver.send(start("M1")).await.unwrap();
         wait_until(&world.driver, |state| {
             !state.milestones[0].waiting_for_merge.is_empty()
         })
         .await;
+        world
+    }
+
+    #[tokio::test]
+    async fn a_message_about_a_waiting_pr_goes_to_its_next_review() {
+        let _keep = Store::open_shared_memory("reply-pr").unwrap();
+        let world = waiting_pr("reply-pr", vec![review_ok()]).await;
         world.driver.reply(1, "Rename it").await.unwrap();
         eventually("the review", || !world.prompts().is_empty()).await;
-        assert_eq!(world.github.comments(), [(101, "Rename it".to_owned())]);
         assert!(world.prompts()[0].starts_with("/afterhours:review 101\n"));
         assert!(world.prompts()[0].ends_with("Rename it"));
     }
 
     #[tokio::test]
-    async fn a_running_issue_takes_no_message() {
-        let world = World::launched("reply-running", vec![issue(1, "owner")], |_| {
-            vec![until_killed("s")]
+    async fn a_running_session_gets_the_owners_words_and_goes_on() {
+        let world = World::launched("talk-running", vec![issue(1, "owner")], |_| {
+            vec![Script::UntilTold(completed("s")), until_killed("s2")]
         })
         .await;
-        world.until_running(&[1]).await;
-        assert!(world.driver.reply(1, "hi").await.is_err());
-        assert!(world.github.comments().is_empty());
+        eventually("the session", || !world.prompts().is_empty()).await;
+        assert!(world.driver.reply(1, "hi").await.is_err(), "it runs");
+        assert!(world.driver.open_terminal(1).await.is_err(), "it runs");
+        world.driver.talk(1, " Use tabs ").await.unwrap();
+        eventually("the end of the turn", || !world.runner.told().is_empty()).await;
+        assert_eq!(world.runner.told(), [format!("{LIVE_INTRO}\n\nUse tabs")]);
+        assert!(world.driver.state().talks.is_empty(), "its own run");
+    }
+
+    #[tokio::test]
+    async fn an_issue_that_waits_for_ci_has_no_session_to_talk_to() {
+        let world = World::launched("talk-ci", vec![issue(1, "owner")], |github| {
+            vec![opens_pr(github, 1, CiStatus::Pending), review_ok()]
+        })
+        .await;
+        wait_until(&world.driver, |state| {
+            state.running.first().is_some_and(|r| r.step == Step::Ci)
+        })
+        .await;
+        let refused = world.driver.talk(1, "hi").await.unwrap_err();
+        assert!(refused.to_string().contains("waits for CI"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_talk_answers_only_then_continue_goes_on_in_that_session() {
+        let world = asked_then("talk", |github| {
+            vec![
+                Script::UntilTold(completed("s-ask")),
+                opens_pr(github, 1, CiStatus::Success),
+                review_ok(),
+            ]
+        })
+        .await;
+        // Talking needs no running pipeline.
+        world.driver.send(Command::Pause).await.unwrap();
+        world.driver.talk(1, "What does B break?").await.unwrap();
+        eventually("the answer", || world.prompts().len() == 2).await;
+        let call = &world.runner.calls()[1];
+        assert_eq!(call.resume.as_deref(), Some("s-ask"));
+        assert_eq!(call.prompt, format!("{TALK_INTRO}\n\nWhat does B break?"));
+        assert_eq!(call.cwd, Path::new("C:/w/issue-1-issue-1"));
+        assert!(call.transcript.ends_with("1/implement-1.jsonl"));
+        let talk = world.driver.state().talks[0].clone();
+        assert_eq!(talk.transcript, "/api/transcripts/1/implement-1.jsonl");
+
+        // Nothing else happens to the issue, and the next message joins the talk.
+        let refused = world.driver.reply(1, "Go").await.unwrap_err();
+        assert!(refused.to_string().contains("still answers"), "{refused}");
+        world.driver.talk(1, "And A?").await.unwrap();
+        wait_until(&world.driver, |state| state.talks.is_empty()).await;
+        assert_eq!(world.runner.told(), [format!("{TALK_INTRO}\n\nAnd A?")]);
+        assert_eq!(world.reasons(), [STOPPED_WITH_QUESTION], "still open");
+        assert_eq!(world.steps(1).len(), 1, "a talk is no step");
+
+        world.driver.hand_back(1).await.unwrap();
+        world.driver.send(start("M1")).await.unwrap();
+        world.until_last_step(1, StepOutcome::Done).await;
+        let on = &world.runner.calls()[2];
+        assert_eq!(on.resume.as_deref(), Some("s-ask"));
+        assert_eq!(on.prompt, TALKED_PROMPT);
+        assert_eq!(world.runner.calls()[3].resume, None, "the review is fresh");
+    }
+
+    #[tokio::test]
+    async fn after_a_talk_a_waiting_pr_goes_on_in_the_session_that_knows() {
+        let _keep = Store::open_shared_memory("talk-pr").unwrap();
+        let script = vec![Script::Outcome(completed("s-review")), until_killed("x")];
+        let world = waiting_pr("talk-pr", script).await;
+        world.driver.talk(1, "Why this way?").await.unwrap();
+        eventually("the answer", || world.prompts().len() == 1).await;
+        wait_until(&world.driver, |state| state.talks.is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(world.prompts().len(), 1, "it waits for the owner still");
+
+        world.driver.hand_back(1).await.unwrap();
+        eventually("the review", || world.prompts().len() == 2).await;
+        let on = &world.runner.calls()[1];
+        assert_eq!(on.resume.as_deref(), Some("s-review"));
+        assert!(on.prompt.starts_with("/afterhours:review 101\n"));
+        assert!(on.prompt.ends_with(TALKED_NOTE));
+    }
+
+    #[test]
+    fn a_failed_issue_goes_on_in_the_session_the_owner_talked_to() {
+        let mut last = record(1, Step::Implement, Some(StepOutcome::Failed));
+        last.session_id = Some("s1".to_owned());
+        let resumes = |last: &StepRecord| {
+            let id = |step: &StepRecord| step.session_id.clone();
+            start_job(&issue(1, "owner"), Base::Main, Some(last), id).session
+        };
+        assert_eq!(resumes(&last), None, "a failed session starts again");
+        last.talked_to = Some("s1".to_owned());
+        assert_eq!(resumes(&last), Some(("s1".to_owned(), Some(TALKED_PROMPT))));
+        // A review session learns that it has to open a new PR.
+        last.step = Step::Review;
+        assert_eq!(resumes(&last), Some(("s1".to_owned(), None)));
+    }
+
+    #[tokio::test]
+    async fn a_message_a_cut_off_session_did_not_read_goes_to_the_next() {
+        let limit = |id: &str| runner::Outcome {
+            session_id: Some(id.to_owned()),
+            end: End::UsageLimit {
+                resets_at: Some(now_unix() + 1),
+            },
+        };
+        let world = World::launched("talk-cut-off", vec![issue(1, "owner")], |_| {
+            let killed = runner::Outcome {
+                session_id: Some("s".to_owned()),
+                end: End::Killed,
+            };
+            vec![
+                Script::UntilTold(limit("s")),
+                Script::UntilTold(killed),
+                Script::Outcome(completed("s")),
+            ]
+        })
+        .await;
+        eventually("the session", || !world.prompts().is_empty()).await;
+        world.driver.talk(1, "Use A").await.unwrap();
+        eventually("the reset", || world.prompts().len() == 2).await;
+        let told = |words: &str| format!("\n\n{MESSAGE_INTRO}\n\n{words}");
+        assert_eq!(
+            world.prompts()[1],
+            format!("{LIMIT_RESET_PROMPT}{}", told("Use A"))
+        );
+        world.driver.talk(1, "And B").await.unwrap();
+        world.until_last_step(1, StepOutcome::Killed).await;
+        world.driver.hand_back(1).await.unwrap();
+        eventually("the next session", || world.prompts().len() == 3).await;
+        assert_eq!(
+            world.prompts()[2],
+            format!("{STOPPED_PROMPT}{}", told("And B"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_kept_when_only_half_of_its_hand_back_worked() {
+        let world = asked("reply-half").await;
+        // The label is off, the owner's assignment stays: whether it does or not is unknown.
+        world.github.fail_hand_backs(Some("502"));
+        assert!(world.driver.reply(1, "Blue").await.is_err());
+        let kept = Store::open_shared_memory("reply-half")
+            .unwrap()
+            .take_messages(1, 1)
+            .unwrap();
+        assert_eq!(kept, ["Blue"]);
+    }
+
+    #[tokio::test]
+    async fn nobody_talks_in_a_worktree_that_is_gone_or_to_an_interrupted_issue() {
+        let world = asked("talk-gone").await;
+        world.runner.lose_worktrees();
+        let gone = world.driver.talk(1, "hi").await.unwrap_err().to_string();
+        assert!(gone.contains("the worktree is gone"), "{gone}");
+        assert!(world.driver.state().talks.is_empty());
+        let mut log = Store::open_shared_memory("talk-gone").unwrap();
+        assert_eq!(log.last_steps().unwrap()[&1].talked_to, None);
+        log.set_running(1, "M1").unwrap();
+        let on = world.driver.talk(1, "hi").await.unwrap_err().to_string();
+        assert!(on.contains("goes on by itself"), "{on}");
+        assert!(world.driver.reads.busy().is_empty());
+    }
+
+    #[test]
+    fn a_note_of_a_decision_is_no_question() {
+        let by_owner = |body: &str| CommentText {
+            author: Some("owner".to_owned()),
+            body: format!("{body}\n\n{}", plugin::MARK),
+        };
+        let mut comments = vec![
+            by_owner("Red or blue?"),
+            by_owner(&format!("{DECIDED} red")),
+        ];
+        let asked = question_of(&comments, "owner", 2);
+        assert_eq!(asked.as_deref(), Some("Red or blue?"));
+        comments.remove(0);
+        assert_eq!(question_of(&comments, "owner", 1), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_answer_and_leaves_the_rest() {
+        for (log, all) in [("talk-stop", false), ("talk-stop-all", true)] {
+            let world = asked_then(log, |_| vec![until_killed("s-ask")]).await;
+            world.driver.talk(1, "hi").await.unwrap();
+            wait_until(&world.driver, |state| !state.talks.is_empty()).await;
+            eventually("the session", || world.prompts().len() == 2).await;
+            let issue = (!all).then_some(1);
+            world.driver.send(Command::Stop { issue }).await.unwrap();
+            wait_until(&world.driver, |state| state.talks.is_empty()).await;
+            assert_eq!(world.reasons(), [STOPPED_WITH_QUESTION]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issue_waits_while_its_session_is_open_in_a_terminal() {
+        let world = asked_then("talk-terminal", |_| vec![until_killed("s-ask")]).await;
+        world.driver.open_terminal(1).await.unwrap();
+        eventually("the window", || !world.runner.terminals().is_empty()).await;
+        let opened = world.runner.terminals().remove(0);
+        assert_eq!(opened.0, "s-ask");
+        assert_eq!(opened.1, Path::new("C:/w/issue-1-issue-1"));
+        assert!(world.driver.state().talks[0].terminal);
+        let stop = Command::Stop { issue: Some(1) };
+        for refused in [
+            world.driver.hand_back(1).await,
+            world.driver.talk(1, "hi").await,
+            world.driver.open_terminal(1).await,
+            world.driver.send(stop).await,
+        ] {
+            let reason = refused.unwrap_err().to_string();
+            assert!(reason.contains("close that window"), "{reason}");
+        }
+        world.runner.close_terminal();
+        wait_until(&world.driver, |state| state.talks.is_empty()).await;
+        world.driver.hand_back(1).await.unwrap();
+        eventually("the session", || world.prompts().len() == 2).await;
+        assert_eq!(world.prompts()[1], TALKED_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn an_issue_no_session_worked_on_has_nothing_to_talk_to() {
+        let world = World::new(
+            "talk-none",
+            vec![issue(1, "owner")],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w"),
+        )
+        .await;
+        assert!(world.driver.talk(1, "hi").await.is_err());
+        assert!(world.driver.state().talks.is_empty());
+        assert!(world.driver.reads.busy().is_empty(), "it can still start");
+    }
+
+    #[test]
+    fn a_talk_that_does_not_end_by_itself_says_why() {
+        let done = End::Completed {
+            result: String::new(),
+        };
+        assert_eq!(talk_note(&done, 0), None);
+        let failed = |error: &str| End::Failed {
+            exit_code: Some(1),
+            error: error.to_owned(),
+        };
+        for (end, says) in [
+            (End::Killed, "stopped by you"),
+            (End::TimedOut, "timeout"),
+            (
+                End::UsageLimit {
+                    resets_at: Some(700),
+                },
+                "in 11 min",
+            ),
+            (End::UsageLimit { resets_at: None }, "later"),
+            (failed("boom"), "boom"),
+            (failed(NO_CONVERSATION), "Continue starts a new one"),
+        ] {
+            let note = talk_note(&end, 100).unwrap();
+            assert!(note.contains(says), "{note}");
+        }
     }
 
     #[tokio::test]
@@ -7215,6 +7933,14 @@ mod tests {
 
     /// The driver after the session of #1 asked something.
     async fn asked(log: &str) -> World {
+        asked_then(log, |github| {
+            vec![opens_pr(github, 1, CiStatus::Success), review_ok()]
+        })
+        .await
+    }
+
+    /// The same with what the sessions after that do.
+    async fn asked_then(log: &str, then: impl FnOnce(&Arc<FakeGithub>) -> Vec<Script>) -> World {
         let world = World::launched(log, vec![issue(1, "owner")], |github| {
             let asked = Arc::clone(github);
             let ask = move || {
@@ -7224,11 +7950,9 @@ mod tests {
                 });
                 asked.add_comment(1, "owner", "Which one?");
             };
-            vec![
-                Script::Then(completed("s-ask"), Box::new(ask)),
-                opens_pr(github, 1, CiStatus::Success),
-                review_ok(),
-            ]
+            let mut script = vec![Script::Then(completed("s-ask"), Box::new(ask))];
+            script.extend(then(github));
+            script
         })
         .await;
         world.until_last_step(1, StepOutcome::Stopped).await;
@@ -7244,30 +7968,17 @@ mod tests {
             assert!(polled.await.is_pending());
         }
         world.until_last_step(1, StepOutcome::Done).await;
-        assert_eq!(world.github.comments(), [(1, "This one".to_owned())]);
         assert!(world.prompts()[1].ends_with("This one"));
     }
 
     #[tokio::test]
-    async fn the_same_reply_twice_at_once_is_posted_once() {
+    async fn the_same_reply_twice_at_once_counts_once() {
         let world = asked("reply-twice").await;
         let (first, second) =
             tokio::join!(world.driver.reply(1, "This"), world.driver.reply(1, "This"));
         assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
         world.until_last_step(1, StepOutcome::Done).await;
-        assert_eq!(world.github.comments().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_reply_that_reached_github_before_a_crash_is_not_posted_again() {
-        let world = asked("reply-again").await;
-        let mut store = Store::open_shared_memory("reply-again").unwrap();
-        store.add_message(1, "This one").unwrap();
-        world.github.add_comment(1, "owner", "This one\n");
-        world.driver.reply(1, "This one").await.unwrap();
-        world.until_last_step(1, StepOutcome::Done).await;
-        assert!(world.github.comments().is_empty());
-        assert!(world.prompts()[1].ends_with("This one"));
+        assert_eq!(world.runner.calls()[1].says, ["This"]);
     }
 
     #[test]
@@ -7278,6 +7989,7 @@ mod tests {
             milestone: None,
             auto_merge: false,
             merging: false,
+            talking: false,
         };
         let held = reads.hold_back(1).unwrap();
         assert!(reads.hold_back(1).is_none(), "once at a time");
@@ -7285,6 +7997,11 @@ mod tests {
         assert!(reads.take(busy(2)));
         assert!(reads.hold_back(2).is_none(), "it runs");
         drop(held);
+        let talk = reads.talk(1).unwrap();
+        assert!(reads.talk(1).is_none() && !reads.take(busy(1)));
+        assert!(reads.hold_back(1).is_none(), "the owner talks to it");
+        assert_eq!(reads.busy().len(), 2, "nothing merges or removes it");
+        drop(talk);
         assert!(reads.take(busy(1)));
     }
 

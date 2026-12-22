@@ -66,6 +66,8 @@ pub struct Busy {
     pub auto_merge: bool,
     /// Only its merge is left.
     pub merging: bool,
+    /// Only the owner's talk with its session keeps the driver off it.
+    pub talking: bool,
 }
 
 /// What the driver does next.
@@ -183,10 +185,12 @@ fn waiting_prs(
     log: &LastSteps,
     busy: &[Busy],
 ) -> u32 {
+    // Its PR still waits while the owner asks about it.
+    let busy: Vec<Busy> = busy.iter().filter(|on| !on.talking).cloned().collect();
     let waiting: BTreeSet<u64> = issues
         .iter()
         .filter(|issue| in_milestone(issue, milestone))
-        .filter(|issue| !is_busy(issues, busy, issue) && back_at(issue, owner, log).is_none())
+        .filter(|issue| !is_busy(issues, &busy, issue) && back_at(issue, owner, log).is_none())
         .flat_map(|issue| &issue.pull_requests)
         .filter(|pr| pr.state == PrState::Open && !pr.draft)
         .map(|pr| pr.number)
@@ -293,8 +297,12 @@ fn not_through(
     })
 }
 
+/// Why a PR that would merge on its own waits after a talk.
+const TALKED: &str = "you talked to its session: send it back for a review, or merge it yourself";
+
 /// [`merge_gate`] for a PR outside its issue's own run, which also holds back an unfinished
-/// one and one whose conflicts a session could not resolve.
+/// one, one whose conflicts a session could not resolve, and one whose session the owner talked
+/// to: it may have changed the PR since the review.
 pub fn merge_decision(
     issue: &Issue,
     pr: &PullRequest,
@@ -311,7 +319,9 @@ pub fn merge_decision(
     if decision == MergeDecision::Conflict && tried {
         return MergeDecision::Wait(CONFLICTS.to_owned());
     }
-    match not_through(issue, pr, issues, log) {
+    let talked = last.is_some_and(|last| last.talked_to.is_some());
+    let reason = not_through(issue, pr, issues, log).or(talked.then_some(TALKED));
+    match reason {
         Some(reason) if !matches!(decision, MergeDecision::Wait(_)) => {
             MergeDecision::Wait(reason.to_owned())
         }
@@ -625,6 +635,7 @@ pub fn groups(
 /// What happens to an issue without a PR that ran before, now that it is ready again.
 fn back_note(last: &StepRecord) -> String {
     match last.outcome {
+        _ if last.talked_to.is_some() => "handed back: its session goes on",
         Some(Outcome::Stopped) => "answered: its session goes on",
         Some(Outcome::Killed) | None => "handed back: goes on where it stopped",
         Some(Outcome::Failed | Outcome::Done) => "handed back: starts again",
@@ -818,6 +829,7 @@ mod tests {
                     started_at: 0,
                     ended_at: None,
                     outcome,
+                    talked_to: None,
                 };
                 (issue, record)
             })
@@ -1105,6 +1117,7 @@ mod tests {
             milestone: Some(milestone.to_owned()),
             auto_merge: false,
             merging: false,
+            talking: false,
         }
     }
 
@@ -1171,6 +1184,13 @@ mod tests {
             ..on(2, "M1")
         };
         assert_eq!(started(&with(merges).choice), Some(3));
+        // The PR still waits while the owner asks its session something.
+        let talks = Busy {
+            talking: true,
+            ..on(1, "M1")
+        };
+        let next = next_of(&["M1"], &issues, 1, &none, &[talks]);
+        assert_eq!((next.choice, next.holds.len()), (Choice::Idle, 1));
         assert_eq!(started(&with(on(2, "M2")).choice), Some(3));
     }
 
@@ -1419,6 +1439,16 @@ mod tests {
             merge_decision(&approved, pr, &[], OWNER, &[], &none),
             MergeDecision::Merge
         );
+        // What the owner told its session may have changed it. It still waits for them.
+        let mut talked = log(&[(1, Step::Ci, Some(Outcome::Done))]);
+        talked.get_mut(&1).unwrap().talked_to = Some("s".to_owned());
+        assert_eq!(
+            merge_decision(&approved, pr, &[], OWNER, &[], &talked),
+            MergeDecision::Wait(TALKED.to_owned())
+        );
+        let issues = [approved.clone()];
+        let shown = super::groups(&issues, "M1", OWNER, &[], &talked, &[]);
+        assert_eq!(shown.waiting_for_merge[0].note.as_deref(), Some(TALKED));
     }
 
     // Groups.

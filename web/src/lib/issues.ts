@@ -196,12 +196,6 @@ export function openBlockers(dash: DashboardState, number: number): string | nul
   return (!blocked?.pr && blocked?.note?.match(/^blocked by (#\d+(?:, #\d+)*)/)?.[1]) || null;
 }
 
-/** The PR of the issue that waits for the driver or the owner: a comment for it goes there. */
-export function openPr(dash: DashboardState, number: number): PrLink | null {
-  const groups = dash.milestones.flatMap((m) => [m.ready_next, m.waiting_for_merge, m.blocked, m.not_queued]);
-  return groups.flat().find((issue) => issue.number === number)?.pr ?? null;
-}
-
 /** The PRs that wait for the owner's review, without those that have a card of their own. */
 export function reviews(dash: DashboardState): { issue: IssueRef; pr: PrLink }[] {
   const refused = dash.needs_you.filter((item) => item.kind === 'merge_refused').map((item) => item.issue.number);

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import Chat from './Chat.svelte';
   import Composer from './Composer.svelte';
   import { ago, clockTime, duration, sentence, stepName } from './format';
   import { askOf, holdText, isBack, needsName, rowsOf, startsWhen, statusName, type Row } from './issues';
@@ -35,6 +36,7 @@
     if (running) {
       return `${statusName.running}: ${stepName[running.step]} for ${duration(live.now - running.step_started_at)}`;
     }
+    if (talk) return talk.terminal ? 'Open in a terminal on the PC' : 'Its session is answering you';
     if (!listed && issue && live.isElsewhere(issue)) {
       if (live.isQueued(issue.milestone)) return `No longer in ${issue.milestone}`;
       return issue.milestone ? `${issue.milestone} is not in the list of milestones` : 'Its milestone is not in the list';
@@ -49,13 +51,14 @@
   /** A PR that afterhours had no part in waits for the owner, too, but has no session to write to. */
   const ask = $derived.by(() => {
     const kind = askOf(dash, number);
-    return kind === 'review' && !live.canHandBack(number) ? null : kind;
+    return kind === 'review' && !live.takesBack(number) ? null : kind;
   });
   const question = $derived(needs.find((item) => item.kind === 'question')?.question ?? null);
 
   /** When an issue that is in line starts. */
   const starts = $derived.by(() => {
     if (listed?.row.status !== 'next') return null;
+    if (talk) return `#${number} goes on once ${talk.terminal ? 'you close its terminal' : 'its session has answered you'}.`;
     const { place } = listed.row;
     const back = isBack(listed.row.issue);
     if (listed.hold && !back) return listed.hold;
@@ -65,14 +68,18 @@
     return `#${number} is the next one of its milestone. It starts ${startsWhen(dash, back)}.`;
   });
 
-  let write = $state<HTMLElement>();
+  const talk = $derived(live.talkOf(number));
+  const closed = $derived(listed?.row.status === 'done');
+
+  let session = $state<HTMLElement>();
+  let goOn = $state<HTMLElement>();
+  let transcript = $state<Transcript>();
   function toBox() {
-    write?.scrollIntoView({ block: 'center' });
-    write?.querySelector('textarea')?.focus({ preventScroll: true });
-  }
-  async function sent() {
-    await tick();
-    write?.focus({ preventScroll: true });
+    picked = null;
+    const card = goOn ?? session;
+    const box = card?.querySelector('textarea');
+    (box ?? card)?.scrollIntoView({ block: 'center' });
+    box?.focus({ preventScroll: true });
   }
 
   let steps = $state.raw<StepEntry[] | null>(null);
@@ -110,11 +117,40 @@
   let picked = $state<string | null>(null);
   $effect(() => {
     void number;
-    return () => (picked = null);
+    return () => (picked = talked = null);
+  });
+  /** What the owner last talked to stays on the page after the answer. */
+  let talked = $state<string | null>(null);
+  $effect(() => {
+    if (running) talked = null;
+    else if (talk) talked = talk.transcript;
   });
   const shown = $derived(
-    picked ?? running?.transcript ?? steps?.find((step) => step.transcript)?.transcript ?? null,
+    picked ??
+      talk?.transcript ??
+      running?.transcript ??
+      talked ??
+      steps?.find((step) => step.transcript)?.transcript ??
+      null,
   );
+  const shownStep = $derived(steps?.find((step) => transcriptOf(step) === shown) ?? null);
+  /** A session, and not only the worktree's setup, worked on the issue. */
+  const hasSession = $derived(
+    steps?.some((step) => step.transcript !== null && !step.transcript.endsWith('/setup.log')) ?? false,
+  );
+  // The window opens on the PC: from the phone the owner would not see it.
+  const atPc = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
+  function sent() {
+    picked = null;
+    transcript?.refresh();
+  }
+
+  async function pick(transcript: string | null) {
+    picked = transcript;
+    await tick();
+    session?.scrollIntoView({ block: 'nearest' });
+  }
 
   const isNow = (step: StepEntry) =>
     step === steps?.[0] && step.ended_at === null && step.step === running?.step;
@@ -140,7 +176,7 @@
     }
   }
 
-  /** The issue can go on, but there is nothing to tell its session. */
+  /** The issue can go on, but it does not wait for an answer. */
   const canHandBack = $derived(ask === null && listed?.row.status !== 'next' && live.canHandBack(number));
 </script>
 
@@ -161,7 +197,7 @@
       <p class="needs small">
         {#if item.kind === 'question' || item.kind === 'stopped'}{needsName[item.kind]}.{:else}{sentence(item.reason)}{/if}
         {#if ask === item.kind}
-          <button class="link" onclick={toBox}>{ask === 'question' ? 'Read and answer it' : 'Go on with it'}</button>
+          <button class="link" onclick={toBox}>{ask === 'question' ? 'Read and answer it' : hasSession ? 'Talk to its session' : 'Go on with it'}</button>
         {/if}
       </p>
     {/each}
@@ -169,13 +205,12 @@
       {#if canHandBack}
         <button
           class="primary"
-          onclick={() => live.reply(number, '')}
+          onclick={() => live.reply(number, '', false)}
           disabled={live.isSending(number)}
         >
           Hand back
         </button>
       {/if}
-      {#if ask === 'review'}<button onclick={toBox}>Send back</button>{/if}
       {#if issue?.pr}
         <a class="button" href={issue.pr.url} target="_blank" rel="noreferrer">
           PR #{issue.pr.number}<Icon name="away" />
@@ -186,11 +221,74 @@
           Issue on GitHub<Icon name="away" />
         </a>
       {/if}
+      {#if atPc && hasSession && !running && !talk && !closed}
+        <button onclick={() => live.openTerminal(number)} disabled={live.isSending(number)}>Open in terminal</button>
+      {/if}
       {#if running}
         <button class="danger" onclick={() => live.askStop(number)} disabled={live.busy['/api/stop']}>Stop</button>
       {/if}
     </div>
   </header>
+
+  {#if ask === 'question' && !running && issue}
+    <section class="card box">
+      <h2>The session asks</h2>
+      <div class="asked">
+        {#if question !== null}
+          <Question issue={number} text={question} />
+        {:else}
+          <p class="small muted">
+            afterhours could not read the question. It is at the end of the session below and
+            <a href={issue.url} target="_blank" rel="noreferrer">on the issue</a>.
+          </p>
+        {/if}
+      </div>
+    </section>
+  {:else if starts}
+    <p class="card box small" role="status">{starts}</p>
+  {/if}
+
+  {#if issue && ask && steps !== null && !hasSession}
+    <section class="card box" bind:this={goOn} aria-labelledby="go-on">
+      <h2 id="go-on">Go on with it</h2>
+      <p class="small muted about">No session has worked on it yet.</p>
+      {#key number}<Composer {issue} {ask} {question} />{/key}
+    </section>
+  {/if}
+
+  {#if shown}
+    <section class="card session" bind:this={session} aria-label="Session">
+      <div class="title">
+        <h2>
+          {#if shown.endsWith('/setup.log')}
+            Worktree setup
+          {:else if shownStep}
+            {stepName[shownStep.step]} session{#if shownStep.attempt > 1}&nbsp;<span class="muted">{shownStep.attempt}</span>{/if}
+          {:else}
+            Session
+          {/if}
+        </h2>
+        {#if picked}<button class="link small" onclick={() => pick(null)}>Back to the newest</button>{/if}
+      </div>
+      {#key shown}
+        <Transcript
+          bind:this={transcript}
+          path={shown}
+          live={running?.transcript === shown || (talk !== null && talk.transcript === shown)}
+          doing={talk?.terminal
+            ? 'Open in a terminal on the PC'
+            : talk
+              ? 'Answering…'
+              : running?.waiting_for_limit_until
+                ? 'Waiting for the usage limit to reset'
+                : 'Working…'}
+        />
+      {/key}
+      {#if !closed && (hasSession || running)}
+        {#key number}<Chat {number} {issue} {running} {ask} {question} onsent={sent} />{/key}
+      {/if}
+    </section>
+  {/if}
 
   <section class="card">
     <h2>Steps</h2>
@@ -211,7 +309,7 @@
               aria-pressed={transcript !== null && shown === transcript}
               disabled={transcript === null}
               title={transcript === null ? 'No session ran in this step' : undefined}
-              onclick={() => (picked = isNow(step) ? null : transcript)}
+              onclick={() => pick(isNow(step) ? null : transcript)}
             >
               <span class="name">
                 {stepName[step.step]}{#if step.attempt > 1}&nbsp;<span class="muted">{step.attempt}</span>{/if}
@@ -232,41 +330,6 @@
           </li>
         {/each}
       </ul>
-    {/if}
-    {#if shown}
-      {#key shown}
-        <Transcript
-          path={shown}
-          live={running?.transcript === shown}
-          waiting={running !== null && running.waiting_for_limit_until !== null}
-        />
-      {/key}
-    {/if}
-  </section>
-
-  <section class="write" bind:this={write} tabindex="-1" aria-label="Write to the session">
-    {#if running}
-      <div class="card line">
-        <p class="small">To write to this session, stop it first: it goes on with your message.</p>
-        <button class="danger" onclick={() => live.askStop(number)} disabled={live.busy['/api/stop']}>Stop #{number}</button>
-      </div>
-    {:else if ask && issue}
-      <div class="card box">
-        {#if ask === 'question'}
-          <h2>The session asks</h2>
-          {#if question !== null}
-            <div class="asked"><Question issue={number} text={question} /></div>
-          {:else}
-            <p class="small muted asked">
-              afterhours could not read the question. It is at the end of the session above and
-              <a href={issue.url} target="_blank" rel="noreferrer">on the issue</a>.
-            </p>
-          {/if}
-        {/if}
-        {#key `${number}:${ask}`}<Composer {issue} {ask} {question} onsent={sent} />{/key}
-      </div>
-    {:else if starts}
-      <p class="card box small" role="status">{starts}</p>
     {/if}
   </section>
 </div>
@@ -309,22 +372,17 @@
     font-weight: 650;
     padding: 12px 16px 8px;
   }
-  .write {
+  section {
     margin-top: 12px;
   }
-  .write:focus {
-    outline: none;
+  .session {
+    overflow: hidden;
   }
-  .line {
+  .title {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px 16px;
-    padding: 10px 16px;
-  }
-  .line p {
-    flex: 1 1 260px;
+    padding-right: 16px;
   }
   .box {
     padding: 14px 16px;
@@ -333,7 +391,10 @@
     padding: 0;
   }
   .asked {
-    margin: 8px 0 14px;
+    margin-top: 8px;
+  }
+  .about {
+    margin: 4px 0 12px;
   }
   .empty {
     padding: 0 16px 14px;

@@ -151,7 +151,7 @@
               </button>
             {/if}
             <a class="button" href="#/issue/{number}">
-              {item.kind === 'question' ? 'Follow the session' : 'See what it did'}
+              {item.kind === 'question' ? 'Talk to the session' : 'Open the session'}
             </a>
             {@render onGithub(item)}
           </Composer>

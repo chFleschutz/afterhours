@@ -3,6 +3,7 @@ import type { MilestoneState } from "./MilestoneState";
 import type { NeedsYouItem } from "./NeedsYouItem";
 import type { RunState } from "./RunState";
 import type { RunningIssue } from "./RunningIssue";
+import type { Talk } from "./Talk";
 
 /**
  * Everything the dashboard shows.
@@ -19,4 +20,8 @@ milestones: Array<MilestoneState>, needs_you: Array<NeedsYouItem>,
 /**
  * The issues that run now, the one that started first on top.
  */
-running: Array<RunningIssue>, };
+running: Array<RunningIssue>, 
+/**
+ * The sessions the owner talks to outside a run of their issue.
+ */
+talks: Array<Talk>, };

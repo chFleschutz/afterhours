@@ -14,13 +14,30 @@ export class Feed {
 
   #next = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #reading = false;
+  #again = false;
   #closed = false;
 
   constructor(
     readonly path: string,
-    private readonly live: boolean,
+    private live: boolean,
+    private readonly pollMs = POLL_MS,
   ) {
     this.#read();
+  }
+
+  /** Whether the session runs. What it wrote last is still read when it ends. */
+  follow(live: boolean) {
+    if (live === this.live) return;
+    this.live = live;
+    this.#read();
+  }
+
+  /** Reads now, and once more for what is written in a moment. */
+  refresh() {
+    this.#read().then(() => {
+      if (!this.#closed && !this.live) this.#timer = setTimeout(() => this.#read(), 1_000);
+    });
   }
 
   close() {
@@ -29,6 +46,12 @@ export class Feed {
   }
 
   async #read() {
+    clearTimeout(this.#timer);
+    if (this.#reading) {
+      this.#again = true;
+      return;
+    }
+    this.#reading = true;
     try {
       const response = await fetch(`${this.path}/entries?after=${this.#next}`);
       if (this.#closed) return;
@@ -52,8 +75,15 @@ export class Feed {
     } catch {
       if (this.#closed) return;
       this.error = 'Cannot reach the daemon.';
+    } finally {
+      this.#reading = false;
     }
     this.loaded = true;
-    if (this.live) this.#timer = setTimeout(() => this.#read(), POLL_MS);
+    if (this.#again) {
+      this.#again = false;
+      this.#read();
+    } else if (this.live) {
+      this.#timer = setTimeout(() => this.#read(), this.pollMs);
+    }
   }
 }

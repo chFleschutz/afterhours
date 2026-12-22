@@ -1,25 +1,45 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { Feed } from './feed.svelte';
+  import Markdown from './Markdown.svelte';
+  import type { TranscriptEntry } from './types/TranscriptEntry';
 
-  let { path, live, waiting = false }: { path: string; live: boolean; waiting?: boolean } = $props();
+  let { path, live, doing = 'Working…' }: { path: string; live: boolean; doing?: string } = $props();
 
   // Only a change of the value opens the transcript again, not every new state of the page.
   const source = $derived(path);
   const follow = $derived(live);
   let feed = $state.raw<Feed | null>(null);
   $effect(() => {
-    const opened = new Feed(source, follow);
+    // The owner watches this one: it follows closer than the cards do.
+    const opened = new Feed(source, untrack(() => follow), 1_000);
     feed = opened;
     return () => opened.close();
   });
+  $effect(() => feed?.follow(follow));
+
+  /** Something was just written. */
+  export function refresh() {
+    feed?.refresh();
+  }
 
   let tools = $state(true);
   const shown = $derived(
-    (feed?.entries ?? []).filter(
-      (entry) => tools || !['tool', 'output', 'error'].includes(entry.kind),
-    ),
+    talk(feed?.entries ?? []).filter((entry) => tools || !['tool', 'output', 'error'].includes(entry.kind)),
   );
+
+  /** Without what a conversation says twice: the last words of a turn, and where each one begins and ends. */
+  function talk(entries: TranscriptEntry[]): TranscriptEntry[] {
+    const talked = entries.some((entry) => entry.kind === 'owner');
+    return entries.filter((entry, index) => {
+      if (entry.kind === 'say') {
+        const end = entries.slice(index + 1, index + 3).find((next) => next.kind === 'result');
+        return end?.text !== entry.text;
+      }
+      if (entry.kind !== 'session' || !talked) return true;
+      return !entry.text.startsWith('session finished') && (index === 0 || !entry.text.startsWith('session started'));
+    });
+  }
 
   let box = $state<HTMLElement>();
   /** Whether the newest line is in view; then the view follows. */
@@ -50,13 +70,17 @@
   <div class="log" class:live bind:this={box} onscroll={scrolled} tabindex="0" role="log" aria-label="Session" aria-live="off">
     {#if feed?.truncated}<p class="session">Older entries are in the raw transcript</p>{/if}
     {#each shown as entry, index (index)}
-      <div class={entry.kind} class:nested={entry.nested}>{entry.text}</div>
+      {#if entry.kind === 'say' || entry.kind === 'result'}
+        <div class="{entry.kind} text" class:nested={entry.nested}><Markdown text={entry.text} /></div>
+      {:else}
+        <div class={entry.kind} class:nested={entry.nested}>{#if entry.kind === 'owner'}<span class="sr-only">You: </span>{/if}{entry.text}</div>
+      {/if}
     {:else}
       <p class="muted">
         {feed?.error ?? (feed?.loaded ? (live ? 'The session has not said anything yet.' : 'Nothing to show.') : 'Loading…')}
       </p>
     {/each}
-    {#if live && shown.length > 0}<p class="working muted">{waiting ? 'Waiting for the usage limit to reset' : 'Working…'}</p>{/if}
+    {#if live && shown.length > 0}<p class="working muted">{doing}</p>{/if}
   </div>
   {#if !following && shown.length > 0}
     <button class="latest" onclick={toEnd}>{live ? 'Follow' : 'To the end'}</button>
@@ -88,7 +112,6 @@
     overscroll-behavior: contain;
     padding: 12px 16px;
     border-top: 1px solid var(--border);
-    border-radius: 0 0 var(--radius) var(--radius);
     background: var(--inset);
     font-size: 0.875rem;
   }
@@ -99,6 +122,17 @@
   .log > * {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .log > .text {
+    white-space: normal;
+  }
+  .owner {
+    width: fit-content;
+    max-width: min(85%, 78ch);
+    margin: 14px 0 14px auto;
+    padding: 8px 12px;
+    border-radius: 12px 12px 3px 12px;
+    background: var(--accent-soft);
   }
   .say {
     margin: 10px 0;

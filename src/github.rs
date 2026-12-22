@@ -175,9 +175,6 @@ pub trait Github: Send + Sync + 'static {
     fn add_label(&self, issue: u64, label: &str)
     -> impl Future<Output = anyhow::Result<()>> + Send;
 
-    /// Comments on an issue or a PR as the owner.
-    fn comment(&self, number: u64, text: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
-
     /// The newest comments on an issue or a PR, oldest first.
     fn recent_comments(
         &self,
@@ -534,14 +531,6 @@ impl Github for GraphqlGithub {
         self.send(Method::POST, &url, &json!({ "labels": [label] }))
             .await
             .with_context(|| format!("cannot add the label {label:?} to #{issue}"))?;
-        Ok(())
-    }
-
-    async fn comment(&self, number: u64, text: &str) -> anyhow::Result<()> {
-        let url = self.issue_url(number, "comments");
-        self.send(Method::POST, &url, &json!({ "body": text }))
-            .await
-            .with_context(|| format!("cannot comment on #{number}"))?;
         Ok(())
     }
 
@@ -1160,11 +1149,9 @@ pub mod fake {
         reads: Mutex<u32>,
         /// Issues the driver assigned, in order.
         assigned: Mutex<Vec<u64>>,
-        /// `(issue or PR, text)` of each comment, in order.
-        comments: Mutex<Vec<(u64, String)>>,
         /// Comments that were there or that sessions wrote, by issue or PR.
         others: Mutex<Vec<(u64, CommentText)>>,
-        comment_error: Mutex<Option<String>>,
+        unassign_error: Mutex<Option<String>>,
     }
 
     /// A PR write the driver made.
@@ -1215,11 +1202,6 @@ pub mod fake {
             self.assigned.lock().unwrap().clone()
         }
 
-        /// The comments written, in order.
-        pub fn comments(&self) -> Vec<(u64, String)> {
-            self.comments.lock().unwrap().clone()
-        }
-
         /// Puts a comment by `author` on an issue or a PR.
         pub fn add_comment(&self, number: u64, author: &str, body: &str) {
             let comment = CommentText {
@@ -1229,9 +1211,9 @@ pub mod fake {
             self.others.lock().unwrap().push((number, comment));
         }
 
-        /// Makes every comment fail with `error`, or work again.
-        pub fn fail_comments(&self, error: Option<&str>) {
-            *self.comment_error.lock().unwrap() = error.map(str::to_owned);
+        /// Makes every hand-back fail with `error`, or work again.
+        pub fn fail_hand_backs(&self, error: Option<&str>) {
+            *self.unassign_error.lock().unwrap() = error.map(str::to_owned);
         }
 
         /// The labels the driver added, in order.
@@ -1351,6 +1333,9 @@ pub mod fake {
         }
 
         async fn unassign(&self, issue: u64, login: &str) -> anyhow::Result<()> {
+            if let Some(error) = self.unassign_error.lock().unwrap().clone() {
+                bail!("{error}");
+            }
             self.edit(issue, |issue| issue.assignees.retain(|a| a != login));
             Ok(())
         }
@@ -1372,17 +1357,6 @@ pub mod fake {
                     issue.labels.push(label.to_owned());
                 }
             });
-            Ok(())
-        }
-
-        async fn comment(&self, number: u64, text: &str) -> anyhow::Result<()> {
-            if let Some(error) = self.comment_error.lock().unwrap().clone() {
-                bail!("{error}");
-            }
-            self.comments
-                .lock()
-                .unwrap()
-                .push((number, text.to_owned()));
             Ok(())
         }
 
