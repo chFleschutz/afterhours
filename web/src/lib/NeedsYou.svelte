@@ -26,7 +26,11 @@
       case 'comment':
         return `There is a ${item.reason}. Only what you write counts for the sessions.`;
       case 'worktree_kept':
-        return `${sentence(item.reason)} Save what you need from it. This goes away once the worktree is clean or gone.`;
+        return `${sentence(item.reason)} Save what you need from it.${
+          live.isElsewhere(item.issue.number)
+            ? ''
+            : ' This goes away once the worktree is clean or gone.'
+        }`;
       default:
         return sentence(item.reason);
     }
@@ -85,7 +89,7 @@
             Open PR #{item.issue.pr.number}
           </a>
         {/if}
-        {#if !['comment', 'question', 'worktree_kept'].includes(item.kind)}
+        {#if !['comment', 'question', 'worktree_kept'].includes(item.kind) || (item.kind === 'worktree_kept' && live.isElsewhere(number))}
           <button class="quiet" onclick={() => live.dismiss(number, item.kind)}>Dismiss</button>
         {/if}
       </div>

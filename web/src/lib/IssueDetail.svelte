@@ -44,7 +44,8 @@
     // Every new state may have ended a step or started one.
     void dash;
     let stale = false;
-    (async () => {
+    let again: ReturnType<typeof setTimeout> | undefined;
+    const load = async () => {
       try {
         const response = await fetch(`/api/steps?issue=${number}&limit=200`);
         if (!response.ok) throw new Error(await response.text());
@@ -52,12 +53,20 @@
         if (!stale) {
           steps = list;
           stepsError = null;
+          // The daemon shows an issue as running a moment before its step is in the run log.
+          if (running && (list.length === 0 || list[0].ended_at !== null)) {
+            again = setTimeout(load, 2000);
+          }
         }
       } catch {
         if (!stale) stepsError = 'Cannot read the steps from the daemon.';
       }
-    })();
-    return () => (stale = true);
+    };
+    load();
+    return () => {
+      stale = true;
+      clearTimeout(again);
+    };
   });
 
   /** The session shown: the one picked, else the running one, else the newest. */
@@ -70,6 +79,13 @@
     picked ?? running?.transcript ?? steps?.find((step) => step.transcript)?.transcript ?? null,
   );
 
+  const isNow = (step: StepEntry) =>
+    step === steps?.[0] && step.ended_at === null && step.step === running?.step;
+
+  /** The running step's transcript is the one the daemon reports: the list may lag behind. */
+  const transcriptOf = (step: StepEntry) =>
+    isNow(step) ? (running?.transcript ?? step.transcript) : step.transcript;
+
   function outcome(step: StepEntry): { text: string; tone: string } {
     switch (step.outcome) {
       case 'done':
@@ -81,7 +97,7 @@
       case 'killed':
         return { text: 'Stopped', tone: 'warn' };
       default:
-        return running && step === steps?.[0]
+        return isNow(step)
           ? { text: 'Running', tone: 'now' }
           : { text: 'Interrupted', tone: 'warn' };
     }
@@ -144,17 +160,18 @@
     <ul>
       {#each steps as step (`${step.step}-${step.attempt}-${step.started_at}`)}
         {@const end = outcome(step)}
+        {@const transcript = transcriptOf(step)}
         <li>
           <button
             class="step"
-            aria-pressed={step.transcript !== null && shown === step.transcript}
-            disabled={step.transcript === null}
-            title={step.transcript === null ? 'No session ran in this step' : undefined}
-            onclick={() => (picked = step.transcript)}
+            aria-pressed={transcript !== null && shown === transcript}
+            disabled={transcript === null}
+            title={transcript === null ? 'No session ran in this step' : undefined}
+            onclick={() => (picked = isNow(step) ? null : transcript)}
           >
             <span class="name">
               {stepName[step.step]}{#if step.attempt > 1}&nbsp;<span class="muted">{step.attempt}</span>{/if}
-              {#if step.transcript?.endsWith('/setup.log')}<span class="muted">(setup)</span>{/if}
+              {#if transcript?.endsWith('/setup.log')}<span class="muted">(setup)</span>{/if}
             </span>
             <span class="outcome {end.tone}">{end.text}</span>
             <span class="time small muted">
