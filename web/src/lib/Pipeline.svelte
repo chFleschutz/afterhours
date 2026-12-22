@@ -16,18 +16,7 @@
 
   const active = $derived(dash.run_state === 'running' || dash.run_state === 'pausing');
   const done = $derived(dash.done.length);
-  const total = $derived.by(() => {
-    const numbers = [
-      ...dash.done,
-      ...dash.ready_next,
-      ...dash.waiting_for_merge,
-      ...dash.blocked,
-      ...dash.not_queued,
-      ...dash.needs_you.map((item) => item.issue),
-      ...(dash.running ? [dash.running.issue] : []),
-    ].map((issue) => issue.number);
-    return new Set(numbers).size;
-  });
+  const total = $derived(done + dash.open_issues.length);
 
   // The owner's pick, else the milestone it was on, else the first one with work.
   let picked = $state<string | null>(null);
@@ -40,6 +29,10 @@
   });
   const resuming = $derived(chosen !== '' && chosen === dash.milestone && dash.run_state !== 'idle');
   const starting = $derived(live.busy['/api/start'] ?? false);
+
+  async function start() {
+    if (await live.start(chosen)) picked = null;
+  }
 </script>
 
 <section class="card" aria-label="Pipeline">
@@ -95,7 +88,7 @@
           </select>
         </label>
       {/if}
-      <button class="primary" onclick={() => live.start(chosen)} disabled={starting || chosen === ''}>
+      <button class="primary" onclick={start} disabled={starting || chosen === ''}>
         {resuming ? 'Resume' : 'Start'}
       </button>
     {/if}

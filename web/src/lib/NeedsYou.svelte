@@ -25,39 +25,53 @@
         return 'Two issues in a row failed, so nothing new starts. Look at why, then resume.';
       case 'comment':
         return `There is a ${item.reason}. Only what you write counts for the sessions.`;
-      default: {
-        const reason = item.reason.charAt(0).toUpperCase() + item.reason.slice(1);
-        return /[.!?]$/.test(reason) ? reason : `${reason}.`;
-      }
+      case 'worktree_kept':
+        return `${sentence(item.reason)} Save what you need from it. This goes away once the worktree is clean or gone.`;
+      default:
+        return sentence(item.reason);
     }
   }
 
-  function handBack(item: NeedsYouItem) {
-    live.handBack(item.issue.number, `#${item.issue.number} is back in the queue.`);
+  function sentence(text: string): string {
+    const reason = text.charAt(0).toUpperCase() + text.slice(1);
+    return /[.!?]$/.test(reason) ? reason : `${reason}.`;
   }
+
+  /** The kinds the driver goes on with once the owner hands the issue back. */
+  const goesOn: NeedsYouKind[] = ['question', 'stopped', 'failed'];
 
   const canStart = $derived(live.dash?.run_state === 'paused' || live.dash?.run_state === 'stopped');
 </script>
 
 <ul>
-  {#each items as item (`${item.issue.number}:${item.kind}:${item.reason}`)}
+  {#each items as item, index (`${item.issue.number}:${item.kind}:${index}`)}
     {@const number = item.issue.number}
+    {@const back = live.canHandBack(number)}
     {@const busy = live.busy[`/api/issues/${number}/hand-back`]}
     <li class="card">
       <p class="kind small">{heading[item.kind]}</p>
       <h3>
         <a href="#/issue/{number}"><span class="muted">#{number}</span> {item.issue.title}</a>
       </h3>
-      <p class="reason small">{text(item)}</p>
+      <p class="reason small">
+        {text(item)}
+        {#if goesOn.includes(item.kind) && !back && live.isElsewhere(number)}
+          It belongs to another milestone: start that one to go on with it.
+        {/if}
+      </p>
       <div class="actions">
         {#if item.kind === 'question'}
           <a class="button primary" href={item.issue.url} target="_blank" rel="noreferrer">Read and answer</a>
-          <button onclick={() => handBack(item)} disabled={busy}>Hand back</button>
+          {#if back}<button onclick={() => live.handBack(number)} disabled={busy}>Hand back</button>{/if}
         {:else if item.kind === 'stopped'}
-          <button class="primary" onclick={() => handBack(item)} disabled={busy}>Continue</button>
+          {#if back}
+            <button class="primary" onclick={() => live.handBack(number)} disabled={busy}>Continue</button>
+          {/if}
           <a class="button" href="#/issue/{number}">See what it did</a>
         {:else if item.kind === 'failed'}
-          <button class="primary" onclick={() => handBack(item)} disabled={busy}>Try again</button>
+          {#if back}
+            <button class="primary" onclick={() => live.handBack(number)} disabled={busy}>Try again</button>
+          {/if}
           <a class="button" href="#/issue/{number}">See what it did</a>
         {:else if item.kind === 'paused'}
           {#if canStart && live.dash?.milestone}
@@ -71,7 +85,7 @@
             Open PR #{item.issue.pr.number}
           </a>
         {/if}
-        {#if item.kind !== 'comment' && item.kind !== 'question'}
+        {#if !['comment', 'question', 'worktree_kept'].includes(item.kind)}
           <button class="quiet" onclick={() => live.dismiss(number, item.kind)}>Dismiss</button>
         {/if}
       </div>

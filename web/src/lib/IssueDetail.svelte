@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ago, duration, stepName } from './format';
+  import { ago, clockTime, duration, stepName } from './format';
   import { live } from './live.svelte';
   import Transcript from './Transcript.svelte';
   import type { DashboardState } from './types/DashboardState';
@@ -28,6 +28,15 @@
     }
     return null;
   });
+
+  // An issue is in no group for a moment, from its end to the next read of GitHub.
+  let last = $state.raw<{ number: number; issue: IssueRef; synced: number | null } | null>(null);
+  $effect(() => {
+    if (found) last = { number, issue: found.issue, synced: dash.synced_at };
+  });
+  const known = $derived(last?.number === number ? last : null);
+  const issue = $derived(found?.issue ?? known?.issue);
+  const between = $derived(!found && known !== null && known.synced === dash.synced_at);
 
   let steps = $state.raw<StepEntry[] | null>(null);
   let stepsError = $state<string | null>(null);
@@ -78,38 +87,47 @@
     }
   }
 
-  const canHandBack = $derived(needs.some((item) => ['question', 'stopped', 'failed'].includes(item.kind)));
+  const queued = $derived(dash.ready_next.some((next) => next.number === number));
+  const canHandBack = $derived(live.canHandBack(number) && !queued);
 </script>
 
 <nav><a class="button quiet" href="#/">← Dashboard</a></nav>
 
 <header>
-  <h1><span class="muted">#{number}</span> {found?.issue.title ?? ''}</h1>
+  <h1 tabindex="-1"><span class="muted">#{number}</span> {issue?.title ?? ''}</h1>
   <p class="small muted">
     {#if found}
       {found.group}{#if found.issue.note}: {found.issue.note}{/if}
+    {:else if between || dash.synced_at === null}
+      Reading GitHub…
     {:else}
       Not in the launched milestone.
     {/if}
   </p>
-  {#each needs as item (`${item.kind}:${item.reason}`)}
+  {#if running && running.waiting_for_limit_until !== null}
+    <p class="needs small" role="status">
+      The Claude usage limit is reached. The session goes on at
+      {clockTime(running.waiting_for_limit_until, live.now)}.
+    </p>
+  {/if}
+  {#each needs as item, index (`${item.kind}:${index}`)}
     <p class="needs small">{item.reason}</p>
   {/each}
   <div class="actions">
     {#if canHandBack}
       <button
         class="primary"
-        onclick={() => live.handBack(number, `#${number} is back in the queue.`)}
+        onclick={() => live.handBack(number)}
         disabled={live.busy[`/api/issues/${number}/hand-back`]}
       >
         Hand back to afterhours
       </button>
     {/if}
-    {#if found?.issue.pr}
-      <a class="button" href={found.issue.pr.url} target="_blank" rel="noreferrer">PR #{found.issue.pr.number}</a>
+    {#if issue?.pr}
+      <a class="button" href={issue.pr.url} target="_blank" rel="noreferrer">PR #{issue.pr.number}</a>
     {/if}
-    {#if found}
-      <a class="button" href={found.issue.url} target="_blank" rel="noreferrer">Issue on GitHub</a>
+    {#if issue}
+      <a class="button" href={issue.url} target="_blank" rel="noreferrer">Issue on GitHub</a>
     {/if}
   </div>
 </header>
@@ -124,14 +142,6 @@
     <p class="empty small muted">afterhours has not worked on this issue yet.</p>
   {:else}
     <ul>
-      {#if running?.transcript?.endsWith('/setup.log')}
-        <li>
-          <button class="step" aria-pressed={shown === running.transcript} onclick={() => (picked = null)}>
-            <span class="name">Prepare the worktree</span>
-            <span class="outcome now">Running</span>
-          </button>
-        </li>
-      {/if}
       {#each steps as step (`${step.step}-${step.attempt}-${step.started_at}`)}
         {@const end = outcome(step)}
         <li>
@@ -144,6 +154,7 @@
           >
             <span class="name">
               {stepName[step.step]}{#if step.attempt > 1}&nbsp;<span class="muted">{step.attempt}</span>{/if}
+              {#if step.transcript?.endsWith('/setup.log')}<span class="muted">(setup)</span>{/if}
             </span>
             <span class="outcome {end.tone}">{end.text}</span>
             <span class="time small muted">
@@ -162,7 +173,11 @@
   {/if}
   {#if shown}
     {#key shown}
-      <Transcript path={shown} live={running?.transcript === shown} />
+      <Transcript
+        path={shown}
+        live={running?.transcript === shown}
+        waiting={running !== null && running.waiting_for_limit_until !== null}
+      />
     {/key}
   {/if}
 </section>
@@ -178,6 +193,9 @@
     font-size: 1.375rem;
     line-height: 1.25;
     overflow-wrap: anywhere;
+  }
+  h1:focus {
+    outline: none;
   }
   .needs {
     margin-top: 8px;

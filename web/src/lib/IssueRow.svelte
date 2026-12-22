@@ -4,9 +4,9 @@
 
   let {
     issue,
-    note = issue.note,
     actions,
-  }: { issue: IssueRef; note?: string | null; actions?: Snippet } = $props();
+    showPr = !actions,
+  }: { issue: IssueRef; actions?: Snippet; showPr?: boolean } = $props();
 </script>
 
 <li>
@@ -15,10 +15,10 @@
       <span class="number">#{issue.number}</span>
       {issue.title}
     </a>
-    {#if note || issue.auto_merge || (issue.pr && !actions)}
+    {#if issue.note || issue.auto_merge || (issue.pr && showPr)}
       <p class="small muted detail">
-        {#if note}<span>{note}</span>{/if}
-        {#if issue.pr && !actions}
+        {#if issue.note}<span>{issue.note}</span>{/if}
+        {#if issue.pr && showPr}
           <a href={issue.pr.url} target="_blank" rel="noreferrer">PR #{issue.pr.number}</a>
         {/if}
         {#if issue.auto_merge}

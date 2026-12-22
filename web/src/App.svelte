@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { plural } from './lib/format';
   import Group from './lib/Group.svelte';
   import IssueDetail from './lib/IssueDetail.svelte';
@@ -14,10 +15,25 @@
   let hash = $state(location.hash);
   const opened = $derived(Number(/^#\/issue\/(\d+)$/.exec(hash)?.[1] ?? 0));
 
+  // Back on the dashboard everything is where the owner left it.
+  let scroll = 0;
+  let doneOpen = $state(false);
+  $effect(() => {
+    history.scrollRestoration = 'manual';
+  });
+  async function navigated() {
+    if (opened === 0) scroll = window.scrollY;
+    hash = location.hash;
+    await tick();
+    window.scrollTo(0, opened > 0 ? 0 : scroll);
+    if (opened > 0) document.querySelector('h1')?.focus();
+  }
+
   const dash = $derived(live.dash);
 
   const title = $derived.by(() => {
     if (!dash) return 'afterhours';
+    if (opened > 0) return `#${opened} · afterhours`;
     const waiting = dash.needs_you.length;
     return `${waiting > 0 ? `(${waiting}) ` : ''}afterhours${dash.milestone ? ` · ${dash.milestone}` : ''}`;
   });
@@ -35,12 +51,10 @@
         if (dash.synced_at === null) return null;
         if (dash.hold) {
           const { waiting, limit } = dash.hold;
-          return `${plural(waiting, 'PR waits', 'PRs wait')} for your review, and the limit is ${limit}. Merge or close one and ${next ? `#${next.number}` : 'the next issue'} starts.`;
+          return `${plural(waiting, 'PR waits', 'PRs wait')} for your review, and the limit is ${limit}. Merge or close ${waiting > limit ? waiting - limit + 1 : 'one'} and ${next ? `#${next.number}` : 'the next issue'} starts.`;
         }
         if (next) return `Starting #${next.number}…`;
-        const open =
-          dash.waiting_for_merge.length + dash.blocked.length + dash.not_queued.length + dash.needs_you.length;
-        if (open === 0) {
+        if (dash.open_issues.length === 0) {
           return dash.done.length > 0
             ? 'Every issue is closed. New issues in the milestone start on their own.'
             : 'The milestone has no issues yet. Add some on GitHub and they start on their own.';
@@ -56,6 +70,12 @@
   $effect(() => {
     if (live.question) dialog?.showModal();
   });
+  $effect(() => {
+    const moot = live.question?.moot?.();
+    if (!moot) return;
+    dialog?.close();
+    live.say(moot);
+  });
 
   function confirmed() {
     const question = live.question;
@@ -65,12 +85,7 @@
 </script>
 
 <svelte:head><title>{title}</title></svelte:head>
-<svelte:window
-  onhashchange={() => {
-    hash = location.hash;
-    window.scrollTo(0, 0);
-  }}
-/>
+<svelte:window onhashchange={navigated} />
 
 <main>
   <div class="brand small">
@@ -124,12 +139,14 @@
                     Review PR #{issue.pr.number}
                   </a>
                 {/if}
-                <button
-                  onclick={() => live.askSendBack(issue)}
-                  disabled={live.busy[`/api/issues/${issue.number}/hand-back`]}
-                >
-                  Send back
-                </button>
+                {#if live.canHandBack(issue.number)}
+                  <button
+                    onclick={() => live.askSendBack(issue)}
+                    disabled={live.busy[`/api/issues/${issue.number}/hand-back`]}
+                  >
+                    Send back
+                  </button>
+                {/if}
               {/snippet}
             </IssueRow>
           {/each}
@@ -150,12 +167,22 @@
 
       {#if dash.not_queued.length > 0}
         <Group title="Not queued" hint="afterhours leaves these alone" count={dash.not_queued.length}>
-          {#each dash.not_queued as issue (issue.number)}<IssueRow {issue} />{/each}
+          {#each dash.not_queued as issue (issue.number)}
+            {#snippet handBack()}
+              <button
+                onclick={() => live.handBack(issue.number)}
+                disabled={live.busy[`/api/issues/${issue.number}/hand-back`]}
+              >
+                Hand back
+              </button>
+            {/snippet}
+            <IssueRow {issue} showPr actions={live.canHandBack(issue.number) ? handBack : undefined} />
+          {/each}
         </Group>
       {/if}
 
       {#if dash.done.length > 0}
-        <Group title="Done" count={dash.done.length} folded>
+        <Group title="Done" count={dash.done.length} folds bind:open={doneOpen}>
           {#each dash.done as issue (issue.number)}<IssueRow {issue} />{/each}
         </Group>
       {/if}

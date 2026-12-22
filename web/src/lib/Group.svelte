@@ -5,9 +5,18 @@
     title,
     hint,
     count,
-    folded = false,
+    folds = false,
+    open = $bindable(false),
     children,
-  }: { title: string; hint?: string; count: number; folded?: boolean; children: Snippet } = $props();
+  }: {
+    title: string;
+    hint?: string;
+    count: number;
+    /** The heading opens and closes the group. */
+    folds?: boolean;
+    open?: boolean;
+    children: Snippet;
+  } = $props();
 </script>
 
 {#snippet heading()}
@@ -16,8 +25,8 @@
   {#if hint}<span class="hint small muted">{hint}</span>{/if}
 {/snippet}
 
-{#if folded}
-  <details class="card">
+{#if folds}
+  <details class="card" bind:open>
     <summary>{@render heading()}</summary>
     <ul>{@render children()}</ul>
   </details>

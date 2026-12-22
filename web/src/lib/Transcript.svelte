@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
   import { Feed } from './feed.svelte';
 
-  let { path, live }: { path: string; live: boolean } = $props();
+  let { path, live, waiting = false }: { path: string; live: boolean; waiting?: boolean } = $props();
 
   // Only a change of the value opens the transcript again, not every new state of the page.
   const source = $derived(path);
@@ -56,7 +56,7 @@
         {feed?.error ?? (feed?.loaded ? (live ? 'The session has not said anything yet.' : 'Nothing to show.') : 'Loading…')}
       </p>
     {/each}
-    {#if live && shown.length > 0}<p class="working muted">Working…</p>{/if}
+    {#if live && shown.length > 0}<p class="working muted">{waiting ? 'Waiting for the usage limit to reset' : 'Working…'}</p>{/if}
   </div>
   {#if !following && shown.length > 0}
     <button class="latest" onclick={toEnd}>{live ? 'Follow' : 'To the end'}</button>
