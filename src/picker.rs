@@ -130,17 +130,38 @@ fn handed_back<'a>(
 /// it works on assigned, so an unassigned one with a PR from an earlier run is the owner's
 /// doing. Its blockers do not matter: the PR is there already.
 ///
-/// A step that was stopped or failed runs again. After an implement session, or for a PR
-/// that was already waiting for the owner, the review runs: it takes up the owner's comments.
+/// See [`step_back`] for the step.
 pub fn back_at(issue: &Issue, owner: &str, log: &LastSteps) -> Option<Step> {
     let last = log.get(&issue.number)?;
     if !issue.open || !pickable(issue, owner) || !has_open_pr(issue) {
         return None;
     }
-    Some(match (last.step, last.outcome) {
-        (Step::Review, Some(Outcome::Done)) => Step::Ci,
-        (Step::Ci, outcome) if outcome != Some(Outcome::Done) => Step::Ci,
+    Some(step_back(last))
+}
+
+/// The step an issue with an open PR carries on at when the owner hands it back after `last`.
+/// It always begins with a session, because the owner may have commented on the PR and
+/// green CI alone must not merge over that: a stopped fix-ci session goes on, everything
+/// else begins with the review, which takes up the owner's comments first.
+pub fn step_back(last: &StepRecord) -> Step {
+    match (last.step, last.outcome) {
+        (Step::Ci, Some(Outcome::Killed) | None) if last.session_id.is_some() => Step::Ci,
         _ => Step::Review,
+    }
+}
+
+/// Where the branch of an issue the driver already took starts: from the open PR of its only
+/// open blocker, else from `origin/main`.
+pub fn base_of(issues: &[Issue], issue: &Issue) -> Base {
+    let stacked = match open_blockers(issue)[..] {
+        [blocker] => issues
+            .iter()
+            .find(|other| other.number == blocker)
+            .and_then(open_pr),
+        _ => None,
+    };
+    stacked.map_or(Base::Main, |pr| Base::Stacked {
+        branch: pr.head_branch.clone(),
     })
 }
 
@@ -966,9 +987,11 @@ mod tests {
             (Step::Review, Some(Outcome::Killed), Step::Review),
             (Step::Review, Some(Outcome::Failed), Step::Review),
             (Step::Review, None, Step::Review),
-            (Step::Review, Some(Outcome::Done), Step::Ci),
-            (Step::Ci, Some(Outcome::Killed), Step::Ci),
-            (Step::Ci, Some(Outcome::Failed), Step::Ci),
+            // CI alone would not see what the owner wrote on the PR.
+            (Step::Review, Some(Outcome::Done), Step::Review),
+            (Step::Ci, Some(Outcome::Killed), Step::Review),
+            (Step::Ci, Some(Outcome::Failed), Step::Review),
+            (Step::Ci, None, Step::Review),
             // It waited for the owner: the review takes up their comments.
             (Step::Ci, Some(Outcome::Done), Step::Review),
             (Step::Implement, Some(Outcome::Done), Step::Review),
@@ -989,6 +1012,37 @@ mod tests {
                 other => panic!("expected #1 to go on, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn only_a_stopped_fix_ci_session_goes_on_at_ci() {
+        for (outcome, back) in [
+            (Some(Outcome::Killed), Step::Ci),
+            (None, Step::Ci),
+            (Some(Outcome::Failed), Step::Review),
+            (Some(Outcome::Done), Step::Review),
+        ] {
+            let mut last = log(&[(1, Step::Ci, outcome)]).remove(&1).unwrap();
+            last.session_id = Some("s-fix".to_owned());
+            assert_eq!(step_back(&last), back, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn an_issue_taken_before_keeps_the_base_of_its_blockers_pr() {
+        let blocker = waiting_pr_on(1, "feat/one", MAIN);
+        let mut blocked = issue(2, OWNER);
+        blocked.blocked_by = vec![open(1)];
+        // Claimed already, unlike what the picker takes.
+        blocked.assignees = vec![OWNER.to_owned()];
+        let issues = [blocker, blocked];
+        assert_eq!(
+            base_of(&issues, &issues[1]),
+            Base::Stacked {
+                branch: "feat/one".to_owned()
+            }
+        );
+        assert_eq!(base_of(&issues, &issues[0]), Base::Main);
     }
 
     #[test]
@@ -1200,7 +1254,7 @@ mod tests {
         assert_eq!(numbers(&groups.ready_next), [5, 1]);
         assert_eq!(
             groups.ready_next[0].note.as_deref(),
-            Some("handed back: goes on with CI")
+            Some("handed back: goes on with the review")
         );
         assert!(groups.waiting_for_merge.is_empty() && groups.not_queued.is_empty());
     }

@@ -331,7 +331,8 @@ async fn events(
     let states =
         WatchStream::new(driver.subscribe()).map(|state| Event::default().json_data(state));
     let pings = IntervalStream::new(interval_at(Instant::now() + PING, PING))
-        .map(|_| Ok(Event::default().event("ping").data("")));
+        // Browsers drop an event without data.
+        .map(|_| Ok(Event::default().event("ping").data("1")));
     Sse::new(states.merge(pings))
 }
 
@@ -477,6 +478,22 @@ mod tests {
         let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// A browser drops an event whose data is empty, and then takes the connection for dead.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_event_stream_sends_pings_with_data() {
+        let response = app_with(PathBuf::new())
+            .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let mut text = String::new();
+        while !text.contains("event: ping") {
+            let bytes = StreamExt::next(&mut stream).await.unwrap().unwrap();
+            text.push_str(std::str::from_utf8(&bytes).unwrap());
+        }
+        assert!(text.ends_with("event: ping\ndata: 1\n\n"), "{text}");
     }
 
     #[tokio::test]
