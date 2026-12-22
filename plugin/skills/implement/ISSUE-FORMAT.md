@@ -63,7 +63,7 @@ The full body is written before work on it starts.
 
 | Label | Means |
 |---|---|
-| `needs-design` | An open decision only the owner can make. The driver skips the issue until the owner answers in **Decisions** and removes the label. Every unattended stop adds it. |
+| `needs-design` | An open decision only the owner can make. The driver skips the issue until the owner answers, in **Decisions** or a comment, and removes the label. Every unattended stop adds it. |
 | `idea` | An unplanned nice-to-have; never picked. |
 | `auto-merge` | The owner approves merging the PR without them once CI is green and no review thread is open. Only the driver's own code merges, never an agent. |
 

@@ -6,7 +6,7 @@ you can open from the PC or your phone.
 ## Requirements
 
 Rust (stable), Node 24+, git with Git Bash, the GitHub CLI (`gh`, logged in) and Claude Code
-(`claude`, logged in).
+(`claude`, logged in). The project is on GitHub and its default branch is `main`.
 
 ## Build
 
