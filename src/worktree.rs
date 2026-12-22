@@ -105,6 +105,9 @@ pub enum Removal {
 
 /// Makes an issue's worktree ready, and removes it after its PR merged.
 pub trait Workspace: Send + Sync + 'static {
+    /// Where `branch`'s worktree is, or will be.
+    fn path(&self, branch: &str) -> PathBuf;
+
     /// Creates the worktree for `branch` from `base` (`origin/main` or `origin/<branch>`) and
     /// runs the setup in it. A worktree that is already there is used as it is: a stopped
     /// issue's work stays in it for the resume.
@@ -221,6 +224,10 @@ async fn git_in(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 impl Workspace for GitWorkspace {
+    fn path(&self, branch: &str) -> PathBuf {
+        worktree_path(&self.checkout, branch)
+    }
+
     async fn prepare(
         &self,
         issue: u64,
@@ -382,6 +389,10 @@ pub mod fake {
     }
 
     impl Workspace for FakeWorkspace {
+        fn path(&self, branch: &str) -> PathBuf {
+            self.root.join(branch.replace('/', "-"))
+        }
+
         async fn prepare(
             &self,
             issue: u64,
@@ -403,7 +414,7 @@ pub mod fake {
             if !present.iter().any(|b| b == branch) {
                 present.push(branch.to_owned());
             }
-            Ok(Prepared::Ready(self.root.join(branch.replace('/', "-"))))
+            Ok(Prepared::Ready(self.path(branch)))
         }
 
         async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {

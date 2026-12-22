@@ -16,6 +16,7 @@ use anyhow::{Context, bail};
 
 use crate::config::{Config, DEFAULT_GIT_BASH};
 use crate::github::GraphqlGithub;
+use crate::picker;
 use crate::runner::ClaudeRunner;
 use crate::setup;
 
@@ -290,6 +291,17 @@ async fn checks(root: &Path, plan: &InitPlan) -> Vec<Check> {
             "install Git for Windows, or set `git_bash` in the config",
         )
     });
+    let main = format!("origin/{}", picker::MAIN);
+    checks.push(
+        match git(root, &["rev-parse", "--verify", "--quiet", &main]) {
+            Ok(_) => Check::ok(format!("worktrees branch from {main}")),
+            Err(_) => Check::fail(
+                format!("no {main} in this checkout"),
+                "afterhours branches from `main` and merges into it: run `git fetch origin`, or \
+             rename the default branch on GitHub",
+            ),
+        },
+    );
     checks.push(match &plan.setup {
         Some(setup) => Check::ok(format!("worktree setup: {setup}")),
         None => Check::ok("no worktree setup script found; set `setup` if new worktrees need one"),

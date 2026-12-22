@@ -15,6 +15,14 @@ export type DashboardState = { milestone: string | null, run_state: RunState, ne
  */
 not_queued: Array<IssueRef>, 
 /**
+ * The open issues of the milestone, whatever group they are in.
+ */
+open_issues: Array<number>, 
+/**
+ * The open issues the driver takes again only when the owner hands them back.
+ */
+hand_back: Array<number>, 
+/**
  * Set while a ready issue waits only because too many PRs wait for the owner.
  */
 hold: ReviewHold | null, 

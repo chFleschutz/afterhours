@@ -316,6 +316,7 @@ impl GraphqlGithub {
     }
 
     /// Fills in [`PullRequest::behind`] of every open PR, with one query for all of them.
+    /// A PR GitHub cannot compare is left without an answer.
     async fn compare_with_base(&self, issues: &mut [Issue]) -> anyhow::Result<()> {
         let heads: BTreeMap<u64, String> = issues
             .iter()
@@ -326,14 +327,16 @@ impl GraphqlGithub {
         if heads.is_empty() {
             return Ok(());
         }
-        let data: CompareData = self
-            .query(
-                &compare_query(&heads),
-                json!({ "owner": self.owner, "name": self.name }),
-            )
-            .await
-            .context("cannot compare the open PRs with their base branches")?;
-        let behind = data.behind();
+        let body = json!({
+            "query": compare_query(&heads),
+            "variables": { "owner": self.owner, "name": self.name },
+        });
+        let response = self.send(Method::POST, GRAPHQL_URL, &body).await?;
+        let reply: GraphqlReply<CompareData> = response.json().await?;
+        if let Some(error) = reply.errors.first() {
+            tracing::warn!("GitHub cannot compare every open PR: {}", error.message);
+        }
+        let behind = reply.data.map(CompareData::behind).unwrap_or_default();
         for pr in issues.iter_mut().flat_map(|i| &mut i.pull_requests) {
             if pr.state == PrState::Open {
                 pr.behind = behind.get(&pr.number).copied();
@@ -408,19 +411,29 @@ impl Github for GraphqlGithub {
                     }),
                 )
                 .await?;
-            let milestone = data
+            let repository = data
                 .repository
-                .and_then(|repository| repository.milestone)
+                .ok_or_else(|| anyhow!("repository {}/{} not found", self.owner, self.name))?;
+            let repo = repository.name_with_owner;
+            let milestone = repository
+                .milestone
                 .ok_or_else(|| anyhow!("milestone {milestone:?} is gone"))?;
             let title = milestone.title;
             let page = milestone.issues;
-            issues.extend(page.nodes.into_iter().map(|node| node.into_issue(&title)));
+            issues.extend(
+                page.nodes
+                    .into_iter()
+                    .map(|node| node.into_issue(&title, &repo)),
+            );
             if !page.page_info.has_next_page {
                 break;
             }
             after = page.page_info.end_cursor;
         }
-        self.compare_with_base(&mut issues).await?;
+        // Without the comparison no PR merges, but everything else goes on.
+        if let Err(error) = self.compare_with_base(&mut issues).await {
+            tracing::warn!("cannot compare the open PRs with their base branches: {error:#}");
+        }
         Ok(issues)
     }
 
@@ -746,6 +759,7 @@ query($owner: String!, $name: String!, $title: String!) {
 const ISSUES_QUERY: &str = r"
 query($owner: String!, $name: String!, $milestone: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     milestone(number: $milestone) {
       title
       issues(first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
@@ -761,6 +775,7 @@ query($owner: String!, $name: String!, $milestone: Int!, $after: String) {
           closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
             nodes {
               number url state isDraft headRefName headRefOid baseRefName mergeStateStatus
+              repository { nameWithOwner }
               author { login }
               reviewThreads(first: 100) { nodes { isResolved } }
               commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
@@ -811,7 +826,9 @@ struct IssuesData {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IssuesRepository {
+    name_with_owner: String,
     milestone: Option<MilestoneIssues>,
 }
 
@@ -891,7 +908,9 @@ struct IssueNode {
 }
 
 impl IssueNode {
-    fn into_issue(self, milestone: &str) -> Issue {
+    /// `repo` is the repository's name as GitHub spells it. A PR in another repository, such
+    /// as a fork's own, can link the issue too; it is not ours to look at.
+    fn into_issue(self, milestone: &str, repo: &str) -> Issue {
         Issue {
             number: self.number,
             title: self.title,
@@ -920,7 +939,13 @@ impl IssueNode {
             blocking: self.blocking.nodes.into_iter().map(Into::into).collect(),
             pull_requests: self
                 .closed_by_pull_requests_references
-                .map(|prs| prs.nodes.into_iter().map(Into::into).collect())
+                .map(|prs| {
+                    prs.nodes
+                        .into_iter()
+                        .filter(|pr| pr.repository.name_with_owner == repo)
+                        .map(Into::into)
+                        .collect()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -931,6 +956,7 @@ impl IssueNode {
 struct PullRequestNode {
     number: u64,
     url: String,
+    repository: RepositoryName,
     author: Option<Actor>,
     state: String,
     is_draft: bool,
@@ -940,6 +966,12 @@ struct PullRequestNode {
     merge_state_status: String,
     review_threads: Nodes<ReviewThread>,
     commits: Nodes<CommitNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryName {
+    name_with_owner: String,
 }
 
 #[derive(Deserialize)]
@@ -1025,7 +1057,8 @@ pub mod fake {
     ///
     /// [`Github::update_branch`] and [`Github::merge`] check the head like GitHub does, then
     /// change the PR: an update makes it a new head with pending CI on a clean merge state,
-    /// a merge marks it merged and closes its issue. Each call goes into [`FakeGithub::writes`].
+    /// a merge marks it merged, closes its issue and leaves every other PR into `main` a
+    /// commit behind. Each call goes into [`FakeGithub::writes`].
     #[derive(Default)]
     pub struct FakeGithub {
         milestones: Mutex<HashMap<String, Vec<Issue>>>,
@@ -1034,6 +1067,10 @@ pub mod fake {
         labels_created: Mutex<Vec<NewLabel>>,
         writes: Mutex<Vec<Write>>,
         merge_error: Mutex<Option<String>>,
+        /// How many retargets still fail.
+        failing_retargets: Mutex<u32>,
+        /// How long a read of a milestone takes.
+        read_delay: Mutex<Duration>,
         /// Issues the driver assigned, in order.
         assigned: Mutex<Vec<u64>>,
     }
@@ -1111,6 +1148,16 @@ pub mod fake {
             *self.merge_error.lock().unwrap() = Some(error.to_owned());
         }
 
+        /// Makes the next `count` retargets fail.
+        pub fn fail_retargets(&self, count: u32) {
+            *self.failing_retargets.lock().unwrap() = count;
+        }
+
+        /// Makes every read of a milestone take `delay`.
+        pub fn slow_reads(&self, delay: Duration) {
+            *self.read_delay.lock().unwrap() = delay;
+        }
+
         /// Changes PR `pr` and its issue, checking that its head is `head`.
         fn edit_pr(
             &self,
@@ -1141,6 +1188,10 @@ pub mod fake {
 
     impl Github for FakeGithub {
         async fn milestone_issues(&self, milestone: &str) -> anyhow::Result<Vec<Issue>> {
+            let delay = *self.read_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             self.milestones
                 .lock()
                 .unwrap()
@@ -1237,6 +1288,11 @@ pub mod fake {
                 pr,
                 base: base.to_owned(),
             });
+            let mut failing = self.failing_retargets.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                bail!("GitHub is down");
+            }
             let mut milestones = self.milestones.lock().unwrap();
             for found in milestones
                 .values_mut()
@@ -1261,7 +1317,17 @@ pub mod fake {
             self.edit_pr(pr, head, |issue, index| {
                 issue.pull_requests[index].state = PrState::Merged;
                 issue.open = false;
-            })
+            })?;
+            let mut milestones = self.milestones.lock().unwrap();
+            for other in milestones
+                .values_mut()
+                .flatten()
+                .flat_map(|issue| &mut issue.pull_requests)
+                .filter(|other| other.state == PrState::Open && other.base_branch == "main")
+            {
+                other.behind = other.behind.map(|behind| behind + 1);
+            }
+            Ok(())
         }
     }
 
@@ -1312,7 +1378,7 @@ mod tests {
 
     /// A reply shaped like GitHub's answer to [`ISSUES_QUERY`], so the serde types are
     /// checked without the network.
-    const REPLY: &str = r#"{"data":{"repository":{"milestone":{"title":"v0.1","issues":{
+    const REPLY: &str = r#"{"data":{"repository":{"nameWithOwner":"o/r","milestone":{"title":"v0.1","issues":{
       "pageInfo":{"hasNextPage":false,"endCursor":"c1"},
       "nodes":[{
         "number":5,"title":"Take each issue through the steps",
@@ -1327,10 +1393,15 @@ mod tests {
         "closedByPullRequestsReferences":{"nodes":[{
           "number":9,"url":"https://github.com/o/r/pull/9","state":"OPEN","isDraft":false,
           "headRefName":"issue/5-steps","headRefOid":"deadbeef","baseRefName":"main",
-          "author":{"login":"owner"},
+          "author":{"login":"owner"},"repository":{"nameWithOwner":"o/r"},
           "mergeStateStatus":"BEHIND",
           "reviewThreads":{"nodes":[{"isResolved":true},{"isResolved":false}]},
           "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"ERROR"}}}]}
+        },{
+          "number":1,"url":"https://github.com/fork/r/pull/1","state":"OPEN","isDraft":false,
+          "headRefName":"mine","headRefOid":"cafe","baseRefName":"main",
+          "author":{"login":"fork"},"repository":{"nameWithOwner":"fork/r"},
+          "mergeStateStatus":"CLEAN","reviewThreads":{"nodes":[]},"commits":{"nodes":[]}
         }]}
       }]
     }}}}}"#;
@@ -1347,7 +1418,7 @@ mod tests {
             .into_iter()
             .next()
             .unwrap()
-            .into_issue(&title);
+            .into_issue(&title, "o/r");
 
         assert_eq!(issue.number, 5);
         assert!(issue.open);

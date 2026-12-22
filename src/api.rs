@@ -5,10 +5,10 @@
 //! | Route              | Does                                                    |
 //! |--------------------|---------------------------------------------------------|
 //! | `GET /api/state`   | The current [`DashboardState`] as JSON                  |
-//! | `GET /api/events`  | Server-Sent Events: the full state on every change      |
+//! | `GET /api/events`  | Server-Sent Events: the full state on every change, and a `ping` event every 15 seconds |
 //! | `POST /api/start`  | Launches on a milestone ([`StartRequest`] body)         |
 //! | `POST /api/pause`  | Lets the current issue finish, then waits               |
-//! | `POST /api/stop`   | Kills the running session now                           |
+//! | `POST /api/stop`   | Kills the running session now; with a [`StopRequest`] body only when that issue still runs |
 //! | `POST /api/refresh` | Reads the milestone from GitHub now                    |
 //! | `POST /api/issues/{issue}/hand-back` | Gives an issue back to the driver: unassigns the owner and removes `needs-design` |
 //! | `POST /api/issues/{issue}/dismiss` | Takes an item off "needs you" ([`DismissRequest`] body) |
@@ -19,10 +19,13 @@
 //! | `GET /api/transcripts/{issue}/{file}/entries` | The same as readable entries ([`TranscriptPage`]); `?after=<next>` for what was written since |
 //!
 //! Commands answer 204 when applied, 409 with the reason when rejected, 500 when the run
-//! log cannot record them, 502 when GitHub did not take the write. A POST from another
-//! site's page is refused.
+//! log cannot record them, 502 when GitHub did not take the write. A request for a host name
+//! that is not the daemon's, and a POST from another site's page, are refused.
 
-use std::path::PathBuf;
+use std::net::IpAddr;
+use std::path::{self, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::{
     Json, Router,
@@ -31,17 +34,21 @@ use axum::{
     middleware::{self, Next},
     response::{
         IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
+        sse::{Event, Sse},
     },
     routing::{get, post},
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
-use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
+use tokio::time::{Instant, interval_at};
+use tokio_stream::{
+    Stream, StreamExt,
+    wrappers::{IntervalStream, WatchStream},
+};
 
 use crate::model::{
     DashboardState, DismissRequest, MilestoneInfo, ProjectInfo, StartRequest, StepEntry,
-    StepOutcome,
+    StepOutcome, StopRequest,
 };
 use crate::pipeline::{self, Command, CommandError, Handle};
 use crate::store::{Outcome, StepRecord};
@@ -50,6 +57,8 @@ use crate::transcript;
 /// How many steps `GET /api/steps` lists without `limit`, and at most.
 pub const DEFAULT_STEPS: u32 = 20;
 const MAX_STEPS: u32 = 200;
+/// How often the event stream says that it is alive, so a page notices a dead connection.
+const PING: Duration = Duration::from_secs(15);
 
 /// The built dashboard (`npm run build` in `web/`). In debug builds rust-embed reads the
 /// folder from disk; release builds embed it in the executable.
@@ -59,7 +68,17 @@ const MAX_STEPS: u32 = 200;
 struct WebAssets;
 
 /// All routes, bound to the driver of `repo`; transcripts are read from `transcripts`.
-pub fn router(driver: Handle, transcripts: PathBuf, repo: &str) -> Router {
+/// `dashboard_url` is where the owner opens the dashboard, when that is not a name the
+/// daemon knows by itself (see [`known_host`]).
+pub fn router(
+    driver: Handle,
+    transcripts: PathBuf,
+    repo: &str,
+    dashboard_url: Option<&str>,
+) -> Router {
+    let own_host: Option<Arc<str>> = dashboard_url
+        .and_then(|url| url.parse::<Uri>().ok())
+        .and_then(|url| url.host().map(Arc::from));
     let project = ProjectInfo {
         repo: repo.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -89,12 +108,27 @@ pub fn router(driver: Handle, transcripts: PathBuf, repo: &str) -> Router {
         )
         .route("/api/project", get(async move || Json(project)))
         .fallback(web_asset)
-        .layer(middleware::from_fn(refuse_other_sites))
+        .layer(middleware::from_fn(move |request, next| {
+            refuse_other_sites(own_host.clone(), request, next)
+        }))
 }
 
-/// Refuses a command another site's page sent: the browser of the owner reaches the daemon,
-/// so any page they visit could otherwise stop the pipeline.
-async fn refuse_other_sites(request: Request, next: Next) -> Response {
+/// Refuses what another site's page sent: the browser of the owner reaches the daemon, so
+/// any page they visit could otherwise stop the pipeline. A page whose own host name
+/// resolves to this PC (DNS rebinding) could read everything too, so the name must be ours.
+async fn refuse_other_sites(own_host: Option<Arc<str>>, request: Request, next: Next) -> Response {
+    let host = request.headers().get(header::HOST);
+    if host.is_some_and(|host| {
+        !host
+            .to_str()
+            .is_ok_and(|h| known_host(h, own_host.as_deref()))
+    }) {
+        return (
+            StatusCode::FORBIDDEN,
+            "unknown host name: set `[notify] dashboard_url` to the address you open",
+        )
+            .into_response();
+    }
     if request.method() == Method::POST && !same_site(request.headers()) {
         return (
             StatusCode::FORBIDDEN,
@@ -103,6 +137,25 @@ async fn refuse_other_sites(request: Request, next: Next) -> Response {
             .into_response();
     }
     next.run(request).await
+}
+
+/// Whether a `Host` header names this daemon: an IP address, a name without a domain (such as
+/// `localhost`), a Tailscale name, or the host of the configured dashboard URL. None of them
+/// is a name a stranger can point at this PC.
+fn known_host(host: &str, own_host: Option<&str>) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name
+        .trim_start_matches('[')
+        .trim_end_matches([']', '.'])
+        .to_ascii_lowercase();
+    name.parse::<IpAddr>().is_ok()
+        || !name.contains('.')
+        || name.ends_with(".ts.net")
+        || name.ends_with(".localhost")
+        || own_host.is_some_and(|own| own.eq_ignore_ascii_case(&name))
 }
 
 /// Whether the request has no `Origin` (the CLI) or one that names the host it was sent to,
@@ -167,7 +220,12 @@ async fn dismiss(
         issue,
         kind: request.kind,
     };
-    answer(driver.send(command).await)
+    let dismissed = driver.send(command).await;
+    if dismissed.is_ok() {
+        // The next read lists the issue in its group again.
+        driver.refresh();
+    }
+    answer(dismissed)
 }
 
 /// A transcript file, as `<transcripts>/<issue>/<file>`. Only names the runner writes
@@ -223,14 +281,18 @@ async fn steps(
     }
 }
 
-/// A step as the API lists it; `transcript` is set when its file exists.
-fn step_entry(record: StepRecord, transcripts: &std::path::Path) -> StepEntry {
-    let url = pipeline::transcript_url(record.issue, record.step, record.attempt);
-    let file = url.rsplit('/').next().unwrap_or_default();
-    let exists = transcripts
-        .join(record.issue.to_string())
-        .join(file)
-        .is_file();
+/// A step as the API lists it; `transcript` is set when its file exists. A step that ended
+/// before its session has the output of the worktree's setup, when that ran.
+fn step_entry(record: StepRecord, transcripts: &path::Path) -> StepEntry {
+    let folder = transcripts.join(record.issue.to_string());
+    let session = pipeline::transcript_url(record.issue, record.step, record.attempt);
+    let file = session.rsplit('/').next().unwrap_or_default();
+    let transcript = if folder.join(file).is_file() {
+        Some(session)
+    } else {
+        setup_ran(&record, &folder.join("setup.log"))
+            .then(|| format!("/api/transcripts/{}/setup.log", record.issue))
+    };
     StepEntry {
         issue: record.issue,
         step: record.step,
@@ -243,8 +305,20 @@ fn step_entry(record: StepRecord, transcripts: &std::path::Path) -> StepEntry {
             Outcome::Failed => StepOutcome::Failed,
             Outcome::Killed => StepOutcome::Killed,
         }),
-        transcript: exists.then_some(url),
+        transcript,
     }
+}
+
+/// Whether the issue's setup log was written while step `record` ran. Each run writes it anew.
+fn setup_ran(record: &StepRecord, log: &path::Path) -> bool {
+    let written = std::fs::metadata(log)
+        .and_then(|log| log.modified())
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    written.is_some_and(|at| {
+        at.as_secs() >= record.started_at
+            && record.ended_at.is_none_or(|ended| at.as_secs() <= ended)
+    })
 }
 
 async fn state(State(driver): State<Handle>) -> Json<DashboardState> {
@@ -254,9 +328,11 @@ async fn state(State(driver): State<Handle>) -> Json<DashboardState> {
 async fn events(
     State(driver): State<Handle>,
 ) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    let stream =
+    let states =
         WatchStream::new(driver.subscribe()).map(|state| Event::default().json_data(state));
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let pings = IntervalStream::new(interval_at(Instant::now() + PING, PING))
+        .map(|_| Ok(Event::default().event("ping").data("")));
+    Sse::new(states.merge(pings))
 }
 
 /// Starts on the milestone as GitHub spells it. One the repository does not have is refused;
@@ -303,8 +379,9 @@ async fn pause(State(driver): State<Handle>) -> Response {
     answer(driver.send(Command::Pause).await)
 }
 
-async fn stop(State(driver): State<Handle>) -> Response {
-    answer(driver.send(Command::Stop).await)
+async fn stop(State(driver): State<Handle>, request: Option<Json<StopRequest>>) -> Response {
+    let issue = request.and_then(|Json(request)| request.issue);
+    answer(driver.send(Command::Stop { issue }).await)
 }
 
 fn answer(result: Result<(), CommandError>) -> Response {
@@ -384,6 +461,7 @@ mod tests {
             ),
             transcripts,
             "o/r",
+            Some("https://hours.example.com/"),
         )
     }
 
@@ -593,6 +671,70 @@ mod tests {
             let response = post_with(app(), "/api/refresh", &headers, "").await;
             assert_eq!(response.status(), status, "{headers:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_host_name_is_refused() {
+        for (host, status) in [
+            ("127.0.0.1:7400", StatusCode::OK),
+            ("[::1]:7400", StatusCode::OK),
+            ("localhost:7400", StatusCode::OK),
+            ("pc", StatusCode::OK),
+            ("pc.tail1234.ts.net", StatusCode::OK),
+            ("hours.example.com", StatusCode::OK),
+            ("evil.example:7400", StatusCode::FORBIDDEN),
+            ("ts.net.evil.example", StatusCode::FORBIDDEN),
+            ("127.0.0.1.evil.example:7400", StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::get("/api/state").header("host", host);
+            let response = app()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_names_the_issue_it_is_for() {
+        let app = app();
+        post_with(app.clone(), "/api/start", &[], r#"{"milestone":"M1"}"#).await;
+        let stale = post_with(app.clone(), "/api/stop", &[], r#"{"issue":7}"#).await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        // The CLI sends no body.
+        let stop = Request::post("/api/stop").body(Body::empty()).unwrap();
+        let response = app.oneshot(stop).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn a_step_that_ended_in_the_setup_shows_its_log() {
+        use crate::model::Step;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("7")).unwrap();
+        std::fs::write(dir.path().join("7").join("setup.log"), "npm ERR!").unwrap();
+        let now = crate::client::now_unix();
+        let record = |started_at, ended_at| StepRecord {
+            id: 1,
+            issue: 7,
+            step: Step::Implement,
+            attempt: 1,
+            session_id: None,
+            worktree: None,
+            branch: None,
+            started_at,
+            ended_at,
+            outcome: Some(Outcome::Failed),
+        };
+        let shown = |record| step_entry(record, dir.path()).transcript;
+        assert_eq!(
+            shown(record(now - 5, Some(now + 5))).as_deref(),
+            Some("/api/transcripts/7/setup.log")
+        );
+        // The log is of a later run.
+        assert_eq!(shown(record(now - 60, Some(now - 30))), None);
+        // This step ran no setup.
+        assert_eq!(shown(record(now + 30, None)), None);
     }
 
     #[tokio::test]

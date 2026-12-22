@@ -2,15 +2,17 @@
 //! wait for the owner, per pause, when waiting PRs hold the next issue back and when the
 //! milestone is done. Each links to the dashboard.
 //!
-//! [`pushes`] is the rule: it compares two dashboard states. [`spawn`] runs it on every state
-//! change the driver publishes and hands each push to a [`Notifier`]. A failed push is logged
-//! and dropped; the driver never waits for one.
+//! [`Watcher::pushes`] is the rule: it compares two dashboard states and remembers which PRs
+//! the owner heard of. [`spawn`] runs it on every state change the driver publishes and hands
+//! each push to a [`Notifier`]. A failed push is logged and dropped; the driver never waits
+//! for one.
 //!
 //! A read from GitHub that follows no read (the daemon's start, a new milestone) is the
-//! baseline: the items it lists are already known, so they push nothing.
+//! baseline: what it lists is already known, so it pushes nothing.
 //!
 //! Design doc: "Stack and structure" (Phone push).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +20,7 @@ use anyhow::{Context, bail};
 use serde_json::json;
 use tokio::sync::watch;
 
-use crate::model::{DashboardState, IssueRef, NeedsYouItem, NeedsYouKind, RunState};
+use crate::model::{DashboardState, NeedsYouItem, NeedsYouKind, RunState};
 use crate::pipeline::PAUSED_AFTER_FAILURES;
 
 /// One push to the phone.
@@ -35,100 +37,115 @@ pub trait Notifier: Send + Sync + 'static {
     fn push(&self, push: &Push) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
-/// The pushes for the change from `before` to `after`: one per new "needs you" item, one per
-/// PR that now waits for the owner's merge, and one each when the pipeline paused, when it
-/// began to wait for the owner's reviews and when the milestone is done. Taps open
-/// `dashboard_url`, or the issue or PR when it is unset.
-pub fn pushes(
-    before: &DashboardState,
-    after: &DashboardState,
-    dashboard_url: Option<&str>,
-) -> Vec<Push> {
-    let baseline = before.synced_at.is_none() && after.synced_at.is_some();
-    let paused = after.run_state == RunState::Paused && before.run_state != RunState::Paused;
-    let is_new = |item: &&NeedsYouItem| !before.needs_you.iter().any(|seen| same(seen, item));
-    let mut out = Vec::new();
-    if !baseline {
-        for item in after.needs_you.iter().filter(is_new) {
-            if item.kind == NeedsYouKind::Paused {
-                continue; // The pause push says it.
+/// Which PRs the owner already heard of.
+#[derive(Debug, Default)]
+pub struct Watcher {
+    /// `(issue, PR)` of every PR announced since its issue last ran. One can leave the group
+    /// for a moment while GitHub works out whether it can merge.
+    announced: HashSet<(u64, u64)>,
+    /// The PRs that waited when the last hold was announced, or at the baseline.
+    held: HashSet<u64>,
+}
+
+impl Watcher {
+    /// The pushes for the change from `before` to `after`: one per new "needs you" item, one
+    /// per PR that now waits for the owner's merge, and one each when the pipeline paused,
+    /// when it began to wait for the owner's reviews and when the milestone is done. Taps
+    /// open `dashboard_url`, or the issue or PR when it is unset.
+    pub fn pushes(
+        &mut self,
+        before: &DashboardState,
+        after: &DashboardState,
+        dashboard_url: Option<&str>,
+    ) -> Vec<Push> {
+        let baseline = before.synced_at.is_none() && after.synced_at.is_some();
+        let paused = after.run_state == RunState::Paused && before.run_state != RunState::Paused;
+        let is_new = |item: &&NeedsYouItem| !before.needs_you.iter().any(|seen| same(seen, item));
+        let click = |other: &str| dashboard_url.unwrap_or(other).to_owned();
+        let dashboard = dashboard_url.map(str::to_owned);
+        if let Some(running) = &after.running {
+            self.announced
+                .retain(|(issue, _)| *issue != running.issue.number);
+        }
+        let mut out = Vec::new();
+        if !baseline {
+            for item in after.needs_you.iter().filter(is_new) {
+                if item.kind == NeedsYouKind::Paused {
+                    continue; // The pause push says it.
+                }
+                out.push(Push {
+                    title: format!("#{} needs you", item.issue.number),
+                    message: format!("{}\n{}", item.reason, item.issue.title),
+                    click: Some(click(&item.issue.url)),
+                });
             }
-            out.push(Push {
-                title: format!("#{} needs you", item.issue.number),
-                message: format!("{}\n{}", item.reason, item.issue.title),
-                click: Some(dashboard_url.map_or_else(|| item.issue.url.clone(), str::to_owned)),
-            });
         }
         for issue in &after.waiting_for_merge {
             let Some(pr) = &issue.pr else { continue };
-            let known = before.waiting_for_merge.iter().any(|seen| {
-                seen.pr
-                    .as_ref()
-                    .is_some_and(|seen| seen.number == pr.number)
-            });
-            if known {
+            if !self.announced.insert((issue.number, pr.number)) || baseline {
                 continue;
             }
             let note = issue.note.as_deref().unwrap_or("ready for your review");
             out.push(Push {
                 title: format!("PR #{} waits for your merge", pr.number),
                 message: format!("{note}\n#{} {}", issue.number, issue.title),
-                click: Some(dashboard_url.map_or_else(|| pr.url.clone(), str::to_owned)),
+                click: Some(click(&pr.url)),
             });
         }
-        if finished(after) && !finished(before) {
+        if !baseline && finished(after) && !finished(before) {
             out.push(Push {
                 title: format!("{} is done", after.milestone.as_deref().unwrap_or("Done")),
                 message: format!("all {} issues are closed", after.done.len()),
-                click: dashboard_url.map(str::to_owned),
+                click: dashboard.clone(),
             });
         }
-    }
-    if let (None, Some(hold)) = (before.hold, after.hold) {
-        out.push(Push {
-            title: hold.reason(),
-            message: "afterhours starts no new issue until you merge or close one".to_owned(),
-            click: dashboard_url.map(str::to_owned),
-        });
-    }
-    if paused {
-        let after_failures = after
-            .needs_you
-            .iter()
-            .filter(is_new)
-            .any(|item| item.kind == NeedsYouKind::Paused);
-        let message = if after_failures {
-            PAUSED_AFTER_FAILURES.to_owned()
-        } else {
-            "paused as asked: start it again from the dashboard".to_owned()
+        let waiting = || {
+            let prs = after.waiting_for_merge.iter();
+            prs.filter_map(|issue| Some(issue.pr.as_ref()?.number))
         };
-        let milestone = after.milestone.as_deref().unwrap_or("the pipeline");
-        out.push(Push {
-            title: format!("afterhours paused on {milestone}"),
-            message,
-            click: dashboard_url.map(str::to_owned),
-        });
+        if baseline {
+            self.held = waiting().collect();
+        }
+        if let (None, Some(hold)) = (before.hold, after.hold) {
+            // The same PRs hold the next issue back again after every start.
+            if waiting().any(|pr| !self.held.contains(&pr)) {
+                out.push(Push {
+                    title: hold.reason(),
+                    message: "afterhours starts no new issue until you merge or close one"
+                        .to_owned(),
+                    click: dashboard.clone(),
+                });
+            }
+            self.held = waiting().collect();
+        }
+        if paused {
+            let after_failures = after
+                .needs_you
+                .iter()
+                .filter(is_new)
+                .any(|item| item.kind == NeedsYouKind::Paused);
+            let message = if after_failures {
+                PAUSED_AFTER_FAILURES.to_owned()
+            } else {
+                "paused as asked: start it again from the dashboard".to_owned()
+            };
+            let milestone = after.milestone.as_deref().unwrap_or("the pipeline");
+            out.push(Push {
+                title: format!("afterhours paused on {milestone}"),
+                message,
+                click: dashboard,
+            });
+        }
+        out
     }
-    out
 }
 
 /// Whether every issue of the milestone is closed.
 fn finished(state: &DashboardState) -> bool {
-    let open: [&[IssueRef]; 4] = [
-        &state.ready_next,
-        &state.waiting_for_merge,
-        &state.blocked,
-        &state.not_queued,
-    ];
     state.synced_at.is_some()
-        && !state.done.is_empty()
         && state.running.is_none()
-        && open.iter().all(|group| group.is_empty())
-        // An open issue the driver lists in "needs you" is in no other group.
-        && state
-            .needs_you
-            .iter()
-            .all(|item| state.done.iter().any(|done| done.number == item.issue.number))
+        && !state.done.is_empty()
+        && state.open_issues.is_empty()
 }
 
 /// The same item, even when the issue's title, PR or note changed since.
@@ -136,7 +153,7 @@ fn same(a: &NeedsYouItem, b: &NeedsYouItem) -> bool {
     a.issue.number == b.issue.number && a.kind == b.kind && a.reason == b.reason
 }
 
-/// Watches the driver's state and sends [`pushes`] through `notifier` until the driver
+/// Watches the driver's state and sends [`Watcher::pushes`] through `notifier` until the driver
 /// is gone. Runs on its own task, so a slow or failing push never holds the driver up.
 pub fn spawn<N: Notifier>(
     mut state: watch::Receiver<DashboardState>,
@@ -145,9 +162,10 @@ pub fn spawn<N: Notifier>(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last = state.borrow_and_update().clone();
+        let mut watcher = Watcher::default();
         while state.changed().await.is_ok() {
             let next = state.borrow_and_update().clone();
-            for push in pushes(&last, &next, dashboard_url.as_deref()) {
+            for push in watcher.pushes(&last, &next, dashboard_url.as_deref()) {
                 if let Err(error) = notifier.push(&push).await {
                     tracing::warn!(title = %push.title, "push failed: {error:#}");
                 }
@@ -267,12 +285,19 @@ pub mod fake {
 mod tests {
     use super::fake::FakeNotifier;
     use super::*;
-    use crate::model::{PrLink, ReviewHold, RunningIssue, Step};
+    use crate::model::{IssueRef, PrLink, ReviewHold, RunningIssue, Step};
     use crate::pipeline::{
         self, Command, Ending, Event, STOPPED_BY_OWNER, STOPPED_WITH_QUESTION, apply, apply_event,
     };
 
     const DASHBOARD: Option<&str> = Some("https://pc.tailnet.ts.net/");
+
+    /// The pushes for one change, by a watcher that knew `before`.
+    fn pushes(before: &DashboardState, after: &DashboardState, url: Option<&str>) -> Vec<Push> {
+        let mut watcher = Watcher::default();
+        watcher.pushes(&DashboardState::default(), before, url);
+        watcher.pushes(before, after, url)
+    }
 
     fn issue(number: u64) -> IssueRef {
         IssueRef::new(
@@ -350,7 +375,7 @@ mod tests {
     fn the_owners_stop_pushes_the_killed_issue() {
         let before = running();
         let mut after = before.clone();
-        apply(&mut after, Command::Stop).unwrap();
+        apply(&mut after, Command::Stop { issue: None }).unwrap();
         let sent = pushes(&before, &after, DASHBOARD);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].message, format!("{STOPPED_BY_OWNER}\nIssue 7"));
@@ -463,6 +488,7 @@ mod tests {
     fn a_pr_that_starts_to_wait_pushes_once() {
         let before = running();
         let mut after = before.clone();
+        after.running = None;
         after.waiting_for_merge.push(with_pr(7, 12));
         let sent = pushes(&before, &after, None);
         assert_eq!(
@@ -474,12 +500,24 @@ mod tests {
             }]
         );
         assert!(pushes(&after, &after.clone(), None).is_empty());
+
+        // While GitHub works out whether it can merge, the PR leaves the group for a moment.
+        let mut watcher = Watcher::default();
+        assert_eq!(watcher.pushes(&before, &after, None).len(), 1);
+        let mut undecided = after.clone();
+        undecided.waiting_for_merge.clear();
+        assert!(watcher.pushes(&after, &undecided, None).is_empty());
+        assert!(watcher.pushes(&undecided, &after, None).is_empty());
+        // Once #7 ran again its PR is news.
+        assert!(watcher.pushes(&after, &before, None).is_empty());
+        assert_eq!(watcher.pushes(&before, &after, None).len(), 1);
     }
 
     #[test]
     fn a_wait_for_reviews_pushes_once_when_it_starts() {
         let before = running();
         let mut held = before.clone();
+        held.waiting_for_merge = (1..=3).map(|n| with_pr(n, 10 + n)).collect();
         apply_event(
             &mut held,
             &mut 0,
@@ -489,8 +527,14 @@ mod tests {
             })),
         );
         let sent = pushes(&before, &held, DASHBOARD);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].title, "3 PRs wait for your review");
+        let titles: Vec<&str> = sent.iter().map(|push| push.title.as_str()).collect();
+        assert_eq!(titles.len(), 4, "{titles:?}");
+        assert_eq!(titles[3], "3 PRs wait for your review");
+
+        // After a restart or a pause the same PRs hold the next issue back: no news.
+        let mut read = held.clone();
+        read.hold = None;
+        assert!(pushes(&read, &held, DASHBOARD).is_empty());
 
         // Another PR while the wait goes on is no new wait.
         let mut more = held.clone();
@@ -507,8 +551,16 @@ mod tests {
         let mut before = running();
         before.running = None;
         before.waiting_for_merge.push(with_pr(7, 12));
+        before.open_issues.push(7);
+        // An item about an issue of another milestone does not matter.
+        before.needs_you.push(NeedsYouItem {
+            issue: issue(99),
+            kind: NeedsYouKind::Failed,
+            reason: "no PR".to_owned(),
+        });
         let mut after = before.clone();
         after.waiting_for_merge.clear();
+        after.open_issues.clear();
         after.done.push(with_pr(7, 12));
         let sent = pushes(&before, &after, DASHBOARD);
         assert_eq!(sent.len(), 1);
@@ -516,7 +568,7 @@ mod tests {
         assert_eq!(sent[0].message, "all 1 issues are closed");
 
         let mut open = after.clone();
-        open.not_queued.push(issue(8));
+        open.open_issues.push(8);
         assert!(pushes(&before, &open, DASHBOARD).is_empty());
     }
 
@@ -524,7 +576,7 @@ mod tests {
     fn without_a_dashboard_url_an_item_links_its_issue() {
         let before = running();
         let mut after = before.clone();
-        apply(&mut after, Command::Stop).unwrap();
+        apply(&mut after, Command::Stop { issue: None }).unwrap();
         let sent = pushes(&before, &after, None);
         assert_eq!(
             sent[0].click.as_deref(),

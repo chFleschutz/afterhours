@@ -105,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::HandBack { issue } => {
             client.hand_back(issue).await?;
-            println!("#{issue} is back in the queue.");
+            println!("#{issue} is back with afterhours.");
             answer(&client).await
         }
         Cmd::Install => {
@@ -163,7 +163,11 @@ async fn main() -> anyhow::Result<()> {
             };
             let text = client.text(path).await?;
             println!("{path}\n");
-            print!("{}", transcript::render(&transcript::entries(&text)));
+            if path.ends_with(".log") {
+                println!("{}", text.trim_end());
+            } else {
+                print!("{}", transcript::render(&transcript::entries(&text)));
+            }
             Ok(())
         }
     }
@@ -180,12 +184,13 @@ const LOG_FILE: &str = "afterhours.log";
 /// A log past this size starts a new file; one older file is kept.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Logs to the console and to [`LOG_FILE`].
-fn start_logging(data_dir: &Path) -> anyhow::Result<()> {
+/// Logs to the console and to [`LOG_FILE`]. Only the daemon that has the port may `rotate`
+/// the file: another one may be writing to it.
+fn start_logging(data_dir: &Path, rotate: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("cannot create {}", data_dir.display()))?;
     let path = data_dir.join(LOG_FILE);
-    if std::fs::metadata(&path).is_ok_and(|log| log.len() > MAX_LOG_BYTES) {
+    if rotate && std::fs::metadata(&path).is_ok_and(|log| log.len() > MAX_LOG_BYTES) {
         // Best effort: with the old file in use, the log just goes on in it.
         let _ = std::fs::rename(&path, data_dir.join(format!("{LOG_FILE}.1")));
     }
@@ -227,26 +232,34 @@ async fn find_owner() -> anyhow::Result<String> {
 
 async fn serve(config: Config) -> anyhow::Result<()> {
     let data_dir = config.data_dir()?;
-    start_logging(&data_dir)?;
-    let served = run_daemon(config, data_dir).await;
+    // Before anything else: a second daemon must not touch the first one's log or run log.
+    let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot listen on {addr}; does afterhours run already?"));
+    start_logging(&data_dir, listener.is_ok())?;
+    let served = match listener {
+        Ok(listener) => run_daemon(config, data_dir, listener).await,
+        Err(error) => Err(error),
+    };
     if let Err(error) = &served {
         tracing::error!("the daemon ended: {error:#}");
     }
     served
 }
 
-async fn run_daemon(config: Config, data_dir: PathBuf) -> anyhow::Result<()> {
+async fn run_daemon(
+    config: Config,
+    data_dir: PathBuf,
+    listener: tokio::net::TcpListener,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
     if config.project.repo.trim().is_empty() {
         bail!("no project set up: run `afterhours init` in the project's checkout");
     }
     let Some(checkout) = config.project.path.clone() else {
         bail!("set `[project] path` to the project's checkout (see config.example.toml)");
     };
-    // Before anything else: a second daemon must not touch the first one's run log.
-    let addr = SocketAddr::from(([127, 0, 0, 1], config.server.port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("cannot listen on {addr}; does afterhours run already?"))?;
     let owner = match config.project.owner.clone() {
         Some(owner) => owner,
         None => find_owner().await?,
@@ -301,7 +314,12 @@ async fn run_daemon(config: Config, data_dir: PathBuf) -> anyhow::Result<()> {
     awake::spawn(driver.subscribe());
     tracing::info!(repo = %config.project.repo, %owner, "dashboard at http://{addr}");
 
-    let app = api::router(driver, transcripts, &config.project.repo);
+    let app = api::router(
+        driver,
+        transcripts,
+        &config.project.repo,
+        config.notify.dashboard_url.as_deref(),
+    );
     tokio::select! {
         served = async { axum::serve(listener, app).await } => served?,
         // An open dashboard holds its event stream for good, so nothing waits for it. A

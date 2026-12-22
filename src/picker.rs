@@ -144,6 +144,17 @@ pub fn back_at(issue: &Issue, owner: &str, log: &LastSteps) -> Option<Step> {
     })
 }
 
+/// Whether handing the issue back (removing the owner's assignment and `needs-design`) gives
+/// the driver something to do that it would not do now.
+fn waits_for_hand_back(issue: &Issue, owner: &str, log: &LastSteps) -> bool {
+    let mut back = issue.clone();
+    back.assignees.retain(|login| !same_login(login, owner));
+    back.labels
+        .retain(|label| !label.eq_ignore_ascii_case(NEEDS_DESIGN));
+    let changes = !pickable(issue, owner) && pickable(&back, owner);
+    issue.open && changes && (!has_open_pr(issue) || back_at(&back, owner, log).is_some())
+}
+
 /// Why the driver must not merge the issue's PR on its own although the merge gate would let
 /// it through: the run log says the owner stopped it, or its review never finished.
 pub fn unfinished(last: Option<&StepRecord>) -> Option<&'static str> {
@@ -334,6 +345,10 @@ pub struct Groups {
     pub not_queued: Vec<IssueRef>,
     /// The open issues labelled `needs-design`: their question is not answered yet.
     pub asking: Vec<u64>,
+    /// Every open issue of the milestone.
+    pub open: Vec<u64>,
+    /// The open issues the driver takes again only when the owner hands them back.
+    pub hand_back: Vec<u64>,
 }
 
 /// Sorts the milestone's issues into [`Groups`].
@@ -383,6 +398,10 @@ pub fn groups(
     };
     for issue in sorted {
         if issue.open {
+            groups.open.push(issue.number);
+            if waits_for_hand_back(issue, owner, log) {
+                groups.hand_back.push(issue.number);
+            }
             if issue.has_label(NEEDS_DESIGN) {
                 groups.asking.push(issue.number);
             }
@@ -1253,6 +1272,25 @@ mod tests {
     }
 
     #[test]
+    fn only_an_issue_the_driver_would_take_again_can_be_handed_back() {
+        let assigned = |number: u64| {
+            let mut issue = waiting_pr_on(number, "feat/x", MAIN);
+            issue.assignees = vec![OWNER.to_owned()];
+            issue
+        };
+        let mut asking = issue(3, OWNER);
+        asking.labels = vec![NEEDS_DESIGN.to_owned()];
+        let mut theirs = issue(4, OWNER);
+        theirs.assignees = vec!["alice".to_owned()];
+        // #1 has a PR from an earlier run, #2 one the driver never worked on; #5 is ready.
+        let issues = [assigned(1), assigned(2), asking, theirs, issue(5, OWNER)];
+        let log = log(&[(1, Step::Ci, Some(Outcome::Done))]);
+        let groups = super::groups(&issues, "M1", OWNER, &[], &log);
+        assert_eq!(groups.open, [1, 2, 3, 4, 5]);
+        assert_eq!(groups.hand_back, [1, 3]);
+    }
+
+    #[test]
     fn every_other_open_issue_is_not_queued_with_the_reason() {
         let mut assigned = issue(1, OWNER);
         assigned.assignees = vec![OWNER.to_owned()];
@@ -1277,7 +1315,11 @@ mod tests {
                 not_queued: Vec::new(),
                 ..groups
             },
-            Groups::default()
+            Groups {
+                open: vec![1, 2, 3],
+                hand_back: vec![1],
+                ..Groups::default()
+            }
         );
     }
 

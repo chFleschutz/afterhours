@@ -1,9 +1,9 @@
 //! The CLI side: calls the daemon's localhost API and renders the terminal status view.
 
 use std::fmt::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 
 use crate::model::{
     DashboardState, IssueRef, NeedsYouKind, RunState, StartRequest, Step, StepEntry, StepOutcome,
@@ -19,7 +19,11 @@ impl Client {
     pub fn new(base: String) -> Self {
         Self {
             base,
-            http: reqwest::Client::new(),
+            // The daemon takes connections before it answers: at a logon it first waits for gh.
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(45))
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -29,7 +33,7 @@ impl Client {
             .get(self.url("/api/state"))
             .send()
             .await
-            .with_context(|| self.unreachable())?;
+            .map_err(|error| self.unreachable(error))?;
         Ok(response.error_for_status()?.json().await?)
     }
 
@@ -52,7 +56,7 @@ impl Client {
             .get(self.url(&path))
             .send()
             .await
-            .with_context(|| self.unreachable())?;
+            .map_err(|error| self.unreachable(error))?;
         Ok(response.error_for_status()?.json().await?)
     }
 
@@ -63,7 +67,7 @@ impl Client {
             .get(self.url(path))
             .send()
             .await
-            .with_context(|| self.unreachable())?;
+            .map_err(|error| self.unreachable(error))?;
         Ok(response.error_for_status()?.text().await?)
     }
 
@@ -82,7 +86,10 @@ impl Client {
     }
 
     async fn finish(&self, request: reqwest::RequestBuilder) -> anyhow::Result<()> {
-        let response = request.send().await.with_context(|| self.unreachable())?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| self.unreachable(error))?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -98,11 +105,14 @@ impl Client {
         format!("{}{path}", self.base)
     }
 
-    fn unreachable(&self) -> String {
-        format!(
-            "cannot reach the daemon at {}; is `afterhours serve` running?",
-            self.base
-        )
+    fn unreachable(&self, error: reqwest::Error) -> anyhow::Error {
+        let base = &self.base;
+        let what = if error.is_timeout() && !error.is_connect() {
+            format!("the daemon at {base} does not answer; it may still be starting")
+        } else {
+            format!("cannot reach the daemon at {base}; is `afterhours serve` running?")
+        };
+        anyhow::Error::new(error).context(what)
     }
 }
 

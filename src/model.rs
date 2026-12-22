@@ -154,6 +154,12 @@ pub struct DashboardState {
     pub done: Vec<IssueRef>,
     /// Open issues of the milestone the driver will not take as they are, with why.
     pub not_queued: Vec<IssueRef>,
+    /// The open issues of the milestone, whatever group they are in.
+    #[ts(type = "Array<number>")]
+    pub open_issues: Vec<u64>,
+    /// The open issues the driver takes again only when the owner hands them back.
+    #[ts(type = "Array<number>")]
+    pub hand_back: Vec<u64>,
     /// Set while a ready issue waits only because too many PRs wait for the owner.
     pub hold: Option<ReviewHold>,
     /// When the driver last read the milestone from GitHub, in Unix seconds.
@@ -162,6 +168,15 @@ pub struct DashboardState {
     /// Why the last read from GitHub failed; `None` after a good read. The groups keep the
     /// last good read meanwhile.
     pub github_error: Option<String>,
+}
+
+/// Body of `POST /api/stop`, which may also come without one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StopRequest {
+    /// Stop only when this issue still runs.
+    #[ts(type = "number | null")]
+    pub issue: Option<u64>,
 }
 
 /// How a recorded step ended.
