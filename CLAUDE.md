@@ -44,7 +44,7 @@ in `web/`, which the daemon serves (embedded into release builds with rust-embed
 | `src/transcript.rs` | Turns a session's stream-json file into the entries the dashboard's session view shows |
 | `src/awake.rs` | Keeps the PC from sleeping while an issue runs |
 | `src/store.rs` | SQLite run log in the data directory; the driver loads it at startup and writes every command |
-| `src/notify.rs` | ntfy pushes: the pure `pushes` rule (one per new Needs you item, PR waiting for the owner, review-limit wait, finished milestone and pause; the first read after a start is the baseline) and the task that sends them behind the `Notifier` trait (fake for tests) |
+| `src/notify.rs` | ntfy pushes: the rule `Watcher::pushes` (one per new Needs you item, PR waiting for the owner, review-limit wait, finished milestone and pause; the first read after a start is the baseline) and the task that sends them behind the `Notifier` trait (fake for tests) |
 | `src/plugin.rs` | Embeds `plugin/` in release builds and writes it to `<data_dir>/plugin/<version>/`; debug builds use the source folder |
 | `plugin/` | The Claude Code plugin every session loads with `--plugin-dir`: the `implement`, `review` and `fix-ci` skills (`/afterhours:<skill>`) and `skills/implement/ISSUE-FORMAT.md`, the issue body they expect |
 | `.claude/skills/` | Skills for working on afterhours itself, not shipped: `/implement <issue>` takes an issue to a PR for the owner to review |
