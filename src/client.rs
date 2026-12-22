@@ -156,8 +156,8 @@ pub fn render_status(state: &DashboardState, now: u64) -> String {
         let _ = writeln!(out, "GitHub read failed: {error}");
     }
     if let Some(synced_at) = state.synced_at {
-        let minutes = now.saturating_sub(synced_at) / 60;
-        let _ = writeln!(out, "Read from GitHub {minutes} min ago");
+        let read = ago(now.saturating_sub(synced_at));
+        let _ = writeln!(out, "Read from GitHub {read}");
     }
 
     let _ = writeln!(out, "\nNeeds you ({})", state.needs_you.len());
@@ -262,10 +262,12 @@ pub fn render_steps(newest_first: &[StepEntry], now: u64) -> String {
     out
 }
 
-/// How long ago, roughly: "5 min ago", "3 h ago", "2 d ago".
+/// How long ago, roughly: "just now", "5 min ago", "3 h ago", "2 d ago".
 fn ago(seconds: u64) -> String {
     let minutes = seconds / 60;
-    if minutes < 60 {
+    if minutes == 0 {
+        "just now".to_owned()
+    } else if minutes < 60 {
         format!("{minutes} min ago")
     } else if minutes < 48 * 60 {
         format!("{} h ago", minutes / 60)

@@ -70,4 +70,5 @@ no_auto_merge_labels = ["needs-gpu"]
 
 # What a tapped push opens: the dashboard as the phone reaches it (the `tailscale serve`
 # URL). Leave it out and a push about an issue opens the issue on GitHub.
+# The daemon also answers to this host name; without it only to this PC's own and Tailscale's.
 # dashboard_url = "https://<pc>.<tailnet>.ts.net/"

@@ -1313,8 +1313,8 @@ struct CiRound {
 /// What the between-issues pass remembers from one read to the next.
 #[derive(Default)]
 struct Tidy {
-    /// Branches of merged PRs whose worktree is gone.
-    removed: HashSet<String>,
+    /// Merged PRs whose worktree is gone.
+    removed: HashSet<u64>,
     /// `(PR, head)` the driver merged, or tried to, or updated: once per head.
     taken: HashSet<(u64, String)>,
     /// `(PR, base)` the driver moved to a new base.
@@ -1773,7 +1773,9 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                             | MergeDecision::Wait(_) => {}
                         }
                     }
-                    PrState::Merged if !tidy.removed.contains(&pr.head_branch) => {
+                    PrState::Merged
+                        if !tidy.removed.contains(&pr.number) && left_over(issues, log, pr) =>
+                    {
                         self.remove_worktree(issue, pr, tidy).await;
                     }
                     _ => {}
@@ -1799,14 +1801,14 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     branch = %pr.head_branch,
                     "removed the merged PR's worktree"
                 );
-                tidy.removed.insert(pr.head_branch.clone());
+                tidy.removed.insert(pr.number);
                 self.publish(Event::WorktreeGone {
                     issue: issue.number,
                 })
                 .await;
             }
             Ok(Removal::Absent) => {
-                tidy.removed.insert(pr.head_branch.clone());
+                tidy.removed.insert(pr.number);
                 self.publish(Event::WorktreeGone {
                     issue: issue.number,
                 })
@@ -2559,6 +2561,20 @@ fn start_point<'a>(issue: &Issue, branch: &'a str, begin: Stage) -> &'a str {
     } else {
         picker::MAIN
     }
+}
+
+/// Whether the worktree on merged PR `pr`'s branch, if there is one, is the one that PR left
+/// behind. A later PR or an open issue may use the same branch name again.
+fn left_over(issues: &[Issue], log: &LastSteps, pr: &PullRequest) -> bool {
+    let newer = issues
+        .iter()
+        .flat_map(|issue| &issue.pull_requests)
+        .any(|other| other.head_branch == pr.head_branch && other.number > pr.number);
+    let in_use = issues.iter().filter(|issue| issue.open).any(|issue| {
+        log.get(&issue.number)
+            .is_some_and(|step| step.branch.as_deref() == Some(pr.head_branch.as_str()))
+    });
+    !newer && !in_use
 }
 
 /// Where an open PR has to merge once the PR it was stacked on has merged: that one's base.
@@ -5323,5 +5339,62 @@ mod tests {
         assert!(why(&state, 6).contains("closed"));
         assert!(why(&state, 12).contains("PR of issue #3"));
         assert!(why(&state, 99).contains("not an open issue of M1"));
+    }
+    #[tokio::test]
+    async fn a_branch_name_used_again_gets_its_own_worktree_removed() {
+        // #1's PR merged long ago from feat/one; #2 uses the same branch name.
+        let mut second = issue(2, "owner");
+        second.assignees = vec!["owner".to_owned()];
+        let mut pr = green_pr(102);
+        pr.head_branch = "feat/one".to_owned();
+        second.pull_requests = vec![pr];
+        let world = World::new(
+            "branch-again",
+            vec![merged_by_owner(), second],
+            |_| Vec::new(),
+            FakeWorkspace::new("C:/w").with_worktree("feat/one"),
+        )
+        .await;
+        world.driver.send(start("M1")).await.unwrap();
+        wait_until(&world.driver, |state| state.synced_at.is_some()).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(world.workspace.has_worktree("feat/one"), "it is #2's");
+
+        world.github.edit(2, |issue| {
+            issue.open = false;
+            issue.pull_requests[0].state = PrState::Merged;
+        });
+        eventually("the removal", || !world.workspace.has_worktree("feat/one")).await;
+        assert_eq!(
+            world.workspace.removed(),
+            [("feat/one".to_owned(), "abc123".to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_open_issue_keeps_the_worktree_of_its_branch() {
+        let merged = merged_by_owner();
+        let pr = &merged.pull_requests[0];
+        let mut log = LastSteps::new();
+        assert!(left_over(std::slice::from_ref(&merged), &log, pr));
+        log.insert(
+            3,
+            StepRecord {
+                id: 1,
+                issue: 3,
+                step: Step::Implement,
+                attempt: 1,
+                session_id: None,
+                worktree: None,
+                branch: Some(pr.head_branch.clone()),
+                started_at: 1,
+                ended_at: None,
+                outcome: None,
+            },
+        );
+        let mut open = issue(3, "owner");
+        assert!(!left_over(&[merged.clone(), open.clone()], &log, pr));
+        open.open = false;
+        assert!(left_over(&[merged.clone(), open], &log, pr));
     }
 }

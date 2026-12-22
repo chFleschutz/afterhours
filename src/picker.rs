@@ -484,6 +484,14 @@ fn not_queued_note(issue: &Issue, owner: &str, never: &[String], log: &LastSteps
     if issue.has_label(IDEA) {
         return format!("labelled {IDEA}");
     }
+    // GitHub closes the issue some seconds after the merge.
+    let mut merged = issue.pull_requests.iter();
+    if let Some(pr) = merged.find(|pr| pr.state == PrState::Merged) {
+        return format!("PR #{} merged, but the issue is still open", pr.number);
+    }
+    if let Some(pr) = issue.pull_requests.last() {
+        return format!("PR #{} was closed without a merge", pr.number);
+    }
     match issue.author.as_deref() {
         Some(author) if same_login(author, owner) => {
             format!("assigned to {}", issue.assignees.join(", "))
@@ -1269,6 +1277,30 @@ mod tests {
         assert_eq!(groups.needs_you[0].reason, "comment from alice, bob");
         // The flag comes on top: the issue is still ready.
         assert_eq!(numbers(&groups.ready_next), [1, 2]);
+    }
+
+    #[test]
+    fn an_open_issue_whose_pr_is_over_says_so() {
+        let mut merged = waiting_pr_on(1, "feat/x", MAIN);
+        merged.assignees = vec![OWNER.to_owned()];
+        merged.pull_requests[0].state = PrState::Merged;
+        let pr = merged.pull_requests[0].number;
+        let groups = groups(&[merged], "M1", OWNER, &[]);
+        assert_eq!(
+            groups.not_queued[0].note,
+            Some(format!("PR #{pr} merged, but the issue is still open"))
+        );
+
+        let mut closed = waiting_pr_on(2, "feat/y", MAIN);
+        closed.assignees = vec![OWNER.to_owned()];
+        closed.pull_requests[0].state = PrState::Closed;
+        let pr = closed.pull_requests[0].number;
+        let groups = super::groups(&[closed], "M1", OWNER, &[], &LastSteps::new());
+        assert_eq!(
+            groups.not_queued[0].note,
+            Some(format!("PR #{pr} was closed without a merge"))
+        );
+        assert_eq!(groups.hand_back, [2]);
     }
 
     #[test]
