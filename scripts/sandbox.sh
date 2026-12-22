@@ -10,8 +10,11 @@
 #       sandbox daemon can run next to the usual one.
 #   scripts/sandbox.sh issues [owner/name]
 #       Creates the four issues again in an existing sandbox's milestone, for another trial.
-#       Close the earlier trial's PRs and delete their branches and worktrees first: the issues
-#       name the same branches.
+#       Close the earlier trial's PRs and issues, delete their branches and worktrees (the new
+#       issues name the same branches) and run `reset` first.
+#   scripts/sandbox.sh reset [checkout]
+#       Pushes a commit to the sandbox's main that brings the code back to where a trial starts,
+#       without what the earlier trial merged. The README stays.
 #   scripts/sandbox.sh break-main [checkout]   (checkout default: C:/Workspace/repos/afterhours-sandbox)
 #       Pushes a commit to the sandbox's main that makes `tokens` return (word, offset) pairs.
 #       Run it while issue 1's PR is in review: the PR still merges cleanly, its CI turns red
@@ -339,6 +342,21 @@ EOF
   echo "Pushed $(git rev-parse --short HEAD) to main: tokens now returns (word, offset) pairs."
 }
 
+reset_main() {
+  local checkout="${1:-$(default_checkout)}"
+  cd "$checkout"
+  git switch -q main
+  git pull -q --ff-only
+  git rm -rqf textkit tests
+  write_project
+  git checkout -q HEAD -- README.md
+  git add -A
+  git diff --cached --quiet && { echo "main is at the start already"; return; }
+  git commit -qm "Go back to the start for another trial"
+  git push -q origin main
+  echo "Pushed $(git rev-parse --short HEAD) to main: the trial's starting code."
+}
+
 push_main() {
   local checkout="${1:-$(default_checkout)}"
   cd "$checkout"
@@ -355,5 +373,6 @@ case "${1:-}" in
   issues) shift; create_issues "${1:-$(default_repo)}" ;;
   break-main) shift; break_main "$@" ;;
   push-main) shift; push_main "$@" ;;
+  reset) shift; reset_main "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac
