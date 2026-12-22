@@ -6,6 +6,7 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 export default defineConfig({
   plugins: [svelte()],
   server: {
-    proxy: { '/api': 'http://127.0.0.1:7400' },
+    // The host stays the dev server's: the daemon takes commands only from its own origin.
+    proxy: { '/api': { target: 'http://127.0.0.1:7400', changeOrigin: false } },
   },
 });

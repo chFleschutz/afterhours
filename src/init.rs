@@ -16,6 +16,7 @@ use anyhow::{Context, bail};
 
 use crate::config::{Config, DEFAULT_GIT_BASH};
 use crate::github::GraphqlGithub;
+use crate::picker;
 use crate::runner::ClaudeRunner;
 use crate::setup;
 
@@ -31,6 +32,8 @@ pub const INSTRUCTION_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md"];
 pub struct InitPlan {
     /// `owner/name`.
     pub repo: String,
+    /// The `gh` login, when it is signed in.
+    pub owner: Option<String>,
     /// The checkout, with forward slashes.
     pub path: String,
     /// The worktree setup command, when the checkout has one of [`SETUP_CANDIDATES`].
@@ -81,12 +84,20 @@ pub fn render_config(plan: &InitPlan) -> String {
          # GitHub repository the driver works on.\n\
          repo = {}\n\
          \n\
+         # Your GitHub login: only issues you wrote are picked, and a comment from anyone else\n\
+         # is flagged.\n\
+         {}\n\
+         \n\
          # The project's main checkout. Each issue gets a worktree next to it, in\n\
          # <path>.worktrees/.\n\
          path = {}\n\
          \n\
          # The command that makes a new worktree ready to build, run through Git Bash inside it.",
         toml_string(&plan.repo),
+        plan.owner.as_ref().map_or_else(
+            || "# owner = \"your-github-login\"".to_owned(),
+            |owner| format!("owner = {}", toml_string(owner))
+        ),
         toml_string(&plan.path),
     );
     match &plan.setup {
@@ -103,9 +114,16 @@ pub fn render_config(plan: &InitPlan) -> String {
          # How a PR the merge gate lets through is merged: \"merge\", \"squash\" or \"rebase\".\n\
          # merge_method = \"merge\"\n\
          \n\
+         # With this many PRs waiting for you, no new issue starts. 0 means no limit.\n\
+         max_waiting_prs = 3\n\
+         \n\
+         # The prompt that starts an issue's implement session, if the project has its own\n\
+         # command (config.example.toml says what it must do).\n\
+         # implement = \"/afterhours:implement {issue} auto\"\n\
+         \n\
          [notify]\n\
-         # Phone pushes through ntfy: one per new \"needs you\" item and one per pause. The topic\n\
-         # URL works like a password, so pick a long random topic.\n\
+         # Phone pushes through ntfy, when something needs you. The topic URL works like a\n\
+         # password, so pick a long random topic.\n\
          # ntfy_url = \"https://ntfy.sh/<long-random-topic>\"\n",
     );
     text
@@ -193,11 +211,12 @@ pub async fn run(dir: &Path, config_path: &Path, force: bool) -> anyhow::Result<
         .map(|candidate| (*candidate).to_owned());
     let plan = InitPlan {
         repo: repo.clone(),
+        owner: crate::github::gh_login().await.ok(),
         path: root.to_string_lossy().replace('\\', "/"),
         setup,
     };
     let text = render_config(&plan);
-    Config::parse(&text).context("init wrote a config it cannot read back")?;
+    let config = Config::parse(&text).context("init wrote a config it cannot read back")?;
     if let Some(folder) = config_path.parent() {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("cannot create {}", folder.display()))?;
@@ -210,11 +229,37 @@ pub async fn run(dir: &Path, config_path: &Path, force: bool) -> anyhow::Result<
     println!();
     print!("{}", render_checks(&checks(&root, &plan).await));
     println!();
-    println!("Next:");
-    println!("  afterhours serve               run the daemon; dashboard at http://127.0.0.1:7400");
-    println!("  afterhours start <milestone>   work through a milestone's issues");
-    println!("  afterhours install             start the daemon at every logon");
+    let named = crate::config::default_path().is_ok_and(|default| default == config_path);
+    let named = (!named).then_some(config_path);
+    print!("{}", render_next(named, &config.api_base()));
     Ok(())
+}
+
+/// The commands that come after `init`. Each names the config file when it is not the
+/// default one (`config`), which it would not find otherwise.
+pub fn render_next(config: Option<&Path>, dashboard: &str) -> String {
+    let option = config.map_or_else(String::new, |path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        format!(" --config \"{}\"", path.display())
+    });
+    let mut text = "Next:\n".to_owned();
+    for (command, does) in [
+        (
+            "serve",
+            format!("run the daemon; its dashboard is at {dashboard}"),
+        ),
+        (
+            "start \"<milestone>\"",
+            "work through a milestone's issues, or start it from the dashboard".to_owned(),
+        ),
+        (
+            "install",
+            "start the daemon at every logon instead of by hand".to_owned(),
+        ),
+    ] {
+        let _ = writeln!(text, "  afterhours{option} {command}\n      {does}");
+    }
+    text
 }
 
 async fn checks(root: &Path, plan: &InitPlan) -> Vec<Check> {
@@ -246,6 +291,17 @@ async fn checks(root: &Path, plan: &InitPlan) -> Vec<Check> {
             "install Git for Windows, or set `git_bash` in the config",
         )
     });
+    let main = format!("origin/{}", picker::MAIN);
+    checks.push(
+        match git(root, &["rev-parse", "--verify", "--quiet", &main]) {
+            Ok(_) => Check::ok(format!("worktrees branch from {main}")),
+            Err(_) => Check::fail(
+                format!("no {main} in this checkout"),
+                "afterhours branches from `main` and merges into it: run `git fetch origin`, or \
+             rename the default branch on GitHub",
+            ),
+        },
+    );
     checks.push(match &plan.setup {
         Some(setup) => Check::ok(format!("worktree setup: {setup}")),
         None => Check::ok("no worktree setup script found; set `setup` if new worktrees need one"),
@@ -346,11 +402,15 @@ mod tests {
     fn the_written_config_reads_back() {
         let plan = InitPlan {
             repo: "o/r".to_owned(),
+            owner: Some("me".to_owned()),
             path: "C:/Work Space/it's \"quoted\" \\ here".to_owned(),
             setup: Some("scripts/setup-worktree.sh".to_owned()),
         };
         let config = Config::parse(&render_config(&plan)).unwrap();
         assert_eq!(config.project.repo, "o/r");
+        assert_eq!(config.project.owner.as_deref(), Some("me"));
+        assert_eq!(config.project.max_waiting_prs, 3);
+        assert_eq!(config.project.implement, crate::config::DEFAULT_IMPLEMENT);
         assert_eq!(
             config.project.path.as_deref(),
             Some(Path::new("C:/Work Space/it's \"quoted\" \\ here"))
@@ -367,12 +427,30 @@ mod tests {
     fn without_a_setup_script_setup_stays_a_comment() {
         let plan = InitPlan {
             repo: "o/r".to_owned(),
+            owner: None,
             path: "C:/r".to_owned(),
             setup: None,
         };
         let text = render_config(&plan);
         assert!(text.contains("# setup = "), "{text}");
-        assert_eq!(Config::parse(&text).unwrap().project.setup, None);
+        let project = Config::parse(&text).unwrap().project;
+        assert_eq!(project.setup, None);
+        assert_eq!(project.owner, None);
+    }
+
+    #[test]
+    fn the_next_steps_name_a_config_that_is_not_the_default() {
+        let default = render_next(None, "http://127.0.0.1:7400");
+        assert!(default.contains("  afterhours serve\n"), "{default}");
+        assert!(default.contains("http://127.0.0.1:7400"), "{default}");
+
+        let path = std::path::absolute("other dir/config.toml").unwrap();
+        let other = render_next(Some(&path), "http://127.0.0.1:7401");
+        for command in ["serve", "start \"<milestone>\"", "install"] {
+            let line = format!("  afterhours --config \"{}\" {command}\n", path.display());
+            assert!(other.contains(&line), "{other}");
+        }
+        assert!(other.contains("http://127.0.0.1:7401"), "{other}");
     }
 
     #[test]

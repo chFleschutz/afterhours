@@ -16,6 +16,9 @@ use rust_embed::RustEmbed;
 /// The plugin's name: sessions call its skills as `/afterhours:<skill>`.
 pub const NAME: &str = "afterhours";
 
+/// The line with which sessions mark what they post, so nobody takes it for the owner's.
+pub const MARK: &str = "<!-- afterhours -->";
+
 #[derive(RustEmbed)]
 #[folder = "plugin/"]
 struct PluginFiles;

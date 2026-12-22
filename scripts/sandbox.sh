@@ -4,33 +4,53 @@
 #
 #   scripts/sandbox.sh create [owner/name] [checkout]
 #       Creates the private repository (default <gh login>/afterhours-sandbox), pushes a tiny
-#       Python project with CI, creates the pipeline's labels and milestone "trial-1" with
-#       three issues, and writes a config of its own (data directory included) next to the
-#       default one, at %LOCALAPPDATA%/afterhours-sandbox/config.toml, with port 7401 so the
-#       sandbox daemon can run next to the usual one.
+#       Python project with CI, creates the pipeline's labels, milestone "trial-1" with four
+#       issues and "trial-2" with two, and writes a config of its own to <checkout>.trial/config.toml, with its
+#       data directory next to it and port 7401, so the sandbox daemon can run next to the usual
+#       one. It is not in %LOCALAPPDATA%, because what a program from the Microsoft Store or the
+#       Claude app writes there, only that program sees.
 #   scripts/sandbox.sh issues [owner/name]
-#       Creates the three issues again in an existing sandbox's milestone, for another trial.
-#       Close the earlier trial's PRs and delete their branches and worktrees first: the issues
-#       name the same branches.
+#       Creates the four issues again in an existing sandbox's milestone, for another trial.
+#       Close the earlier trial's PRs and issues, delete their branches and worktrees (the new
+#       issues name the same branches) and run `reset` first.
+#   scripts/sandbox.sh issues-2 [owner/name]
+#       The same for the two issues of the second milestone, which it creates when missing.
+#       MILESTONE_2=<title> names another one.
+#   scripts/sandbox.sh reset [checkout]
+#       Pushes a commit to the sandbox's main that brings the code back to where a trial starts,
+#       without what the earlier trial merged. The README stays.
 #   scripts/sandbox.sh break-main [checkout]   (checkout default: C:/Workspace/repos/afterhours-sandbox)
 #       Pushes a commit to the sandbox's main that makes `tokens` return (word, offset) pairs.
 #       Run it while issue 1's PR is in review: the PR still merges cleanly, its CI turns red
 #       and the driver's fix-ci path runs.
+#   scripts/sandbox.sh push-main [checkout]
+#       Pushes a harmless README commit to the sandbox's main. Run it while issue 1's PR is in
+#       review: the driver must update the branch and wait for CI again before it merges, although
+#       GitHub itself would allow the merge.
 #
-# The milestone's issues and the ending each one should reach:
+# The first milestone's issues and the ending each one should reach:
 #   1  Add `top_words`        auto-merge         merged by the driver
 #   2  Publish version 0.2.0  hazardous run      stopped with a question (needs-design)
 #   3  Add a `--top` option   blocked by 1       waiting for the owner's merge
+#   4  Count the lines        after the others   waiting for the owner's merge; with
+#                                                `max_waiting_prs = 1` in the config it starts only
+#                                                once issue 3's PR is merged or closed
+# The second milestone, to queue behind the first or to run beside it:
+#   5  Add `longest_word`     auto-merge         merged by the driver
+#   6  Add `unique_words`     auto-merge         merged too; both add code at the same place, so
+#                                                run at once the later one conflicts, and a session
+#                                                resolves that before the merge
 #
-# Then: afterhours --config "$LOCALAPPDATA/afterhours-sandbox/config.toml" serve
-#       afterhours --config "$LOCALAPPDATA/afterhours-sandbox/config.toml" start trial-1
+# Then: afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml serve
+#       afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml start trial-1
 set -euo pipefail
 
 MILESTONE="trial-1"
+MILESTONE_2="${MILESTONE_2:-trial-2}"
 
 default_repo() { echo "$(gh api user --jq .login)/afterhours-sandbox"; }
 default_checkout() { echo "C:/Workspace/repos/afterhours-sandbox"; }
-config_dir() { echo "${LOCALAPPDATA:?LOCALAPPDATA is not set}/afterhours-sandbox"; }
+config_dir() { echo "${1:-$(default_checkout)}.trial"; }
 
 write_project() {
   mkdir -p textkit tests scripts .github/workflows .claude
@@ -229,6 +249,66 @@ Branch `feat/cli-top` · size S
 EOF
 }
 
+issue_line_count() {
+  cat <<'EOF'
+Branch `feat/line-count` · size S
+
+**Problem:** textkit cannot count lines.
+
+**Content:**
+- `line_count(text: str) -> int` in a new `textkit/lines.py`: how many lines `text` has.
+- Tests in `tests/test_lines.py`.
+
+**Decisions:**
+- A last line without a newline counts; an empty text has 0 lines.
+
+**Out of scope:** the command line.
+
+**Done when:** `line_count("a\nb") == 2`, `line_count("a\nb\n") == 2` and the tests pass.
+
+**Verification:** defaults
+EOF
+}
+
+issue_longest_word() {
+  cat <<'EOF'
+Branch `feat/longest-word` · size S
+
+**Problem:** textkit cannot say what the longest word of a text is.
+
+**Content:**
+- `longest_word(text: str) -> str` at the end of `textkit/words.py`: the longest word of `text`, the first one among equals.
+- A test at the end of `tests/test_words.py`.
+
+**Decisions:**
+- A text without words returns an empty string.
+
+**Out of scope:** the command line.
+
+**Done when:** `longest_word("a bcd efg") == "bcd"` and the tests pass.
+
+**Verification:** defaults
+EOF
+}
+
+issue_unique_words() {
+  cat <<'EOF'
+Branch `feat/unique-words` · size S
+
+**Problem:** textkit cannot say how many different words a text has.
+
+**Content:**
+- `unique_words(text: str) -> int` at the end of `textkit/words.py`: how many different words `text` has.
+- A test at the end of `tests/test_words.py`.
+
+**Out of scope:** the command line.
+
+**Done when:** `unique_words("a b A") == 2` and the tests pass.
+
+**Verification:** defaults
+EOF
+}
+
 create() {
   local repo="${1:-$(default_repo)}" checkout="${2:-$(default_checkout)}"
   [ -e "$checkout" ] && { echo "$checkout exists already" >&2; exit 1; }
@@ -245,7 +325,7 @@ create() {
     git push -qu origin main
   )
 
-  local dir; dir="$(config_dir)"
+  local dir; dir="$(config_dir "$checkout")"
   mkdir -p "$dir"
   (cd "$checkout" && afterhours --config "$dir/config.toml" init --force)
   # Its own run log, transcripts and port, apart from the usual daemon's.
@@ -256,11 +336,27 @@ create() {
   gh api "repos/$repo/milestones" -f title="$MILESTONE" \
     -f description="afterhours trial: one merge, one question, one PR waiting for the owner" >/dev/null
   create_issues "$repo"
+  create_second_issues "$repo"
 }
 
-# The milestone's three issues, issue 3 blocked by issue 1.
+# The second milestone's two issues, which change the same place in the same files.
+create_second_issues() {
+  local repo="$1" body five six
+  gh api "repos/$repo/milestones" --paginate --jq '.[].title' | tr -d '\r' | grep -xF "$MILESTONE_2" >/dev/null \
+    || gh api "repos/$repo/milestones" -f title="$MILESTONE_2" \
+      -f description="afterhours trial: two issues that run at once and conflict" >/dev/null
+  body="$(mktemp)"
+  issue_longest_word > "$body"
+  five=$(gh issue create -R "$repo" -m "$MILESTONE_2" -l auto-merge -t "Add \`longest_word\`" -F "$body")
+  issue_unique_words > "$body"
+  six=$(gh issue create -R "$repo" -m "$MILESTONE_2" -l auto-merge -t "Add \`unique_words\`" -F "$body")
+  rm -f "$body"
+  echo "Created $five and $six in milestone $MILESTONE_2."
+}
+
+# The milestone's four issues, issue 3 blocked by issue 1.
 create_issues() {
-  local repo="$1" body one two three id_one
+  local repo="$1" body one two three four id_one
   # gh.exe cannot read bash's <(...) on Windows, so each body goes through a file.
   body="$(mktemp)"
   issue_top_words > "$body"
@@ -270,13 +366,15 @@ create_issues() {
   issue_cli_top > "$body"
   three=$(gh issue create -R "$repo" -m "$MILESTONE" \
     -t "Add a \`--top\` option to the command line" -F "$body")
+  issue_line_count > "$body"
+  four=$(gh issue create -R "$repo" -m "$MILESTONE" -t "Count the lines of a text" -F "$body")
   rm -f "$body"
   id_one=$(gh api "repos/$repo/issues/${one##*/}" --jq .id)
   gh api -X POST "repos/$repo/issues/${three##*/}/dependencies/blocked_by" \
     -F issue_id="$id_one" >/dev/null
 
   echo
-  echo "Created $one, $two and $three (blocked by ${one##*/}) in milestone $MILESTONE."
+  echo "Created $one, $two, $three (blocked by ${one##*/}) and $four in milestone $MILESTONE."
   echo "Config: $(config_dir)/config.toml"
 }
 
@@ -309,9 +407,38 @@ EOF
   echo "Pushed $(git rev-parse --short HEAD) to main: tokens now returns (word, offset) pairs."
 }
 
+reset_main() {
+  local checkout="${1:-$(default_checkout)}"
+  cd "$checkout"
+  git switch -q main
+  git pull -q --ff-only
+  git rm -rqf textkit tests
+  write_project
+  git checkout -q HEAD -- README.md
+  git add -A
+  git diff --cached --quiet && { echo "main is at the start already"; return; }
+  git commit -qm "Go back to the start for another trial"
+  git push -q origin main
+  echo "Pushed $(git rev-parse --short HEAD) to main: the trial's starting code."
+}
+
+push_main() {
+  local checkout="${1:-$(default_checkout)}"
+  cd "$checkout"
+  git switch -q main
+  git pull -q --ff-only
+  printf '\nTrial note %s.\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> README.md
+  git commit -qam "Add a trial note to the README"
+  git push -q origin main
+  echo "Pushed $(git rev-parse --short HEAD) to main."
+}
+
 case "${1:-}" in
   create) shift; create "$@" ;;
   issues) shift; create_issues "${1:-$(default_repo)}" ;;
+  issues-2) shift; create_second_issues "${1:-$(default_repo)}" ;;
   break-main) shift; break_main "$@" ;;
+  push-main) shift; push_main "$@" ;;
+  reset) shift; reset_main "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -1,13 +1,14 @@
 //! The CLI side: calls the daemon's localhost API and renders the terminal status view.
 
 use std::fmt::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
-use serde_json::Value;
+use anyhow::bail;
 
 use crate::model::{
-    DashboardState, IssueRef, RunState, StartRequest, Step, StepEntry, StepOutcome,
+    DashboardState, IssueRef, MilestoneState, MoveRequest, NeedsYouItem, NeedsYouKind,
+    ParallelRequest, QueueRequest, ReplyRequest, RunState, StartRequest, Step, StepEntry,
+    StepOutcome, StopRequest,
 };
 
 /// A client of the daemon's API.
@@ -20,7 +21,11 @@ impl Client {
     pub fn new(base: String) -> Self {
         Self {
             base,
-            http: reqwest::Client::new(),
+            // The daemon takes connections before it answers: at a logon it first waits for gh.
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(45))
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -30,16 +35,48 @@ impl Client {
             .get(self.url("/api/state"))
             .send()
             .await
-            .with_context(|| self.unreachable())?;
+            .map_err(|error| self.unreachable(error))?;
         Ok(response.error_for_status()?.json().await?)
     }
 
-    pub async fn start(&self, milestone: &str) -> anyhow::Result<()> {
-        let body = StartRequest {
-            milestone: milestone.to_owned(),
-        };
-        self.finish(self.http.post(self.url("/api/start")).json(&body))
+    /// Runs the pipeline, with `milestone` queued first when it is not yet.
+    pub async fn start(&self, milestone: Option<String>) -> anyhow::Result<()> {
+        self.command("/api/start", &StartRequest { milestone })
             .await
+    }
+
+    pub async fn queue_add(&self, milestone: String) -> anyhow::Result<()> {
+        self.command("/api/queue/add", &QueueRequest { milestone })
+            .await
+    }
+
+    pub async fn queue_remove(&self, milestone: String) -> anyhow::Result<()> {
+        self.command("/api/queue/remove", &QueueRequest { milestone })
+            .await
+    }
+
+    /// Puts a queued milestone first.
+    pub async fn queue_first(&self, milestone: String) -> anyhow::Result<()> {
+        self.command("/api/queue/move", &MoveRequest { milestone, to: 0 })
+            .await
+    }
+
+    pub async fn parallel(&self, issues: u32) -> anyhow::Result<()> {
+        self.command("/api/parallel", &ParallelRequest { issues })
+            .await
+    }
+
+    /// Hands an issue back with a message for its session.
+    pub async fn reply(&self, issue: u64, text: String) -> anyhow::Result<()> {
+        self.command(
+            &format!("/api/issues/{issue}/reply"),
+            &ReplyRequest { text },
+        )
+        .await
+    }
+
+    async fn command(&self, path: &str, body: &impl serde::Serialize) -> anyhow::Result<()> {
+        self.finish(self.http.post(self.url(path)).json(body)).await
     }
 
     /// The newest `limit` steps, of `issue` or of all, newest first.
@@ -53,7 +90,7 @@ impl Client {
             .get(self.url(&path))
             .send()
             .await
-            .with_context(|| self.unreachable())?;
+            .map_err(|error| self.unreachable(error))?;
         Ok(response.error_for_status()?.json().await?)
     }
 
@@ -64,7 +101,7 @@ impl Client {
             .get(self.url(path))
             .send()
             .await
-            .with_context(|| self.unreachable())?;
+            .map_err(|error| self.unreachable(error))?;
         Ok(response.error_for_status()?.text().await?)
     }
 
@@ -72,29 +109,45 @@ impl Client {
         self.finish(self.http.post(self.url("/api/pause"))).await
     }
 
-    pub async fn stop(&self) -> anyhow::Result<()> {
-        self.finish(self.http.post(self.url("/api/stop"))).await
+    /// Stops one issue's session, or everything.
+    pub async fn stop(&self, issue: Option<u64>) -> anyhow::Result<()> {
+        self.command("/api/stop", &StopRequest { issue }).await
+    }
+
+    /// Gives an issue back to the driver.
+    pub async fn hand_back(&self, issue: u64) -> anyhow::Result<()> {
+        let path = format!("/api/issues/{issue}/hand-back");
+        self.finish(self.http.post(self.url(&path))).await
     }
 
     async fn finish(&self, request: reqwest::RequestBuilder) -> anyhow::Result<()> {
-        let response = request.send().await.with_context(|| self.unreachable())?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| self.unreachable(error))?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
         }
         let reason = response.text().await.unwrap_or_default();
-        bail!("the daemon refused ({status}): {reason}")
+        if status == reqwest::StatusCode::CONFLICT && !reason.is_empty() {
+            bail!("{reason}");
+        }
+        bail!("the daemon answered {status}: {reason}")
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
-    fn unreachable(&self) -> String {
-        format!(
-            "cannot reach the daemon at {}; is `afterhours serve` running?",
-            self.base
-        )
+    fn unreachable(&self, error: reqwest::Error) -> anyhow::Error {
+        let base = &self.base;
+        let what = if error.is_timeout() && !error.is_connect() {
+            format!("the daemon at {base} does not answer; it may still be starting")
+        } else {
+            format!("cannot reach the daemon at {base}; is `afterhours serve` running?")
+        };
+        anyhow::Error::new(error).context(what)
     }
 }
 
@@ -105,60 +158,141 @@ pub fn now_unix() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Renders the dashboard groups as plain text, in the dashboard's order.
+/// What `start`, `pause`, `stop`, `queue`, `parallel` and `hand-back` print once the daemon
+/// took them: what happens now.
+pub fn render_answer(state: &DashboardState) -> String {
+    let queue = match state.queue()[..] {
+        [] => "no milestone".to_owned(),
+        ref titles => titles.join(", then "),
+    };
+    let running: Vec<String> = state
+        .running
+        .iter()
+        .map(|r| format!("#{}", r.issue.number))
+        .collect();
+    let now = running.join(", ");
+    match state.run_state {
+        RunState::Pausing if running.is_empty() => {
+            "Pausing: the interrupted issues go on once GitHub is read, then nothing new starts.\n"
+                .to_owned()
+        }
+        RunState::Pausing => {
+            format!("Pausing: {now} will finish first, then nothing new starts.\n")
+        }
+        RunState::Running if running.is_empty() => format!("Running on {queue}.\n"),
+        RunState::Running => format!("Running on {queue}: {now} now.\n"),
+        RunState::Paused => format!("Paused on {queue}.\n"),
+        RunState::Stopped => format!("Stopped on {queue}.\n"),
+        RunState::Idle if state.milestones.is_empty() => "Nothing is queued.\n".to_owned(),
+        RunState::Idle => format!("Not started. Queued: {queue}.\n"),
+    }
+}
+
+/// Renders the dashboard as plain text: what needs the owner, what runs, then each queued
+/// milestone with all its issues.
 pub fn render_status(state: &DashboardState, now: u64) -> String {
     let mut out = String::new();
     let run_state = match state.run_state {
-        RunState::Idle => "idle",
-        RunState::Running => "running",
-        RunState::Pausing => "pausing after the current issue",
-        RunState::Paused => "paused",
-        RunState::Stopped => "stopped",
+        RunState::Idle => "Not started",
+        RunState::Running => "Running",
+        RunState::Pausing => "Pausing after the running issues",
+        RunState::Paused => "Paused",
+        RunState::Stopped => "Stopped",
     };
-    let milestone = state.milestone.as_deref().unwrap_or("none");
-    let _ = writeln!(out, "Milestone: {milestone} ({run_state})");
-    if let Some(error) = &state.github_error {
-        let _ = writeln!(out, "GitHub read failed: {error}");
-    }
-    if let Some(synced_at) = state.synced_at {
-        let minutes = now.saturating_sub(synced_at) / 60;
-        let _ = writeln!(out, "Read from GitHub {minutes} min ago");
-    }
+    let at_once = match state.parallel {
+        1 => "1 issue at a time".to_owned(),
+        n => format!("{n} issues at once"),
+    };
+    let _ = writeln!(out, "{run_state}, {at_once}");
 
     let _ = writeln!(out, "\nNeeds you ({})", state.needs_you.len());
     for item in &state.needs_you {
         let _ = writeln!(out, "  {}", issue_line(&item.issue, Some(&item.reason)));
-    }
-
-    let _ = writeln!(out, "\nRunning now");
-    match &state.running {
-        Some(running) => {
-            let step = step_label(running.step);
-            let minutes = now.saturating_sub(running.step_started_at) / 60;
-            let mut detail = format!("{step}, {minutes} min");
-            if let Some(until) = running.waiting_for_limit_until {
-                let left = until.saturating_sub(now).div_ceil(60);
-                let _ = write!(detail, ", waiting for limit reset ({left} min)");
-            }
-            let _ = writeln!(out, "  {}", issue_line(&running.issue, Some(&detail)));
+        for line in item.question.iter().flat_map(|question| question.lines()) {
+            let _ = writeln!(out, "      | {line}");
         }
-        None => {
-            let _ = writeln!(out, "  nothing");
+        if let Some(next) = what_next(item) {
+            let _ = writeln!(out, "      {next}");
         }
     }
 
-    for (name, issues) in [
-        ("Ready next", &state.ready_next),
-        ("Waiting for your merge", &state.waiting_for_merge),
-        ("Blocked", &state.blocked),
-        ("Done", &state.done),
-    ] {
-        let _ = writeln!(out, "\n{name} ({})", issues.len());
-        for issue in issues {
-            let _ = writeln!(out, "  {}", issue_line(issue, None));
+    let _ = writeln!(out, "\nRunning now ({})", state.running.len());
+    for running in &state.running {
+        let step = step_label(running.step);
+        let minutes = now.saturating_sub(running.step_started_at) / 60;
+        let mut detail = format!("{step}, {minutes} min");
+        if let Some(until) = running.waiting_for_limit_until {
+            let left = until.saturating_sub(now).div_ceil(60);
+            let _ = write!(detail, ", waiting for limit reset ({left} min)");
         }
+        let _ = writeln!(out, "  {}", issue_line(&running.issue, Some(&detail)));
+    }
+
+    if state.milestones.is_empty() {
+        let _ = writeln!(out, "\nNo milestone is queued");
+    }
+    for milestone in &state.milestones {
+        render_milestone(&mut out, milestone, now);
     }
     out
+}
+
+fn render_milestone(out: &mut String, milestone: &MilestoneState, now: u64) {
+    let done = milestone.done.len();
+    let _ = writeln!(
+        out,
+        "\nMilestone {}: {done} of {} issues done",
+        milestone.title,
+        done + milestone.open_issues.len()
+    );
+    if let Some(error) = &milestone.github_error {
+        let _ = writeln!(out, "  GitHub read failed: {error}");
+    }
+    match milestone.synced_at {
+        Some(at) => {
+            let _ = writeln!(out, "  Read from GitHub {}", ago(now.saturating_sub(at)));
+        }
+        None => {
+            let _ = writeln!(out, "  Not read from GitHub yet");
+        }
+    }
+    if let Some(hold) = milestone.hold {
+        let _ = writeln!(
+            out,
+            "  Nothing new starts: {} (the limit is {}). Merge or close one to go on.",
+            hold.reason(),
+            hold.limit
+        );
+    }
+    for (name, issues) in [
+        ("Waiting for your merge", &milestone.waiting_for_merge),
+        ("Ready next", &milestone.ready_next),
+        ("Blocked", &milestone.blocked),
+        ("Not queued", &milestone.not_queued),
+        ("Done", &milestone.done),
+    ] {
+        if issues.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "  {name} ({})", issues.len());
+        for issue in issues {
+            let _ = writeln!(out, "    {}", issue_line(issue, None));
+        }
+    }
+}
+
+/// What the owner can do about a "needs you" item, when its reason does not say.
+fn what_next(item: &NeedsYouItem) -> Option<String> {
+    let issue = item.issue.number;
+    match item.kind {
+        NeedsYouKind::Question => Some(format!(
+            "to answer it: afterhours reply {issue} \"<your answer>\""
+        )),
+        NeedsYouKind::Stopped => Some(format!("to go on with it: afterhours hand-back {issue}")),
+        NeedsYouKind::Failed => Some(format!("to try again: afterhours hand-back {issue}")),
+        NeedsYouKind::Paused => Some("to go on: afterhours start".to_owned()),
+        NeedsYouKind::Comment | NeedsYouKind::MergeRefused | NeedsYouKind::WorktreeKept => None,
+    }
 }
 
 fn step_label(step: Step) -> &'static str {
@@ -202,126 +336,18 @@ pub fn render_steps(newest_first: &[StepEntry], now: u64) -> String {
     out
 }
 
-/// How long ago, roughly: "5 min ago", "3 h ago", "2 d ago".
+/// How long ago, roughly: "just now", "5 min ago", "3 h ago", "2 d ago".
 fn ago(seconds: u64) -> String {
     let minutes = seconds / 60;
-    if minutes < 60 {
+    if minutes == 0 {
+        "just now".to_owned()
+    } else if minutes < 60 {
         format!("{minutes} min ago")
     } else if minutes < 48 * 60 {
         format!("{} h ago", minutes / 60)
     } else {
         format!("{} d ago", minutes / (24 * 60))
     }
-}
-
-/// A `claude` stream-json transcript as readable text: the assistant's words, each tool
-/// call with its main argument, the first line of each tool result, and the session's
-/// result. Lines that are not JSON (`setup.log`) are kept as they are.
-pub fn render_transcript(jsonl: &str) -> String {
-    let mut out = String::new();
-    for line in jsonl.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            let _ = writeln!(out, "{line}");
-            continue;
-        };
-        let content = event["message"]["content"].as_array();
-        match event["type"].as_str() {
-            Some("system") if event["subtype"] == "init" => {
-                let model = event["model"].as_str().unwrap_or("?");
-                let _ = writeln!(out, "-- session started ({model})");
-            }
-            Some("assistant") => {
-                for block in content.into_iter().flatten() {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            let text = block["text"].as_str().unwrap_or_default().trim();
-                            if !text.is_empty() {
-                                let _ = writeln!(out, "{text}");
-                            }
-                        }
-                        Some("tool_use") => {
-                            let name = block["name"].as_str().unwrap_or("tool");
-                            let _ = writeln!(out, "> {name} {}", tool_argument(&block["input"]));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("user") => {
-                for block in content.into_iter().flatten() {
-                    if block["type"] == "tool_result" {
-                        let text = first_line(&tool_result_text(&block["content"]));
-                        let mark = if block["is_error"] == true {
-                            "error: "
-                        } else {
-                            ""
-                        };
-                        let _ = writeln!(out, "  < {mark}{text}");
-                    }
-                }
-            }
-            Some("rate_limit_event") if event["rate_limit_info"]["status"] == "rejected" => {
-                let _ = writeln!(out, "-- usage limit reached");
-            }
-            Some("result") => {
-                let subtype = event["subtype"].as_str().unwrap_or("?");
-                let _ = writeln!(out, "-- result: {subtype}");
-                if let Some(text) = event["result"].as_str() {
-                    let _ = writeln!(out, "{}", text.trim());
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// What a tool call is about: its command, file, pattern or URL, else its input as JSON.
-fn tool_argument(input: &Value) -> String {
-    for key in [
-        "command",
-        "file_path",
-        "pattern",
-        "url",
-        "description",
-        "skill",
-    ] {
-        if let Some(text) = input[key].as_str() {
-            return shorten(text);
-        }
-    }
-    shorten(&input.to_string())
-}
-
-fn tool_result_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-fn first_line(text: &str) -> String {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let first = shorten(lines.next().unwrap_or_default().trim());
-    match lines.count() {
-        0 => first,
-        more => format!("{first} (+{more} lines)"),
-    }
-}
-
-/// At most 160 characters, on one line.
-fn shorten(text: &str) -> String {
-    let one_line = text.replace(['\r', '\n'], " ");
-    if one_line.chars().count() <= 160 {
-        return one_line;
-    }
-    let cut: String = one_line.chars().take(159).collect();
-    format!("{cut}…")
 }
 
 /// One issue: number, title, its PR, note and `detail`, then its link (the PR's when there
@@ -344,6 +370,14 @@ mod tests {
     use super::*;
     use crate::model::{NeedsYouItem, PrLink, RunningIssue};
 
+    /// A state with this one milestone.
+    fn on(milestone: MilestoneState) -> DashboardState {
+        DashboardState {
+            milestones: vec![milestone],
+            ..DashboardState::default()
+        }
+    }
+
     fn issue(number: u64, title: &str) -> IssueRef {
         IssueRef::new(
             number,
@@ -353,51 +387,54 @@ mod tests {
     }
 
     #[test]
-    fn status_lists_the_groups_in_dashboard_order() {
+    fn status_lists_what_needs_the_owner_what_runs_and_every_milestone() {
         let state = DashboardState {
-            milestone: Some("M1".to_owned()),
             run_state: RunState::Running,
+            parallel: 2,
             needs_you: vec![NeedsYouItem {
                 issue: issue(3, "Fix the build"),
+                kind: NeedsYouKind::Question,
                 reason: "question asked".to_owned(),
+                question: Some("Which one?\nA or B".to_owned()),
             }],
-            running: Some(RunningIssue {
+            running: vec![RunningIssue {
                 issue: issue(5, "Add the picker"),
                 step: Step::Review,
                 step_started_at: 1_000,
                 transcript: None,
                 waiting_for_limit_until: None,
-            }),
-            ready_next: vec![issue(6, "Add the store")],
-            ..DashboardState::default()
+            }],
+            milestones: vec![
+                MilestoneState {
+                    ready_next: vec![issue(6, "Add the store")],
+                    open_issues: vec![3, 5, 6],
+                    done: vec![issue(1, "Start")],
+                    ..MilestoneState::new("M1")
+                },
+                MilestoneState::new("M2"),
+            ],
+            talks: Vec::new(),
         };
         let text = render_status(&state, 1_000 + 4 * 60);
-        assert!(text.starts_with("Milestone: M1 (running)\n"));
-        assert!(
-            text.contains("  #3 Fix the build - question asked  https://github.com/o/r/issues/3\n")
-        );
-        assert!(
-            text.contains("  #5 Add the picker - review, 4 min  https://github.com/o/r/issues/5\n")
-        );
-        assert!(
-            text.contains("Ready next (1)\n  #6 Add the store  https://github.com/o/r/issues/6\n")
-        );
         let order = [
-            "Needs you",
-            "Running now",
-            "Ready next",
-            "Waiting for your merge",
-            "Blocked",
-            "Done",
+            "Running, 2 issues at once\n",
+            "Needs you (1)\n  #3 Fix the build - question asked  https://github.com/o/r/issues/3\n",
+            "      | Which one?\n      | A or B\n",
+            "afterhours reply 3",
+            "Running now (1)\n  #5 Add the picker - review, 4 min  https://github.com/o/r/issues/5\n",
+            "Milestone M1: 1 of 4 issues done\n",
+            "  Ready next (1)\n    #6 Add the store  https://github.com/o/r/issues/6\n",
+            "  Done (1)\n",
+            "Milestone M2: 0 of 0 issues done\n",
         ];
-        let positions: Vec<usize> = order.iter().map(|name| text.find(name).unwrap()).collect();
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        let positions: Vec<Option<usize>> = order.iter().map(|part| text.find(part)).collect();
+        assert!(positions.iter().all(Option::is_some), "{text}");
+        assert!(positions.is_sorted(), "{text}");
     }
 
     #[test]
     fn status_shows_prs_notes_and_the_github_read() {
-        let state = DashboardState {
-            milestone: Some("M1".to_owned()),
+        let state = on(MilestoneState {
             waiting_for_merge: vec![IssueRef {
                 pr: Some(PrLink {
                     number: 9,
@@ -411,8 +448,8 @@ mod tests {
             }],
             synced_at: Some(100),
             github_error: Some("GitHub answered 502".to_owned()),
-            ..DashboardState::default()
-        };
+            ..MilestoneState::new("M1")
+        });
         let text = render_status(&state, 100 + 3 * 60);
         assert!(text.contains("GitHub read failed: GitHub answered 502\n"));
         assert!(text.contains("Read from GitHub 3 min ago\n"));
@@ -423,15 +460,59 @@ mod tests {
     }
 
     #[test]
+    fn status_says_that_prs_hold_the_next_issue_back() {
+        let state = on(MilestoneState {
+            hold: Some(crate::model::ReviewHold {
+                waiting: 3,
+                limit: 3,
+            }),
+            ready_next: vec![issue(6, "Add the store")],
+            ..MilestoneState::new("M1")
+        });
+        let text = render_status(&state, 0);
+        assert!(
+            text.contains("Nothing new starts: 3 PRs wait for your review (the limit is 3)."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_command_answers_with_what_happens_now() {
+        let mut state = on(MilestoneState::new("M1"));
+        assert_eq!(render_answer(&state), "Not started. Queued: M1.\n");
+        state.run_state = RunState::Running;
+        state.milestones.push(MilestoneState::new("M2"));
+        assert_eq!(render_answer(&state), "Running on M1, then M2.\n");
+        for number in [5, 6] {
+            state.running.push(RunningIssue {
+                issue: issue(number, "Add the picker"),
+                step: Step::Review,
+                step_started_at: 0,
+                transcript: None,
+                waiting_for_limit_until: None,
+            });
+        }
+        assert_eq!(
+            render_answer(&state),
+            "Running on M1, then M2: #5, #6 now.\n"
+        );
+        state.run_state = RunState::Pausing;
+        assert_eq!(
+            render_answer(&state),
+            "Pausing: #5, #6 will finish first, then nothing new starts.\n"
+        );
+    }
+
+    #[test]
     fn status_shows_a_wait_for_the_usage_limit() {
         let state = DashboardState {
-            running: Some(RunningIssue {
+            running: vec![RunningIssue {
                 issue: issue(5, "Add the picker"),
                 step: Step::Implement,
                 step_started_at: 0,
                 transcript: Some("/api/transcripts/5/implement-1.jsonl".to_owned()),
                 waiting_for_limit_until: Some(600 + 20 * 60),
-            }),
+            }],
             ..DashboardState::default()
         };
         let text = render_status(&state, 600);
@@ -472,52 +553,10 @@ mod tests {
     }
 
     #[test]
-    fn a_transcript_reads_as_text() {
-        let jsonl = [
-            r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s"}"#,
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the issue."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"gh issue view 7","description":"Read it"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"title: Notify\nstate: OPEN\nbody"}]}}"#,
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"C:/repo/src/main.rs"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[{"type":"text","text":"File does not exist."}]}]}}"#,
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
-            r#"{"type":"result","subtype":"success","result":"Opened PR #12."}"#,
-            "",
-        ]
-        .join("\n");
-        assert_eq!(
-            render_transcript(&jsonl),
-            "-- session started (claude-opus-5-5)\n\
-             Reading the issue.\n\
-             > Bash gh issue view 7\n  \
-             < title: Notify (+2 lines)\n\
-             > Read C:/repo/src/main.rs\n  \
-             < error: File does not exist.\n\
-             -- result: success\n\
-             Opened PR #12.\n"
-        );
-    }
-
-    #[test]
-    fn the_recorded_streams_render() {
-        let success =
-            render_transcript(include_str!("../tests/fixtures/stream-json/success.jsonl"));
-        assert!(
-            success.starts_with("-- session started (claude-haiku-5-5)\nok\n"),
-            "{success}"
-        );
-        assert!(success.ends_with("-- result: success\nok\n"), "{success}");
-        let error = render_transcript(include_str!(
-            "../tests/fixtures/stream-json/error-result.jsonl"
-        ));
-        assert!(error.contains("-- result: error"), "{error}");
-        assert_eq!(render_transcript("setup done\n"), "setup done\n");
-        assert_eq!(shorten(&"x".repeat(200)).chars().count(), 160);
-    }
-
-    #[test]
     fn status_says_when_nothing_runs() {
         let text = render_status(&DashboardState::default(), 0);
-        assert!(text.contains("Milestone: none (idle)"));
-        assert!(text.contains("Running now\n  nothing\n"));
+        assert!(text.starts_with("Not started, 1 issue at a time\n"));
+        assert!(text.contains("Running now (0)\n"));
+        assert!(text.contains("No milestone is queued\n"));
     }
 }

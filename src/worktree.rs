@@ -9,10 +9,12 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::github::Issue;
 use crate::runner::{self, CommandEnd, KillSignal};
@@ -105,6 +107,9 @@ pub enum Removal {
 
 /// Makes an issue's worktree ready, and removes it after its PR merged.
 pub trait Workspace: Send + Sync + 'static {
+    /// Where `branch`'s worktree is, or will be.
+    fn path(&self, branch: &str) -> PathBuf;
+
     /// Creates the worktree for `branch` from `base` (`origin/main` or `origin/<branch>`) and
     /// runs the setup in it. A worktree that is already there is used as it is: a stopped
     /// issue's work stays in it for the resume.
@@ -138,6 +143,9 @@ pub struct GitWorkspace {
     pub timeout: Duration,
     /// Where setup logs go: `<logs>/<issue>/setup.log`.
     pub logs: PathBuf,
+    /// One `git` command that changes the checkout at a time: issues that start together
+    /// would find each other's lock files. Setups run side by side.
+    pub changing: Arc<Mutex<()>>,
 }
 
 impl GitWorkspace {
@@ -150,6 +158,26 @@ impl GitWorkspace {
         self.git(&["rev-parse", "--verify", "--quiet", &reference])
             .await
             .is_ok()
+    }
+
+    /// Runs the setup and removes the `unfinished` mark once it is through.
+    async fn set_up(
+        &self,
+        setup: &str,
+        issue: u64,
+        worktree: &Path,
+        unfinished: &Path,
+        kill: KillSignal,
+    ) -> anyhow::Result<Prepared> {
+        if let Some(folder) = unfinished.parent() {
+            tokio::fs::create_dir_all(folder).await?;
+        }
+        tokio::fs::write(unfinished, "").await?;
+        let prepared = self.run_setup(setup, issue, worktree, kill).await?;
+        if matches!(prepared, Prepared::Ready(_)) {
+            tokio::fs::remove_file(unfinished).await?;
+        }
+        Ok(prepared)
     }
 
     async fn run_setup(
@@ -201,6 +229,10 @@ async fn git_in(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 impl Workspace for GitWorkspace {
+    fn path(&self, branch: &str) -> PathBuf {
+        worktree_path(&self.checkout, branch)
+    }
+
     async fn prepare(
         &self,
         issue: u64,
@@ -209,10 +241,22 @@ impl Workspace for GitWorkspace {
         kill: KillSignal,
     ) -> anyhow::Result<Prepared> {
         let path = worktree_path(&self.checkout, branch);
+        // Marks a worktree whose setup has not finished, so one that failed or was stopped is
+        // set up again instead of being taken as ready.
+        let unfinished = self.logs.join(issue.to_string()).join("setup.unfinished");
         if path.exists() {
-            return Ok(Prepared::Ready(path));
+            return match &self.setup {
+                Some(setup) if unfinished.exists() => {
+                    self.set_up(setup, issue, &path, &unfinished, kill).await
+                }
+                _ => Ok(Prepared::Ready(path)),
+            };
         }
+        let changing = self.changing.lock().await;
         self.git(&["fetch", "origin"]).await?;
+        // A worktree folder deleted by hand leaves its registration behind, which would
+        // refuse the new one.
+        self.git(&["worktree", "prune"]).await?;
         let path_text = path
             .to_str()
             .with_context(|| format!("{} is not valid Unicode", path.display()))?;
@@ -230,9 +274,10 @@ impl Workspace for GitWorkspace {
             ])
             .await?;
         }
+        drop(changing);
         match &self.setup {
             Some(setup) if !setup.trim().is_empty() => {
-                self.run_setup(setup, issue, &path, kill).await
+                self.set_up(setup, issue, &path, &unfinished, kill).await
             }
             _ => Ok(Prepared::Ready(path)),
         }
@@ -248,6 +293,7 @@ impl Workspace for GitWorkspace {
                 "the worktree has uncommitted changes".to_owned(),
             ));
         }
+        let _changing = self.changing.lock().await;
         let head = git_in(&path, &["rev-parse", "HEAD"]).await?;
         if head != merged_head {
             // The merged head may be newer (an update-branch on GitHub): fetch it, then the
@@ -336,6 +382,11 @@ pub mod fake {
             self
         }
 
+        /// The owner committed or dropped the work in `branch`'s worktree.
+        pub fn clean(&self, branch: &str) {
+            self.dirty.lock().unwrap().retain(|dirty| dirty != branch);
+        }
+
         pub fn has_worktree(&self, branch: &str) -> bool {
             self.present.lock().unwrap().iter().any(|b| b == branch)
         }
@@ -346,6 +397,10 @@ pub mod fake {
     }
 
     impl Workspace for FakeWorkspace {
+        fn path(&self, branch: &str) -> PathBuf {
+            self.root.join(branch.replace('/', "-"))
+        }
+
         async fn prepare(
             &self,
             issue: u64,
@@ -367,7 +422,7 @@ pub mod fake {
             if !present.iter().any(|b| b == branch) {
                 present.push(branch.to_owned());
             }
-            Ok(Prepared::Ready(self.root.join(branch.replace('/', "-"))))
+            Ok(Prepared::Ready(self.path(branch)))
         }
 
         async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
@@ -492,6 +547,7 @@ mod tests {
             git_bash: PathBuf::from(crate::config::DEFAULT_GIT_BASH),
             timeout: Duration::from_secs(120),
             logs: logs.to_owned(),
+            changing: Arc::default(),
         }
     }
 
@@ -730,7 +786,11 @@ mod tests {
         };
         assert!(path.join("setup-ran.txt").is_file());
 
-        let failing = workspace(checkout, root.path(), Some("echo broken >&2; exit 3"));
+        let failing = workspace(
+            checkout.clone(),
+            root.path(),
+            Some("echo broken >&2; exit 3"),
+        );
         let error = failing
             .prepare(6, "feat/broken", "origin/main", KillSignal::never())
             .await
@@ -740,5 +800,19 @@ mod tests {
             error.contains("exit code 3") && error.contains("broken"),
             "{error}"
         );
+
+        // The worktree is there now, but not ready: the next try sets it up.
+        let fixed = workspace(checkout, root.path(), Some("echo again >> setup-ran.txt"));
+        for _ in 0..2 {
+            let prepared = fixed
+                .prepare(6, "feat/broken", "origin/main", KillSignal::never())
+                .await
+                .unwrap();
+            let Prepared::Ready(path) = prepared else {
+                panic!("killed")
+            };
+            let ran = std::fs::read_to_string(path.join("setup-ran.txt")).unwrap();
+            assert_eq!(ran.lines().count(), 1, "once it went through, never again");
+        }
     }
 }

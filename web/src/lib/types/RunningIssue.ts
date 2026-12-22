@@ -3,7 +3,7 @@ import type { IssueRef } from "./IssueRef";
 import type { Step } from "./Step";
 
 /**
- * The issue the driver is working on now.
+ * An issue the driver is working on now.
  */
 export type RunningIssue = { issue: IssueRef, step: Step, 
 /**

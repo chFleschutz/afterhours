@@ -18,7 +18,7 @@ repo = "owner/aegis-engine"
 # is flagged. Leave it out to use the `gh` login (`gh api user`).
 # owner = "your-github-login"
 
-# How often the driver reads the launched milestone from GitHub, in seconds.
+# How often the driver reads the queued milestones from GitHub, in seconds.
 poll_seconds = 120
 
 # Hard timeout of one claude session, in minutes: when it passes, the session and every
@@ -27,6 +27,19 @@ step_timeout_minutes = 120
 
 # The claude executable. Leave it out to use the first claude.exe or claude.cmd on PATH.
 # claude = "C:/Users/me/.local/bin/claude.exe"
+
+# The prompt that starts an issue's implement session; {issue} is the issue's number. Set it
+# to use the project's own command. The driver appends which worktree, branch and base it made,
+# and the session must keep to this contract:
+#   - work in the current directory on the current branch, and do not rename it;
+#   - end with an open PR against the named base that closes the issue ("Closes #<n>");
+#   - or stop: unassign the issue, comment the question on it and add `needs-design`;
+#   - never merge.
+# implement = "/afterhours:implement {issue} auto"
+
+# With this many PRs of a milestone waiting for the owner, no new issue of it starts until one
+# is merged or closed. 0 means no limit.
+# max_waiting_prs = 3
 
 # The project's main checkout. Each issue gets a worktree next to it, in
 # <path>.worktrees/<branch with / as ->, branched from origin/main (or from the waiting PR's
@@ -49,11 +62,13 @@ no_auto_merge_labels = ["needs-gpu"]
 # merge_method = "merge"
 
 [notify]
-# Phone pushes through ntfy: one per new "needs you" item and one per pause. Leave ntfy_url
+# Phone pushes through ntfy: when an issue needs you, when a PR waits for your merge, when the
+# pipeline pauses or waits for your reviews, and when the milestone is done. Leave ntfy_url
 # out to send none. The topic URL works like a password: anyone who knows it reads the
 # pushes, so pick a long random topic and keep it in config.toml only.
 # ntfy_url = "https://ntfy.sh/<long-random-topic>"
 
 # What a tapped push opens: the dashboard as the phone reaches it (the `tailscale serve`
 # URL). Leave it out and a push about an issue opens the issue on GitHub.
+# The daemon also answers to this host name; without it only to this PC's own and Tailscale's.
 # dashboard_url = "https://<pc>.<tailnet>.ts.net/"
