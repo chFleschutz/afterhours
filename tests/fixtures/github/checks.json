@@ -1,0 +1,52 @@
+{
+  "cancelled": {
+    "state": "FAILURE",
+    "contexts": {
+      "totalCount": 6,
+      "nodes": [
+        { "name": "Detect code changes", "status": "COMPLETED", "conclusion": "CANCELLED", "checkSuite": {"workflowRun": {"runNumber": 1211, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Format", "status": "COMPLETED", "conclusion": "CANCELLED", "checkSuite": {"workflowRun": {"runNumber": 1211, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Pick shards", "status": "COMPLETED", "conclusion": "CANCELLED", "checkSuite": {"workflowRun": {"runNumber": 1211, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Windows (${{ matrix.config }})", "status": "COMPLETED", "conclusion": "CANCELLED", "checkSuite": {"workflowRun": {"runNumber": 1211, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "matrix.lavapipe && 'Device tests' || format('Linux ({0})', matrix.config)", "status": "COMPLETED", "conclusion": "CANCELLED", "checkSuite": {"workflowRun": {"runNumber": 1211, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "CI passed", "status": "COMPLETED", "conclusion": "FAILURE", "checkSuite": {"workflowRun": {"runNumber": 1211, "event": "pull_request", "workflow": {"id": "W_1"}}} }
+      ]
+    }
+  },
+  "draft_then_ready": {
+    "state": "SUCCESS",
+    "contexts": {
+      "totalCount": 15,
+      "nodes": [
+        { "name": "Detect code changes", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1255, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Detect code changes", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Format", "status": "COMPLETED", "conclusion": "SKIPPED", "checkSuite": {"workflowRun": {"runNumber": 1255, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Format", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Pick shards", "status": "COMPLETED", "conclusion": "SKIPPED", "checkSuite": {"workflowRun": {"runNumber": 1255, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Pick shards", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Windows (${{ matrix.config }})", "status": "COMPLETED", "conclusion": "SKIPPED", "checkSuite": {"workflowRun": {"runNumber": 1255, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Windows (debug)", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Windows (release)", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "matrix.lavapipe && 'Device tests' || format('Linux ({0})', matrix.config)", "status": "COMPLETED", "conclusion": "SKIPPED", "checkSuite": {"workflowRun": {"runNumber": 1255, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Linux (debug)", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Linux (release)", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "Device tests (1)", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "CI passed", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1255, "event": "pull_request", "workflow": {"id": "W_1"}}} },
+        { "name": "CI passed", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 1256, "event": "pull_request", "workflow": {"id": "W_1"}}} }
+      ]
+    }
+  },
+  "replaced": {
+    "state": "FAILURE",
+    "contexts": {
+      "totalCount": 5,
+      "nodes": [
+        { "name": "Spelling", "status": "COMPLETED", "conclusion": "CANCELLED", "checkSuite": {"workflowRun": {"runNumber": 114813, "event": "pull_request", "workflow": {"id": "W_2"}}} },
+        { "name": "Format", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 89424, "event": "pull_request", "workflow": {"id": "W_3"}}} },
+        { "name": "Spelling", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": {"workflowRun": {"runNumber": 114814, "event": "pull_request", "workflow": {"id": "W_2"}}} },
+        { "name": "Review bot", "status": "COMPLETED", "conclusion": "SKIPPED", "checkSuite": {"workflowRun": null} },
+        { "context": "Preview", "state": "SUCCESS" }
+      ]
+    }
+  }
+}

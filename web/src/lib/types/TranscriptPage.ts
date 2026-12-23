@@ -2,7 +2,7 @@
 import type { TranscriptEntry } from "./TranscriptEntry";
 
 /**
- * Part of a transcript, as `GET /api/transcripts/{issue}/{file}/entries` answers.
+ * Part of a transcript, as the page follows it.
  */
 export type TranscriptPage = { entries: Array<TranscriptEntry>, 
 /**

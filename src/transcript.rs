@@ -1,18 +1,16 @@
 //! Reads session transcripts (`claude`'s stream-json lines) into entries a person can follow:
 //! what the session said, each tool call with its main argument, the first line of each
-//! output and the final message. The dashboard shows the entries, `afterhours logs` prints
-//! them with [`render`].
+//! output and the final message.
 //!
-//! [`entries`] is the pure rule; [`read_page`] reads a part of a file, so a dashboard that
-//! follows a running session asks only for what was written since.
+//! [`entries`] is the pure rule; [`read_page`] reads a part of a file, so a window that follows
+//! a running session asks only for what was written since.
 
-use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::model::{TranscriptEntry, TranscriptKind, TranscriptPage};
+use crate::model::{Step, TranscriptEntry, TranscriptKind, TranscriptPage};
 
 /// The most entries one page holds; older ones are left out.
 pub const MAX_ENTRIES: usize = 400;
@@ -21,6 +19,47 @@ pub const MAX_ENTRIES: usize = 400;
 /// went wrong around it.
 pub const OWNER: &str = "afterhours_owner";
 pub const NOTE: &str = "afterhours_note";
+
+/// The file with the output of the worktree's setup, beside the issue's transcripts.
+pub const SETUP: &str = "setup.log";
+
+/// How a transcript's name spells the step.
+pub fn step_name(step: Step) -> &'static str {
+    match step {
+        Step::Implement => "implement",
+        Step::Review => "review",
+        Step::Ci => "ci",
+        Step::Finish => "finish",
+    }
+}
+
+/// The name of the transcript of a step's session, such as `implement-1.jsonl`.
+pub fn name(step: Step, attempt: u32) -> String {
+    format!("{}-{attempt}.jsonl", step_name(step))
+}
+
+/// Whether `file` is a name afterhours gives: [`SETUP`] or one of [`name`]'s. Only such files
+/// are read for the window, so nothing else on the PC can be.
+pub fn is_name(file: &str) -> bool {
+    if file == SETUP {
+        return true;
+    }
+    let stem = file.strip_suffix(".jsonl");
+    let Some((step, attempt)) = stem.and_then(|stem| stem.rsplit_once('-')) else {
+        return false;
+    };
+    matches!(step, "implement" | "review" | "ci" | "finish")
+        && !attempt.is_empty()
+        && attempt.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Where the issue's file `name` is: `<data_dir>/transcripts/<issue>/<name>`.
+pub fn path(data_dir: &Path, issue: u64, name: &str) -> PathBuf {
+    data_dir
+        .join("transcripts")
+        .join(issue.to_string())
+        .join(name)
+}
 
 /// Adds a line of afterhours' own to the transcript that is there already.
 pub async fn append(path: &Path, kind: &str, text: &str) -> std::io::Result<()> {
@@ -131,7 +170,7 @@ fn read_event(event: &Value, out: &mut Vec<TranscriptEntry>) {
 }
 
 /// What a tool call is about: its command, file, pattern or URL, else its input as JSON.
-fn tool_argument(input: &Value) -> String {
+pub(crate) fn tool_argument(input: &Value) -> String {
     for key in [
         "command",
         "file_path",
@@ -182,24 +221,6 @@ fn shorten(text: &str) -> String {
     format!("{cut}…")
 }
 
-/// The entries as terminal text.
-pub fn render(entries: &[TranscriptEntry]) -> String {
-    let mut out = String::new();
-    for entry in entries {
-        let indent = if entry.nested { "    " } else { "" };
-        let mark = match entry.kind {
-            TranscriptKind::Session => "-- ",
-            TranscriptKind::Owner => "You: ",
-            TranscriptKind::Tool => "> ",
-            TranscriptKind::Output => "  < ",
-            TranscriptKind::Error => "  < error: ",
-            TranscriptKind::Say | TranscriptKind::Result | TranscriptKind::Plain => "",
-        };
-        let _ = writeln!(out, "{indent}{mark}{}", entry.text);
-    }
-    out
-}
-
 /// The entries written to `path` after byte `after`, up to its last complete line. A session
 /// may be writing the file meanwhile: a line it has not finished comes with the next page.
 pub async fn read_page(path: &Path, after: u64) -> std::io::Result<TranscriptPage> {
@@ -228,7 +249,58 @@ pub async fn read_page(path: &Path, after: u64) -> std::io::Result<TranscriptPag
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
+
+    /// The entries as terminal text.
+    fn render(entries: &[TranscriptEntry]) -> String {
+        let mut out = String::new();
+        for entry in entries {
+            let indent = if entry.nested { "    " } else { "" };
+            let mark = match entry.kind {
+                TranscriptKind::Session => "-- ",
+                TranscriptKind::Owner => "You: ",
+                TranscriptKind::Tool => "> ",
+                TranscriptKind::Output => "  < ",
+                TranscriptKind::Error => "  < error: ",
+                TranscriptKind::Say | TranscriptKind::Result | TranscriptKind::Plain => "",
+            };
+            let _ = writeln!(out, "{indent}{mark}{}", entry.text);
+        }
+        out
+    }
+
+    #[test]
+    fn transcripts_are_per_issue_step_and_attempt() {
+        assert_eq!(
+            path(Path::new("D:/data"), 3, &name(Step::Implement, 2)),
+            Path::new("D:/data/transcripts/3/implement-2.jsonl")
+        );
+    }
+
+    #[test]
+    fn only_the_names_afterhours_gives_are_read() {
+        for step in [Step::Implement, Step::Review, Step::Ci, Step::Finish] {
+            assert!(is_name(&name(step, 1)) && is_name(&name(step, 10)));
+        }
+        assert!(is_name(SETUP));
+        for bad in [
+            "",
+            "implement-.jsonl",
+            "implement.jsonl",
+            "x-1.jsonl",
+            "ci-1.json",
+            "../ci-1.jsonl",
+            "..\\ci-1.jsonl",
+            "ci-1.jsonl/..",
+            "ci-1a.jsonl",
+            "ci-\u{661}.jsonl",
+            "Setup.log",
+        ] {
+            assert!(!is_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn a_transcript_reads_as_text() {

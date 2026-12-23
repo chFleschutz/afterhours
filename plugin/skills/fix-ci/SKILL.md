@@ -3,7 +3,7 @@ name: fix-ci
 description: Read the failing checks of a PR's head commit, or its conflicts with the base branch, fix them in a new commit and push. Use with a PR number in the PR's worktree.
 argument-hint: <pr-number>
 disable-model-invocation: true
-allowed-tools: Bash(gh pr view *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh run view *), Bash(gh issue view *), Bash(gh api *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent
+allowed-tools: Bash(gh pr view *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh run view *), Bash(gh issue view *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent
 ---
 
 Fix the failing CI checks of the PR that `$ARGUMENTS` names first (a number or URL) with a new
@@ -15,8 +15,8 @@ the first edit and follow them.
 
 ## Always
 
-- **Never merge** (no `gh pr merge`, by any route), never force-push, never rebase the branch,
-  never rename it. The afterhours driver merges, never an agent.
+- **Never merge** a PR, by any route: that is afterhours' and the owner's part. Never force-push,
+  rebase or rename the branch, and never push to another one.
 - **Work in the current directory on the current branch.** It must be the PR's head branch
   (`git branch --show-current` against `gh pr view <pr> --json headRefName`); if not, stop and say
   so in a PR comment.
@@ -31,16 +31,21 @@ the first edit and follow them.
 - **The owner may talk to you here;** afterhours says so before their words. Answer in this session
   and follow it. Later sessions do not see it, so note a decision that changes the task in a PR
   comment that begins with `Decided with the owner:`.
+- **Leave nothing behind.** Files for your own use (texts to post, notes, logs) go outside the
+  repository: an untracked file keeps the worktree from being removed after the merge. Before your
+  last message, stop every server, watcher and other background program you started, and only those:
+  the session does not end while they run.
 
 ## 1. Read the failures
 
-- `gh pr view <pr> --json headRefName,headRefOid,baseRefName,closingIssuesReferences`;
+- `gh pr view <pr> --json headRefName,headRefOid,baseRefName,body,comments,reviews,closingIssuesReferences`;
   `git fetch origin` and make sure the local branch is at `headRefOid` (behind it:
   `git merge --ff-only origin/<headRefName>`). If the remote head moved past the commit whose
-  checks failed, stop: the driver reads CI again.
-- Read the PR's comments (`gh pr view <pr> --json comments,reviews`). An earlier session may have
-  asked something there: what the issue's author answered since decides how you fix it. Read the
-  issue's comments too: a decision from before the PR is there.
+  checks failed, stop: afterhours reads CI again.
+- Read the PR's comments: an earlier session may have asked something there, and what the issue's
+  author answered since decides how you fix it. Read the issue with its comments too: a decision
+  from before the PR is there. GitHub names no issue for a PR into a milestone's branch: its text
+  says which one it closes. A milestone's own PR closes many: read the ones the failure points to.
 - `gh pr checks <pr> --json name,state,bucket,link` lists the checks; take the ones in bucket
   `fail`. For a GitHub Actions check, its run id is in `link`
   (`…/actions/runs/<run-id>/job/<job-id>`): read `gh run view <run-id> --log-failed`.
@@ -58,8 +63,8 @@ the first edit and follow them.
 
 ## 3. Conflicts with the base branch
 
-- Bring the local branch to `headRefOid` as in section 1, read the PR's comments, and read the PR's
-  issue (`gh issue view <n> --json title,body,comments`): it says what this PR has to keep.
+- Bring the local branch to `headRefOid` and read the PR's comments and its issue as in section 1:
+  they say what this PR has to keep.
 - `git merge origin/<baseRefName>`. For each conflict, find what the other side wanted
   (`git log origin/<baseRefName> --oneline -- <file>` and its PR) and keep the purpose of both
   sides. Never take one side whole because it is quicker, and never undo what the base merged.
@@ -70,5 +75,5 @@ the first edit and follow them.
 
 ## 4. Push and finish
 
-`git push`. Do not wait for the new CI run: the driver does, and counts the attempts. Your last
+`git push`. Do not wait for the new CI run: afterhours does, and counts the attempts. Your last
 message names the checks that failed, the cause, and the commit pushed, or why nothing was.

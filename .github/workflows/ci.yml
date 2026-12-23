@@ -7,7 +7,7 @@ on:
 
 jobs:
   check:
-    # Windows, because the daemon runs there: Job Objects, Git Bash, paths.
+    # Windows, because the app runs there: WebView2, Job Objects, Git Bash, paths.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

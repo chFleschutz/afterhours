@@ -1,0 +1,5 @@
+# A bare command opens a console window on Windows, because the app has no console of its own.
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "it opens a console window: use quiet::command" },
+  { path = "tokio::process::Command::new", reason = "it opens a console window: use quiet::command" },
+]

@@ -1,6 +1,5 @@
 /target
 /web/node_modules
 /web/dist
-# Local config and run data
-/config.toml
-/data
+# Tauri writes these on every build
+/gen

@@ -25,8 +25,8 @@ and never guess.
 - **Never merge, never force-push, never push to `main`.** The owner reviews and merges.
 - `CLAUDE.md`'s conventions apply to every change: rules in pure functions with direct tests,
   GitHub and `claude` behind traits with fakes, a test per "Safety and failures" rule, shared types
-  in `src/model.rs` with regenerated `web/src/lib/types/`, config fields in `config.rs` and
-  `config.example.toml` together, Svelte 5 runes only, Windows first.
+  in `src/model.rs` with regenerated `web/src/lib/types/`, no setup for the owner, Svelte 5 runes
+  only, Windows first.
 
 ## 1. Read the issue
 
@@ -70,7 +70,7 @@ hazardous happens only when it says it is OK to run.
 - Add tests for new logic. A bug fix starts from a failing test, committed with the fix. A check you
   add goes red once: break what it guards and watch it fail before trusting it green.
 - A doc the issue cites changes with the behaviour it describes, in the same PR: `CLAUDE.md`'s
-  layout table, `config.example.toml`, the plugin's skills. For the design doc, ask the owner
+  layout tables, `README.md`, the plugin's skills. For the design doc, ask the owner
   before editing it.
 - File anything unrelated with `gh issue create` and link it in the PR body.
 - **Spec check, before every push:** start a sub-agent with a fresh context (the Agent tool, not a

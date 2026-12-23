@@ -5,15 +5,13 @@
 //! The pipeline depends on the [`Runner`] trait only. [`ClaudeRunner`] is the real one;
 //! tests use [`fake::FakeRunner`] and never start `claude`. What an [`Outcome`] means on
 //! GitHub, and waiting for a usage limit to reset, is the per-issue steps' job.
-//! Design doc: "Each issue", "Safety and failures", "Stack and structure" (Agent sessions and
-//! Hard timeouts rows).
 
 use std::{
-    env,
     ffi::OsString,
     future::Future,
+    io,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Output, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,17 +20,23 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
     sync::{mpsc, watch},
 };
 
-use crate::transcript;
+use crate::{quiet, tools, transcript};
 
+/// How often the runner looks how much of a session's time is over.
+const SLICE: Duration = Duration::from_secs(60);
 /// How long the runner keeps reading a session's output after its process tree ended.
 const DRAIN: Duration = Duration::from_secs(10);
 /// How much of `claude`'s stderr a failed outcome keeps.
 const STDERR_TAIL: usize = 4000;
+/// How long a tool call shows before the next one takes its place.
+const NOW_SHOWS: Duration = Duration::from_secs(1);
+/// The longest text of a tool call, in characters.
+const LONG_NOW: usize = 60;
 
 /// One session to start, or to resume.
 #[derive(Debug, Clone)]
@@ -47,12 +51,54 @@ pub struct RunSpec {
     pub inbox: Inbox,
     /// Passed as `--plugin-dir`: the skills the session may use.
     pub plugin_dir: PathBuf,
-    /// Where the stream goes, line by line; see [`transcript_path`]. Appended to.
+    /// The repository's default branch, which the session must not push to.
+    pub default_branch: String,
+    /// Where the stream goes, line by line; see [`transcript::path`]. Appended to.
     pub transcript: PathBuf,
     /// The hard timeout: when it passes, the whole process tree is ended.
     pub timeout: Duration,
     /// Ends the session early when the owner asks.
     pub kill: KillSignal,
+    /// Hears what the session says while it runs.
+    pub feed: Feed,
+}
+
+/// What a running session tells beside its transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub enum News {
+    /// The tool it calls now, such as `Edit forces.cppm`. At most one comes a second, always
+    /// the last one.
+    Now(String),
+    /// The share of the plan's five hours and of its week that is used, 0 to 100, as far as
+    /// `claude` said.
+    Used {
+        five_hours: Option<f32>,
+        week: Option<f32>,
+    },
+    /// The assistant said something or called a tool, so `claude` works. Comes once.
+    Spoke,
+}
+
+/// Takes the [`News`] of a session. The default one drops them.
+#[derive(Clone, Default)]
+pub struct Feed(Option<Arc<dyn Fn(News) + Send + Sync>>);
+
+impl Feed {
+    pub fn new(take: impl Fn(News) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(take)))
+    }
+
+    pub fn say(&self, news: News) {
+        if let Some(take) = &self.0 {
+            take(news);
+        }
+    }
+}
+
+impl std::fmt::Debug for Feed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Feed")
+    }
 }
 
 /// A message from the owner to a session.
@@ -113,13 +159,15 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// Exit code 0 and a successful result; `result` is the session's final message.
+    /// Exit code 0 and a successful result; `result` has the last message of each of its turns.
     Completed { result: String },
     /// A non-zero exit, an error result or no result at all (a blocked permission in auto
     /// mode ends here too).
     Failed {
         exit_code: Option<i32>,
         error: String,
+        /// What `claude` itself said about it, if it did.
+        said: Option<ClaudeError>,
     },
     /// The hard timeout passed.
     TimedOut,
@@ -127,6 +175,18 @@ pub enum End {
     UsageLimit { resets_at: Option<u64> },
     /// A kill request ended it.
     Killed,
+}
+
+/// Why a session could not go on, as `claude` said it in its stream. Never what only stands in
+/// its stderr: anything can stand there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeError {
+    /// Its words, such as "API Error: 500 Internal server error".
+    pub text: String,
+    /// The category of a failed request, such as `server_error` or `authentication_failed`.
+    pub category: Option<String>,
+    /// The HTTP status of a failed request, when there was an answer at all.
+    pub status: Option<u16>,
 }
 
 /// Starts and resumes `claude` sessions.
@@ -146,22 +206,62 @@ pub trait Runner: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Opens session `session_id` in a terminal window on this PC, for the owner to talk to
-    /// it there. Returns once the window is closed.
-    fn open_terminal(
-        &self,
-        session_id: &str,
-        cwd: &Path,
-        plugin_dir: &Path,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Opens a session in a terminal window on this PC, for the owner to talk to it there.
+    /// Returns once the window is closed.
+    fn open_terminal(&self, terminal: Terminal) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
-/// `<data_dir>/transcripts/<issue>/<step>-<attempt>.jsonl`.
-pub fn transcript_path(data_dir: &Path, issue: u64, step: &str, attempt: u32) -> PathBuf {
-    data_dir
-        .join("transcripts")
-        .join(issue.to_string())
-        .join(format!("{step}-{attempt}.jsonl"))
+/// A session to open in a window. The fields it shares with [`RunSpec`] mean the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terminal {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub plugin_dir: PathBuf,
+    pub default_branch: String,
+}
+
+/// What no session may do, whatever the owner's own settings allow: merge a PR, push by force,
+/// and push to the default branch. Claude Code takes a rule that denies before any that allows,
+/// and an allowed command before its own judgement of it.
+///
+/// The rules go by the text of a command, so they stop what a session would type, not one that
+/// is out to get around them. GitHub's protection of the default branch does not stop that one
+/// either where the owner may bypass it: sessions work with the owner's login.
+fn denied(default_branch: &str) -> Vec<String> {
+    let push_to = [
+        format!("* {default_branch}"),
+        format!("* {default_branch} *"),
+        format!("*:{default_branch}"),
+        format!("*:{default_branch} *"),
+        format!("*refs/heads/{default_branch}"),
+        format!("*refs/heads/{default_branch} *"),
+    ];
+    // `--force` covers `--force-with-lease`; a plus before a branch forces that one. The last two
+    // push every branch.
+    let more = ["*--force*", "-f*", "* -f*", "* +*", "*--all*", "*--mirror*"];
+    let pushes: Vec<String> = more.map(str::to_owned).into_iter().chain(push_to).collect();
+    // Not `git * push`: a commit message may speak of a push to the default branch.
+    let pushes = ["git push", "git -C * push", "git -c * push"]
+        .into_iter()
+        .flat_map(|git| pushes.iter().map(move |rest| format!("{git} {rest}")));
+    let merges = [
+        "gh pr merge *",
+        "gh -R * pr merge *",
+        "gh pr -R * merge *",
+        "gh pr --repo * merge *",
+        "gh api *pulls/*/merge*",
+        "gh api */merges*",
+        "gh api *mergePullRequest*",
+        "gh api *PullRequestAutoMerge*",
+    ];
+    // Reading the branch by the API is fine.
+    let moves = [
+        format!("gh api *PATCH*git/refs/heads/{default_branch}*"),
+        format!("gh api *git/refs/heads/{default_branch}*PATCH*"),
+    ];
+    let merges = merges.map(str::to_owned).into_iter().chain(moves);
+    let both = |command| ["Bash", "PowerShell"].map(|tool| format!("{tool}({command})"));
+    merges.chain(pushes).flat_map(both).collect()
 }
 
 /// The owner's side of a kill request.
@@ -212,23 +312,32 @@ impl KillSignal {
 /// The real runner: `claude -p --input-format stream-json --output-format stream-json
 /// --verbose --permission-mode auto --plugin-dir <dir>` in the worktree, one Job Object per
 /// session. Its stdin stays open until the turn's result, for the owner's messages.
+///
+/// It looks for `claude` before every session: the owner may install or move it meanwhile. A
+/// `.cmd` shim is fine: Rust runs it through `cmd.exe`, and the job holds its children.
 #[derive(Debug, Clone)]
 pub struct ClaudeRunner {
-    program: PathBuf,
+    find: fn() -> Option<PathBuf>,
 }
 
+impl Default for ClaudeRunner {
+    fn default() -> Self {
+        Self {
+            find: tools::find_claude,
+        }
+    }
+}
+
+/// Keeps `claude` from calling a session that finished an error because auto mode's safety check
+/// gave no answer for one of its actions, such as when it timed out. The session went on without
+/// that action and says itself what it could not do.
+const UNCHECKED_IS_NO_ERROR: (&str, &str) = ("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", "1");
+
 impl ClaudeRunner {
-    /// Uses the configured executable, else the first `claude.exe` or `claude.cmd` on `PATH`.
-    /// A `.cmd` shim is fine: Rust runs it through `cmd.exe`, and the job holds its children.
-    pub fn new(configured: Option<&Path>) -> anyhow::Result<Self> {
-        let program = match configured {
-            Some(path) if path.is_file() => path.to_owned(),
-            Some(path) => bail!("the configured claude {} does not exist", path.display()),
-            None => find_on_path(env::var_os("PATH")).context(
-                "cannot find claude on PATH: install Claude Code or set `claude` in the config",
-            )?,
-        };
-        Ok(Self { program })
+    /// Without it the error is the one of a program that is not there.
+    fn program(&self) -> anyhow::Result<PathBuf> {
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "Claude Code is not installed");
+        Ok((self.find)().ok_or_else(missing)?)
     }
 
     async fn session(&self, resume: Option<&str>, spec: RunSpec) -> anyhow::Result<Outcome> {
@@ -236,23 +345,21 @@ impl ClaudeRunner {
         if resume.is_some() {
             there(&spec.cwd)?;
         }
-        let mut command = Command::new(&self.program);
-        command
-            .args(claude_args(&spec, resume))
-            .current_dir(&spec.cwd);
+        let program = self.program()?;
         let session = run_process(
-            command,
+            claude_command(&program, &spec, resume),
             Some(Input {
                 prompt: spec.prompt,
                 says: spec.says,
                 inbox: spec.inbox,
+                feed: spec.feed,
             }),
             &spec.transcript,
             spec.timeout,
             spec.kill,
         )
         .await
-        .with_context(|| format!("cannot run {}", self.program.display()))?;
+        .with_context(|| format!("cannot run {}", program.display()))?;
         Ok(session.outcome())
     }
 }
@@ -270,17 +377,16 @@ impl Runner for ClaudeRunner {
         there(cwd)
     }
 
-    async fn open_terminal(
-        &self,
-        session_id: &str,
-        cwd: &Path,
-        plugin_dir: &Path,
-    ) -> anyhow::Result<()> {
-        there(cwd)?;
-        let mut command = terminal(&self.program, session_id, cwd, plugin_dir)?;
+    async fn open_terminal(&self, terminal: Terminal) -> anyhow::Result<()> {
+        there(&terminal.cwd)?;
+        let mut command = window(&self.program()?, &terminal)?;
         let status = command.status().await.context("cannot open a terminal")?;
         if !status.success() {
-            tracing::info!(session_id, ?status, "the session's terminal is closed");
+            tracing::info!(
+                session_id = terminal.session_id,
+                ?status,
+                "the session's terminal is closed"
+            );
         }
         Ok(())
     }
@@ -294,38 +400,27 @@ fn there(worktree: &Path) -> anyhow::Result<()> {
 }
 
 /// The command that opens the session in a window of its own and waits for it. `start` gives
-/// the window its own console, whatever the daemon's input and output are.
+/// the window its own console, whatever afterhours' input and output are.
 #[cfg(windows)]
-fn terminal(
-    program: &Path,
-    session_id: &str,
-    cwd: &Path,
-    plugin_dir: &Path,
-) -> anyhow::Result<Command> {
-    let line = terminal_line(program, session_id, cwd, plugin_dir)?;
-    let mut command = Command::new("cmd");
+fn window(program: &Path, terminal: &Terminal) -> anyhow::Result<Command> {
+    let line = terminal_line(program, terminal)?;
+    let mut command = quiet::command("cmd");
     command
         .raw_arg(line)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        .stderr(Stdio::null());
     Ok(command)
 }
 
 #[cfg(not(windows))]
-fn terminal(_: &Path, _: &str, _: &Path, _: &Path) -> anyhow::Result<Command> {
+fn window(_: &Path, _: &Terminal) -> anyhow::Result<Command> {
     bail!("a session opens in a terminal on Windows only")
 }
 
-/// `cmd`'s arguments for [`terminal`]. In quotes, `cmd` takes only `"` and `%` as its own.
+/// `cmd`'s arguments for [`window`]. In quotes, `cmd` takes only `"` and `%` as its own.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn terminal_line(
-    program: &Path,
-    session_id: &str,
-    cwd: &Path,
-    plugin_dir: &Path,
-) -> anyhow::Result<String> {
+fn terminal_line(program: &Path, terminal: &Terminal) -> anyhow::Result<String> {
     let quoted = |text: &str| {
         if text.contains(['"', '%', '\r', '\n']) {
             bail!("cannot open a terminal with {text:?}");
@@ -333,12 +428,16 @@ fn terminal_line(
         Ok(format!("\"{}\"", text.trim_end_matches('\\')))
     };
     let path = |path: &Path| quoted(&path.to_string_lossy().replace('/', "\\"));
-    let claude = format!(
-        "{} --resume {} --permission-mode auto --plugin-dir {}",
+    let mut claude = format!(
+        "{} --resume {} --permission-mode auto --plugin-dir {} --disallowedTools",
         path(program)?,
-        quoted(session_id)?,
-        path(plugin_dir)?,
+        quoted(&terminal.session_id)?,
+        path(&terminal.plugin_dir)?,
     );
+    for rule in denied(&terminal.default_branch) {
+        claude.push(' ');
+        claude.push_str(&quoted(&rule)?);
+    }
     // `start` gives a batch file to a `cmd /k` that takes the wrong quotes away and stays open.
     let batch = program
         .extension()
@@ -348,10 +447,20 @@ fn terminal_line(
     } else {
         claude
     };
-    let cwd = path(cwd)?;
+    let cwd = path(&terminal.cwd)?;
     Ok(format!(
         "/d /s /c \"start \"afterhours\" /wait /d {cwd} {claude}\""
     ))
+}
+
+fn claude_command(program: &Path, spec: &RunSpec, resume: Option<&str>) -> Command {
+    let (name, value) = UNCHECKED_IS_NO_ERROR;
+    let mut command = quiet::command(program);
+    command
+        .args(claude_args(spec, resume))
+        .current_dir(&spec.cwd)
+        .env(name, value);
+    command
 }
 
 fn claude_args(spec: &RunSpec, resume: Option<&str>) -> Vec<OsString> {
@@ -374,18 +483,10 @@ fn claude_args(spec: &RunSpec, resume: Option<&str>) -> Vec<OsString> {
         args.push("--resume".into());
         args.push(session_id.into());
     }
+    // Last: it takes every argument after it as a rule.
+    args.push("--disallowedTools".into());
+    args.extend(denied(&spec.default_branch).into_iter().map(Into::into));
     args
-}
-
-fn find_on_path(path: Option<OsString>) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd"]
-    } else {
-        &["claude"]
-    };
-    env::split_paths(&path?)
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
 }
 
 /// How a plain command run by [`run_command`] ended.
@@ -420,6 +521,84 @@ pub async fn run_command(
     })
 }
 
+/// How a command run by [`output_of`] ended.
+#[derive(Debug)]
+pub enum Written {
+    /// It exited; with all that it wrote.
+    Exited(Output),
+    /// It wrote nothing for too long.
+    Silent,
+    Killed,
+}
+
+/// Runs a short command (git) in its own Job Object and returns what it wrote. The command ends
+/// with everything it started when it writes nothing for `patience`, on a kill, and when nobody
+/// waits for it any more, so also with afterhours itself.
+pub async fn output_of(
+    mut command: Command,
+    patience: Duration,
+    mut kill: KillSignal,
+) -> anyhow::Result<Written> {
+    /// The patience is counted in parts: while the PC sleeps, only one of them passes.
+    const PARTS: u32 = 20;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(job::CREATION_FLAGS);
+    let job = job::Job::new().context("cannot create a job object")?;
+    let mut child = command.spawn()?;
+    job.adopt(&child)
+        .context("cannot put the process into its job object")?;
+
+    let mut stdout = child.stdout.take().context("no stdout pipe")?;
+    let mut stderr = child.stderr.take().context("no stderr pipe")?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_open, mut err_open) = (true, true);
+    let mut status = None;
+    let mut silent = 0;
+    let end = loop {
+        if let Some(status) = status
+            && !out_open
+            && !err_open
+        {
+            return Ok(Written::Exited(Output {
+                status,
+                stdout: out,
+                stderr: err,
+            }));
+        }
+        tokio::select! {
+            read = stdout.read_buf(&mut out), if out_open => {
+                out_open = read.is_ok_and(|bytes| bytes > 0);
+                silent = 0;
+            }
+            read = stderr.read_buf(&mut err), if err_open => {
+                err_open = read.is_ok_and(|bytes| bytes > 0);
+                silent = 0;
+            }
+            exited = child.wait(), if status.is_none() => {
+                status = Some(exited?);
+                // What it left behind would keep the pipes open.
+                job.terminate();
+            }
+            () = kill.requested() => break Written::Killed,
+            () = tokio::time::sleep(patience / PARTS) => {
+                silent += 1;
+                if silent == PARTS {
+                    break Written::Silent;
+                }
+            }
+        }
+    };
+    job.terminate();
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    Ok(end)
+}
+
 /// How the process ended, before its output is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcessEnd {
@@ -445,11 +624,12 @@ impl Session {
     }
 }
 
-/// What a session gets on its stdin.
+/// What a session gets on its stdin, and who hears what it says meanwhile.
 struct Input {
     prompt: String,
     says: Vec<String>,
     inbox: Inbox,
+    feed: Feed,
 }
 
 /// Starts `command` inside a new job, writes its stdout to `transcript` and parses it, and
@@ -501,19 +681,27 @@ async fn run_process(
     }
 
     let inbox = input.as_ref().map(|input| input.inbox.clone());
+    let feed = input.as_ref().map(|input| input.feed.clone());
     if let (Some(input), Some(pipe)) = (input, child.stdin.take()) {
         tokio::spawn(write_messages(pipe, input, transcript.to_owned()));
     }
     let stream = Arc::new(Mutex::new(StreamParser::default()));
     let stdout = child.stdout.take().context("no stdout pipe")?;
-    let reader = tokio::spawn(read_stream(stdout, file, stream.clone(), inbox.clone()));
+    let reader = read_stream(
+        stdout,
+        file,
+        stream.clone(),
+        inbox.clone(),
+        feed.unwrap_or_default(),
+    );
+    let reader = tokio::spawn(reader);
     let stderr = Arc::new(Mutex::new(String::new()));
     let stderr_pipe = child.stderr.take().context("no stderr pipe")?;
     let stderr_reader = tokio::spawn(read_tail(stderr_pipe, stderr.clone()));
 
     let end = tokio::select! {
         status = child.wait() => ProcessEnd::Exited(status?.code()),
-        () = tokio::time::sleep(timeout) => ProcessEnd::TimedOut,
+        () = awake_for(timeout) => ProcessEnd::TimedOut,
         () = kill.requested() => ProcessEnd::Killed,
     };
     if let Some(inbox) = &inbox {
@@ -537,6 +725,17 @@ async fn run_process(
         stream,
         stderr,
     })
+}
+
+/// Resolves after this much time in which the PC was awake: its clock goes on while it sleeps,
+/// but the session does not.
+async fn awake_for(mut left: Duration) {
+    while !left.is_zero() {
+        let slice = left.min(SLICE);
+        let began = tokio::time::Instant::now();
+        tokio::time::sleep(slice).await;
+        left = left.saturating_sub(began.elapsed().min(2 * SLICE));
+    }
 }
 
 /// Writes the prompt and then each message of the owner to the session, until the inbox is
@@ -574,10 +773,43 @@ async fn read_stream(
     mut file: fs::File,
     stream: Arc<Mutex<StreamParser>>,
     inbox: Option<Inbox>,
+    feed: Feed,
+) {
+    let (now, mut latest) = watch::channel(String::new());
+    // The last call of a burst shows too, a moment later.
+    let show = async {
+        while latest.changed().await.is_ok() {
+            let text = latest.borrow_and_update().clone();
+            feed.say(News::Now(text));
+            tokio::time::sleep(NOW_SHOWS).await;
+        }
+        std::future::pending().await
+    };
+    let read = read_lines(stdout, &mut file, stream, inbox, |news| match news {
+        News::Now(text) => {
+            now.send_replace(text);
+        }
+        other => feed.say(other),
+    });
+    tokio::select! {
+        () = read => {}
+        () = show => {}
+    }
+    let _ = file.flush().await;
+}
+
+/// Writes each line of the stream to the transcript and reads it.
+async fn read_lines(
+    stdout: impl AsyncRead + Unpin,
+    file: &mut fs::File,
+    stream: Arc<Mutex<StreamParser>>,
+    inbox: Option<Inbox>,
+    tell: impl Fn(News),
 ) {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut writing = true;
+    let mut spoke = false;
     loop {
         line.clear();
         match stdout.read_until(b'\n', &mut line).await {
@@ -589,7 +821,11 @@ async fn read_stream(
             writing = false;
         }
         let mut stream = stream.lock().unwrap();
-        stream.line(&String::from_utf8_lossy(&line));
+        for news in stream.line(&String::from_utf8_lossy(&line)) {
+            if news != News::Spoke || !std::mem::replace(&mut spoke, true) {
+                tell(news);
+            }
+        }
         // The turn is over. What got in before this is still answered.
         if let Some(inbox) = &inbox
             && stream.result.is_some()
@@ -597,7 +833,6 @@ async fn read_stream(
             inbox.close();
         }
     }
-    let _ = file.flush().await;
 }
 
 async fn read_tail(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<String>>) {
@@ -626,10 +861,15 @@ async fn read_tail(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<String>>) {
 pub struct StreamParser {
     pub session_id: Option<String>,
     pub result: Option<ResultLine>,
+    /// The last message of each turn that ended well. A turn may follow the one that has the
+    /// answer: something the session had started ends, or the owner wrote in the last moment.
+    pub answers: Vec<String>,
     /// Set when the usage limit was hit.
     pub usage_limit: Option<UsageLimit>,
-    /// The text of the last API error message, such as "You've hit your session limit".
-    pub api_error: Option<String>,
+    /// The last error it told about, unless the session went on after it.
+    pub error: Option<ClaudeError>,
+    /// An agent that the session started went on after the result: the session waits for it.
+    pub agents_work: bool,
 }
 
 /// The `result` line that ends a session.
@@ -647,10 +887,10 @@ pub struct UsageLimit {
 }
 
 impl StreamParser {
-    /// Reads one line. Lines that are not JSON objects are skipped.
-    pub fn line(&mut self, line: &str) {
+    /// Reads one line, and says what is new in it. Lines that are not JSON objects are skipped.
+    pub fn line(&mut self, line: &str) -> Vec<News> {
         let Ok(event @ Value::Object(_)) = serde_json::from_str::<Value>(line.trim()) else {
-            return;
+            return Vec::new();
         };
         if let Some(id) = ["session_id", "sessionId"]
             .iter()
@@ -681,18 +921,36 @@ impl StreamParser {
             });
         }
 
-        if (event.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
-            || event.get("error").is_some_and(Value::is_string))
-            && let Some(text) = message_text(&event)
-        {
-            self.api_error = Some(text);
+        // Sub-agents have errors, too, but only the session's own ones end it.
+        if event["type"] == "assistant" && is_sub_agents(&event) {
+            self.agents_work = self.result.is_some();
+        } else if is_error_message(&event) {
+            let text = message_text(&event).unwrap_or_default();
+            if text.starts_with(HIT_LIMIT) && self.usage_limit.is_none() {
+                self.usage_limit = Some(UsageLimit { resets_at: None });
+            }
+            self.error = Some(ClaudeError {
+                text,
+                category: string(&event, "error"),
+                status: http_status(&event["apiErrorStatus"]),
+            });
+            self.result = None;
+        } else if is_assistants(&event) {
+            // It went on: the last error did not stop it, and the last result is over.
+            self.error = None;
+            self.result = None;
         }
 
         if event.get("type").and_then(Value::as_str) == Some("result") {
+            self.agents_work = false;
+            let is_error = event["is_error"] == true || is_never_checked(&event);
+            let result = string(&event, "result");
+            let answer = result.clone().filter(|text| !is_error && !text.is_empty());
+            self.answers.extend(answer);
             self.result = Some(ResultLine {
                 subtype: string(&event, "subtype").unwrap_or_default(),
-                is_error: event.get("is_error").and_then(Value::as_bool) == Some(true),
-                result: string(&event, "result"),
+                is_error,
+                result,
                 errors: event
                     .get("errors")
                     .and_then(Value::as_array)
@@ -704,11 +962,19 @@ impl StreamParser {
                     })
                     .unwrap_or_default(),
             });
+            if let Some(text) = self.failure() {
+                let error = self.error.get_or_insert_default();
+                if error.text.is_empty() {
+                    error.text = text;
+                }
+                error.status = error.status.or(http_status(&event["api_error_status"]));
+            }
         }
+        news(&event)
     }
 
     /// The best description of why the session failed.
-    fn error(&self) -> Option<String> {
+    fn failure(&self) -> Option<String> {
         if let Some(result) = &self.result {
             if !result.errors.is_empty() {
                 return Some(result.errors.join("; "));
@@ -719,8 +985,91 @@ impl StreamParser {
                 return Some(text.clone());
             }
         }
-        self.api_error.clone()
+        let text = self.error.as_ref().map(|error| error.text.clone());
+        text.filter(|text| !text.is_empty())
     }
+}
+
+/// How Claude Code begins what it says about a limit of the plan or of the spending.
+const HIT_LIMIT: &str = "You've hit your ";
+
+/// Whether auto mode's safety check does not run in this session at all. Then it could do next to
+/// nothing, however well it ended.
+fn is_never_checked(result: &Value) -> bool {
+    let denials = result["permission_denials"].as_array();
+    let mut denials = denials.into_iter().flatten();
+    denials.any(|denial| denial["auto_mode_unchecked"] == "no_check_in_session")
+}
+
+/// Whether the line is a message in which `claude` tells of an error. Its retries tell of one
+/// too, but they are no messages.
+fn is_error_message(event: &Value) -> bool {
+    event["type"] == "assistant"
+        && (event["isApiErrorMessage"] == true || event["error"].is_string())
+}
+
+/// Whether the line is a message of the assistant. `claude` writes some of its own as such.
+fn is_assistants(event: &Value) -> bool {
+    event["type"] == "assistant"
+        && event["message"]["model"] != "<synthetic>"
+        && !is_error_message(event)
+}
+
+/// Whether a message is a sub-agent's. A skill that the prompt names may run as a fork: its
+/// messages are the session's own.
+fn is_sub_agents(event: &Value) -> bool {
+    let parent = event["parent_tool_use_id"].as_str();
+    parent.is_some_and(|parent| !parent.starts_with("forked-command-"))
+}
+
+fn http_status(value: &Value) -> Option<u16> {
+    value.as_u64().and_then(|status| u16::try_from(status).ok())
+}
+
+/// What a line of the stream tells beside the transcript.
+fn news(event: &Value) -> Vec<News> {
+    match event["type"].as_str() {
+        Some("rate_limit_event") => {
+            let share = |window: &str| {
+                let used = &event["rate_limit_info"]["unifiedWindows"][window]["utilization"];
+                #[allow(clippy::cast_possible_truncation)] // A share.
+                used.as_f64().map(|used| (used * 100.0) as f32)
+            };
+            let (five_hours, week) = (share("five_hour"), share("seven_day"));
+            let known = five_hours.is_some() || week.is_some();
+            known
+                .then_some(News::Used { five_hours, week })
+                .into_iter()
+                .collect()
+        }
+        Some("assistant") if is_assistants(event) => {
+            let blocks = event["message"]["content"].as_array();
+            let mut calls = blocks.into_iter().flatten().filter_map(tool_call);
+            [News::Spoke]
+                .into_iter()
+                .chain(calls.next_back().map(News::Now))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A tool call in a few words: `Edit forces.cppm`, `Bash cargo test`.
+fn tool_call(block: &Value) -> Option<String> {
+    if block["type"] != "tool_use" {
+        return None;
+    }
+    let name = block["name"].as_str()?;
+    let input = &block["input"];
+    let argument = match input["file_path"].as_str().or(input["path"].as_str()) {
+        Some(path) => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+        None => transcript::tool_argument(input),
+    };
+    let text = format!("{name} {argument}");
+    Some(match text.char_indices().nth(LONG_NOW) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    })
 }
 
 fn string(event: &Value, key: &str) -> Option<String> {
@@ -738,30 +1087,34 @@ fn message_text(event: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
-/// The outcome rule: a timeout or kill wins; then a clean success; then the usage limit;
+/// The outcome rule: a kill wins; then a clean success; then the timeout; then the usage limit;
 /// anything else failed.
 fn classify(end: ProcessEnd, stream: &StreamParser, stderr: &str) -> End {
-    let exit_code = match end {
-        ProcessEnd::TimedOut => return End::TimedOut,
+    let clean = match end {
         ProcessEnd::Killed => return End::Killed,
-        ProcessEnd::Exited(code) => code,
+        // Its work is done, only something that it started kept it open, such as a server.
+        ProcessEnd::TimedOut => !stream.agents_work,
+        ProcessEnd::Exited(code) => code == Some(0),
     };
     if let Some(result) = &stream.result
-        && exit_code == Some(0)
+        && clean
         && !result.is_error
         && result.subtype == "success"
     {
         return End::Completed {
-            result: result.result.clone().unwrap_or_default(),
+            result: stream.answers.join("\n\n"),
         };
     }
+    let ProcessEnd::Exited(exit_code) = end else {
+        return End::TimedOut;
+    };
     if let Some(limit) = stream.usage_limit {
         return End::UsageLimit {
             resets_at: limit.resets_at,
         };
     }
     let error = stream
-        .error()
+        .failure()
         .or_else(|| {
             let stderr = stderr.trim();
             (!stderr.is_empty()).then(|| stderr.to_owned())
@@ -770,10 +1123,14 @@ fn classify(end: ProcessEnd, stream: &StreamParser, stderr: &str) -> End {
             Some(result) => format!("the session ended with result {:?}", result.subtype),
             None => "the session ended without a result".to_owned(),
         });
-    End::Failed { exit_code, error }
+    End::Failed {
+        exit_code,
+        error,
+        said: stream.error.clone(),
+    }
 }
 
-/// One Windows Job Object per session, with kill-on-close: closing it, or the daemon dying,
+/// One Windows Job Object per session, with kill-on-close: closing it, or afterhours dying,
 /// ends `claude` and every process it started. The process starts suspended, joins the
 /// job and only then runs, so no child escapes before the assignment.
 #[cfg(windows)]
@@ -938,6 +1295,7 @@ pub mod fake {
         pub prompt: String,
         pub says: Vec<String>,
         pub transcript: PathBuf,
+        pub default_branch: String,
     }
 
     /// What the session does to the world (GitHub, mostly) before it ends.
@@ -949,16 +1307,23 @@ pub mod fake {
         Outcome(Outcome),
         /// Run the effect, then end with the outcome.
         Then(Outcome, Effect),
+        /// End with this outcome before the assistant said a word.
+        Silent(Outcome),
         /// Run until the kill signal fires, then end as killed with this session id.
         UntilKilled { session_id: String },
         /// Run until the owner writes to it, then end with the outcome.
         UntilTold(Outcome),
     }
 
+    /// Says what a call's session does.
+    type Answers = Box<dyn Fn(&Call) -> Script + Send + Sync>;
+
     /// Answers each call with the next scripted answer, and records the calls.
     #[derive(Default)]
     pub struct FakeRunner {
         scripts: Mutex<VecDeque<Script>>,
+        /// Answers once there is no script left.
+        answers: Option<Answers>,
         calls: Mutex<Vec<Call>>,
         told: Mutex<Vec<String>>,
         terminals: Mutex<Vec<(String, PathBuf)>>,
@@ -974,6 +1339,14 @@ pub mod fake {
         pub fn scripted(scripts: impl IntoIterator<Item = Script>) -> Self {
             Self {
                 scripts: Mutex::new(scripts.into_iter().collect()),
+                ..Self::default()
+            }
+        }
+
+        /// Lets `answers` say what each session does.
+        pub fn answering(answers: impl Fn(&Call) -> Script + Send + Sync + 'static) -> Self {
+            Self {
+                answers: Some(Box::new(answers)),
                 ..Self::default()
             }
         }
@@ -1003,17 +1376,24 @@ pub mod fake {
         }
 
         async fn answer(&self, resume: Option<&str>, spec: RunSpec) -> anyhow::Result<Outcome> {
-            self.calls.lock().unwrap().push(Call {
+            let call = Call {
                 resume: resume.map(str::to_owned),
                 cwd: spec.cwd,
                 prompt: spec.prompt,
                 says: spec.says,
                 transcript: spec.transcript,
-            });
+                default_branch: spec.default_branch,
+            };
+            self.calls.lock().unwrap().push(call.clone());
             let script = self.scripts.lock().unwrap().pop_front();
+            let script = script.or_else(|| self.answers.as_ref().map(|answers| answers(&call)));
+            if !matches!(script, Some(Script::Silent(_)) | None) {
+                spec.feed.say(News::Spoke);
+                spec.feed.say(News::Now("Edit forces.cppm".to_owned()));
+            }
             match script {
                 None => Err(anyhow!("the fake runner has no scripted outcome left")),
-                Some(Script::Outcome(outcome)) => Ok(outcome),
+                Some(Script::Outcome(outcome) | Script::Silent(outcome)) => Ok(outcome),
                 Some(Script::Then(outcome, effect)) => {
                     effect();
                     Ok(outcome)
@@ -1052,8 +1432,8 @@ pub mod fake {
             Ok(())
         }
 
-        async fn open_terminal(&self, id: &str, cwd: &Path, _: &Path) -> anyhow::Result<()> {
-            let opened = (id.to_owned(), cwd.to_owned());
+        async fn open_terminal(&self, terminal: Terminal) -> anyhow::Result<()> {
+            let opened = (terminal.session_id, terminal.cwd);
             self.terminals.lock().unwrap().push(opened);
             self.window.notified().await;
             Ok(())
@@ -1063,6 +1443,8 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use super::*;
     use fake::FakeRunner;
 
@@ -1078,6 +1460,7 @@ mod tests {
     const ERROR_RESULT: &str = include_str!("../tests/fixtures/stream-json/error-result.jsonl");
     const USAGE_LIMIT: &str =
         include_str!("../tests/fixtures/stream-json/usage-limit-session-record.jsonl");
+    const API_ERROR: &str = include_str!("../tests/fixtures/stream-json/api-error.jsonl");
 
     #[test]
     fn a_successful_session_completes_with_its_id_and_result() {
@@ -1103,13 +1486,16 @@ mod tests {
             stream.session_id.as_deref(),
             Some("00000000-0000-0000-0000-000000000000")
         );
+        let words = "No conversation found with session ID: 00000000-0000-0000-0000-000000000000";
         assert_eq!(
             classify(ProcessEnd::Exited(Some(1)), &stream, "noise on stderr"),
             End::Failed {
                 exit_code: Some(1),
-                error: "No conversation found with session ID: \
-                        00000000-0000-0000-0000-000000000000"
-                    .to_owned()
+                error: words.to_owned(),
+                said: Some(ClaudeError {
+                    text: words.to_owned(),
+                    ..ClaudeError::default()
+                })
             }
         );
     }
@@ -1124,8 +1510,12 @@ mod tests {
             })
         );
         assert_eq!(
-            stream.api_error.as_deref(),
-            Some("You've hit your session limit · resets 3:30pm (Europe/Berlin)")
+            stream.error,
+            Some(ClaudeError {
+                text: "You've hit your session limit · resets 3:30pm (Europe/Berlin)".to_owned(),
+                category: Some("rate_limit".to_owned()),
+                status: Some(429)
+            })
         );
         assert_eq!(
             classify(ProcessEnd::Exited(Some(1)), &stream, ""),
@@ -1133,6 +1523,143 @@ mod tests {
                 resets_at: Some(1792589400)
             }
         );
+    }
+
+    #[test]
+    fn a_failure_carries_what_claude_itself_said_about_it() {
+        let end = |stream: &StreamParser, stderr| match classify(
+            ProcessEnd::Exited(Some(1)),
+            stream,
+            stderr,
+        ) {
+            End::Failed { error, said, .. } => (error, said),
+            other => panic!("{other:?}"),
+        };
+        let (error, said) = end(&parse(API_ERROR), "noise on stderr");
+        let words = "API Error: Repeated 529 Overloaded errors.";
+        assert!(error.starts_with(words), "{error}");
+        let said = said.unwrap();
+        assert_eq!(said.text, error);
+        assert_eq!(said.category.as_deref(), Some("overloaded"));
+        assert_eq!(said.status, Some(529));
+
+        // A retry is not the end yet, and stderr says nothing for sure.
+        let retries = API_ERROR.lines().take(3).collect::<Vec<_>>().join("\n");
+        let stderr = "API Error: 529 Overloaded";
+        assert_eq!(end(&parse(&retries), stderr), (stderr.to_owned(), None));
+
+        // A session that went on after the error did not end by it.
+        let after = r#"{"type":"assistant","message":{"model":"claude","content":[]}}"#;
+        let error = API_ERROR.lines().nth(3).unwrap();
+        assert_eq!(parse(&format!("{error}\n{after}")).error, None);
+        // A sub-agent's error is not the session's.
+        let of_an_agent = error.replace(
+            r#""parent_tool_use_id":null"#,
+            r#""parent_tool_use_id":"toolu_1""#,
+        );
+        assert_eq!(parse(&of_an_agent).error, None);
+    }
+
+    #[test]
+    fn a_limit_that_is_only_told_in_words_is_the_usage_limit() {
+        let line = json!({"type": "assistant", "error": "rate_limit", "message": {"content":
+            [{"type": "text", "text": "You've hit your weekly limit · resets Mon 12:00am"}]}});
+        assert_eq!(
+            classify(ProcessEnd::Exited(Some(1)), &parse(&line.to_string()), ""),
+            End::UsageLimit { resets_at: None }
+        );
+    }
+
+    #[test]
+    fn a_line_says_how_much_of_the_plan_is_used() {
+        let mut stream = StreamParser::default();
+        let lines = SUCCESS
+            .lines()
+            .filter(|line| line.contains("rate_limit_event"));
+        let news: Vec<News> = lines.flat_map(|line| stream.line(line)).collect();
+        let used = |five_hours, week| News::Used { five_hours, week };
+        assert_eq!(news[0], used(Some(11.0), Some(49.0)));
+        let week = r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":
+            {"seven_day":{"utilization":0.5}}}}"#;
+        assert_eq!(
+            stream.line(&week.replace('\n', " ")),
+            [used(None, Some(50.0))]
+        );
+        assert_eq!(stream.line(r#"{"type":"rate_limit_event"}"#), []);
+    }
+
+    #[test]
+    fn a_line_says_which_tool_the_session_calls() {
+        let call = |name: &str, input: Value| {
+            let block = json!({"type": "tool_use", "name": name, "input": input});
+            let said = json!({"type": "text", "text": "Now"});
+            let message = json!({"model": "claude", "content": [said, block]});
+            let line = json!({"type": "assistant", "message": message}).to_string();
+            StreamParser::default().line(&line)
+        };
+        let shown = |news: &[News]| match news {
+            [News::Spoke, News::Now(text)] => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        for path in [
+            "C:\\repo\\src\\forces.cppm",
+            "/repo/src/forces.cppm",
+            "forces.cppm",
+        ] {
+            let news = call("Edit", json!({"file_path": path, "old_string": "a"}));
+            assert_eq!(shown(&news), "Edit forces.cppm");
+        }
+        let test = call("Bash", json!({"command": "cargo test\n--lib"}));
+        assert_eq!(shown(&test), "Bash cargo test --lib");
+        let long = call("Bash", json!({"command": "ü".repeat(200)}));
+        assert_eq!(shown(&long).chars().count(), 61);
+    }
+
+    #[test]
+    fn claudes_own_errors_are_no_words_of_the_assistant() {
+        let mut stream = StreamParser::default();
+        for line in [
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[]}}"#,
+            r#"{"type":"assistant","error":"authentication_failed","message":{"content":[]}}"#,
+            r#"{"type":"system","subtype":"init"}"#,
+        ] {
+            assert_eq!(stream.line(line), [], "{line}");
+        }
+        let said = r#"{"type":"assistant","message":{"model":"claude","content":[]}}"#;
+        assert_eq!(stream.line(said), [News::Spoke]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn of_many_tool_calls_in_a_second_the_last_one_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = fs::File::create(dir.path().join("t.jsonl")).await.unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let feed = {
+            let heard = Arc::clone(&heard);
+            Feed::new(move |news| heard.lock().unwrap().push(news))
+        };
+        let (mut to, from) = tokio::io::duplex(4096);
+        let reading = tokio::spawn(read_stream(from, file, Arc::default(), None, feed));
+        let line = |name: &str| {
+            let block = json!({"type": "tool_use", "name": name, "input": {"path": "x"}});
+            format!(
+                "{}\n",
+                json!({"type": "assistant", "message": {"content": [block]}})
+            )
+        };
+        for name in ["A", "B", "C"] {
+            to.write_all(line(name).as_bytes()).await.unwrap();
+        }
+        tokio::time::sleep(NOW_SHOWS * 3).await;
+        to.write_all(line("D").as_bytes()).await.unwrap();
+        tokio::time::sleep(NOW_SHOWS / 2).await;
+        drop(to);
+        reading.await.unwrap();
+        let heard = heard.lock().unwrap().clone();
+        let now = |text: &str| News::Now(format!("{text} x"));
+        assert_eq!(heard.iter().filter(|news| **news == News::Spoke).count(), 1);
+        assert!(heard.len() <= 4, "{heard:?}");
+        assert_eq!(heard[heard.len() - 2..], [now("C"), now("D")]);
     }
 
     #[test]
@@ -1159,30 +1686,130 @@ mod tests {
             classify(ProcessEnd::Exited(Some(0)), &stream, ""),
             End::Failed {
                 exit_code: Some(0),
-                error: "the session ended without a result".to_owned()
+                error: "the session ended without a result".to_owned(),
+                said: None
             }
         );
         assert_eq!(
             classify(ProcessEnd::Exited(Some(3)), &parse(SUCCESS), ""),
             End::Failed {
                 exit_code: Some(3),
-                error: "the session ended with result \"success\"".to_owned()
+                error: "the session ended with result \"success\"".to_owned(),
+                said: None
             }
         );
         assert_eq!(
             classify(ProcessEnd::Exited(None), &StreamParser::default(), "boom\n"),
             End::Failed {
                 exit_code: None,
-                error: "boom".to_owned()
+                error: "boom".to_owned(),
+                said: None
+            }
+        );
+    }
+
+    /// The driver looks there for the word that there was no review.
+    #[test]
+    fn a_result_has_what_the_session_said_at_the_end_of_each_turn() {
+        let lines = [
+            r#"{"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":"Review not done: the skill was refused."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Review not done: the skill was refused."}"#,
+            r#"{"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":"The test run ended, too."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"The test run ended, too."}"#,
+        ];
+        assert_eq!(
+            classify(ProcessEnd::Exited(Some(0)), &parse(&lines.join("\n")), ""),
+            End::Completed {
+                result: "Review not done: the skill was refused.\n\nThe test run ended, too."
+                    .to_owned()
             }
         );
     }
 
     #[test]
-    fn timeout_and_kill_win_over_the_stream() {
-        let stream = parse(SUCCESS);
-        assert_eq!(classify(ProcessEnd::TimedOut, &stream, ""), End::TimedOut);
-        assert_eq!(classify(ProcessEnd::Killed, &stream, ""), End::Killed);
+    fn an_action_that_nobody_could_check_makes_no_session_fail() {
+        let spec = spec(PathBuf::from("t.jsonl"), KillSignal::never());
+        let command = claude_command("claude.exe".as_ref(), &spec, None);
+        let set = command.as_std().get_envs();
+        let set = set.filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)));
+        assert_eq!(set.collect::<Vec<_>>(), [UNCHECKED_IS_NO_ERROR]);
+    }
+
+    /// As the documentation of Claude Code has it. Not recorded.
+    #[test]
+    fn a_session_whose_actions_nobody_checks_has_failed_however_it_ends() {
+        let end = |why: &str| {
+            let line = json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "All good.",
+                "permission_denials": [{"tool_name": "Bash", "auto_mode_unchecked": why}],
+            });
+            classify(ProcessEnd::Exited(Some(0)), &parse(&line.to_string()), "")
+        };
+        let one_action = end("no_verdict");
+        assert!(
+            matches!(one_action, End::Completed { .. }),
+            "{one_action:?}"
+        );
+        let none_at_all = end("no_check_in_session");
+        assert!(matches!(none_at_all, End::Failed { .. }), "{none_at_all:?}");
+    }
+
+    #[test]
+    fn a_kill_wins_over_the_stream_and_a_timeout_over_all_but_a_success() {
+        let end = |end, fixture| classify(end, &parse(fixture), "");
+        assert_eq!(end(ProcessEnd::Killed, SUCCESS), End::Killed);
+        assert!(matches!(
+            end(ProcessEnd::TimedOut, SUCCESS),
+            End::Completed { .. }
+        ));
+        for fixture in ["", ERROR_RESULT, USAGE_LIMIT, API_ERROR] {
+            assert_eq!(end(ProcessEnd::TimedOut, fixture), End::TimedOut);
+        }
+    }
+
+    /// The end of something in the background starts another turn, also after a success.
+    #[test]
+    fn a_time_out_in_a_turn_after_the_result_is_a_time_out() {
+        let first = r#"{"type":"result","subtype":"success","is_error":false,"result":"built"}"#;
+        let agent = r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{}}"#;
+        let next = r#"{"type":"assistant","message":{"model":"claude","content":[]}}"#;
+        let error = API_ERROR.lines().nth(3).unwrap();
+        let last = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
+        let done = |result: &str| End::Completed {
+            result: result.to_owned(),
+        };
+        let end = |end, lines: &[&str]| classify(end, &parse(&lines.join("\n")), "");
+        for on in [agent, next, error] {
+            assert_eq!(end(ProcessEnd::TimedOut, &[first, on]), End::TimedOut);
+            assert_eq!(
+                end(ProcessEnd::TimedOut, &[first, on, last]),
+                done("built\n\ndone")
+            );
+        }
+        // `claude` waits for agents, but not for ever. Then it exits with what it has.
+        let exit = ProcessEnd::Exited(Some(0));
+        assert_eq!(end(exit, &[first, agent]), done("built"));
+        assert!(matches!(end(exit, &[first, next]), End::Failed { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_in_which_the_pc_slept_does_not_count() {
+        let began = tokio::time::Instant::now();
+        awake_for(Duration::from_secs(150)).await;
+        assert_eq!(began.elapsed(), Duration::from_secs(150));
+
+        // The clock jumps by eight hours in the middle of a minute.
+        let left = tokio::spawn(awake_for(Duration::from_secs(2 * 3600)));
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        tokio::time::advance(Duration::from_secs(8 * 3600)).await;
+        let woke = tokio::time::Instant::now();
+        left.await.unwrap();
+        let after = woke.elapsed();
+        assert!(
+            after >= Duration::from_secs(2 * 3600 - 90 - 120),
+            "{after:?}"
+        );
+        assert!(after <= Duration::from_secs(2 * 3600), "{after:?}");
     }
 
     #[test]
@@ -1198,9 +1825,11 @@ mod tests {
             says: Vec::new(),
             inbox: Inbox::default(),
             plugin_dir: PathBuf::from("C:/after hours/plugin"),
+            default_branch: "trunk".to_owned(),
             transcript,
             timeout: Duration::from_secs(5),
             kill,
+            feed: Feed::default(),
         }
     }
 
@@ -1212,48 +1841,161 @@ mod tests {
                 .into_iter()
                 .map(|arg| arg.into_string().unwrap())
                 .collect::<Vec<_>>()
-                .join(" ")
         };
+        let new = args(None);
+        let (flags, rules) = new.split_at(new.len() - denied("trunk").len());
         assert_eq!(
-            args(None),
+            flags.join(" "),
             "-p --input-format stream-json --output-format stream-json --verbose --permission-mode auto \
-             --plugin-dir C:/after hours/plugin"
+             --plugin-dir C:/after hours/plugin --disallowedTools"
         );
-        assert!(args(Some("abc")).ends_with("--plugin-dir C:/after hours/plugin --resume abc"));
+        assert_eq!(rules, denied("trunk"));
+        let resumed = args(Some("abc")).join(" ");
+        assert!(
+            resumed.contains(
+                "--plugin-dir C:/after hours/plugin --resume abc --disallowedTools Bash("
+            ),
+            "{resumed}"
+        );
     }
 
-    #[test]
-    fn transcripts_are_per_issue_step_and_attempt() {
-        assert_eq!(
-            transcript_path(Path::new("D:/data"), 3, "implement", 2),
-            Path::new("D:/data/transcripts/3/implement-2.jsonl")
-        );
-    }
-
-    #[test]
-    fn claude_is_found_on_path_exe_first() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let names = if cfg!(windows) {
-            ["claude.cmd", "claude.exe"]
-        } else {
-            ["claude", "claude"]
+    /// Claude Code's own rule for a pattern: a `*` stands for any text, and one at the end that
+    /// is the only one takes the space before it along.
+    fn matches(pattern: &str, command: &str) -> bool {
+        if let Some(bare) = pattern.strip_suffix(" *")
+            && !bare.contains('*')
+            && bare == command
+        {
+            return true;
+        }
+        let mut parts = pattern.split('*');
+        let Some(mut rest) = command.strip_prefix(parts.next().unwrap()) else {
+            return false;
         };
-        std::fs::write(second.path().join(names[0]), "").unwrap();
-        let path = env::join_paths([first.path(), second.path()]).unwrap();
-        assert_eq!(
-            find_on_path(Some(path.clone())),
-            Some(second.path().join(names[0]))
-        );
-        std::fs::write(second.path().join(names[1]), "").unwrap();
-        assert_eq!(find_on_path(Some(path)), Some(second.path().join(names[1])));
-        assert_eq!(find_on_path(Some(first.path().into())), None);
-        assert_eq!(find_on_path(None), None);
+        let parts: Vec<&str> = parts.collect();
+        let Some((last, middle)) = parts.split_last() else {
+            return rest.is_empty();
+        };
+        for part in middle {
+            let Some(at) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[at + part.len()..];
+        }
+        rest.ends_with(last)
     }
 
     #[test]
-    fn a_missing_configured_claude_is_an_error() {
-        assert!(ClaudeRunner::new(Some(Path::new("does-not-exist/claude.exe"))).is_err());
+    fn a_session_may_not_merge_a_pr_push_by_force_or_push_to_the_default_branch() {
+        let rules = denied("trunk");
+        let stops = |tool: &str, command: &str| {
+            let patterns = rules.iter().filter_map(|rule| {
+                let rule = rule.strip_prefix(tool)?;
+                rule.strip_prefix('(')?.strip_suffix(')')
+            });
+            patterns.into_iter().any(|p| matches(p, command))
+        };
+        for tool in ["Bash", "PowerShell"] {
+            for command in [
+                "gh pr merge",
+                "gh pr merge 12 --squash",
+                "git push --force",
+                "git push --force-with-lease origin feat/x",
+                "git push origin feat/x --force",
+                "git push -f",
+                "git push -u -f origin feat/x",
+                "git push origin feat/x -f",
+                "git push origin +feat/x",
+                "git push origin trunk",
+                "git push -u origin trunk",
+                "git push origin trunk --tags",
+                "git push origin HEAD:trunk",
+                "git push origin HEAD:trunk --no-verify",
+                "git push origin HEAD:refs/heads/trunk",
+                "git push origin --all",
+                "git push --mirror origin",
+                "git -C . push origin trunk",
+                "git -C C:/repos/x.worktrees/feat-a push origin HEAD:trunk",
+                "git -C libs/samples push origin 71e4241:trunk",
+                "git -C libs/samples push --force-with-lease origin feat/x",
+                "git -c core.longpaths=true push origin trunk",
+                "gh -R o/r pr merge 12 --merge",
+                "gh pr -R o/r merge 12",
+                "gh pr --repo o/r merge 12",
+                "gh api -X PUT repos/o/r/pulls/12/merge",
+                "gh api repos/{owner}/{repo}/pulls/12/merge --method PUT",
+                "gh api --method POST repos/o/r/merges -f base=trunk -f head=feat/x",
+                "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+                "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) }'",
+                "gh api -X PATCH repos/o/r/git/refs/heads/trunk -f sha=abc",
+                "gh api repos/o/r/git/refs/heads/trunk --method PATCH -f sha=abc",
+            ] {
+                assert!(stops(tool, command), "{tool}: {command}");
+            }
+            for command in [
+                "gh pr view 12",
+                "gh pr create --base trunk",
+                "git push",
+                "git push -u origin feat/x",
+                "git push --follow-tags origin feat/x",
+                "git push origin HEAD:feat/trunk-lines",
+                "git push origin feat/trunk",
+                "git merge origin/trunk",
+                "git fetch origin trunk",
+                "git commit -m \"Say why a push to trunk is refused\"",
+                "git commit -m \"$(cat <<'EOF'\nPush the menu to trunk\n\n+1 --force\nEOF\n)\"",
+                "git -C C:/x diff origin/trunk...HEAD",
+                "git -C C:/x push",
+                "git -C C:/x push -u origin feat/trunk-menu",
+                "git -C C:/x commit -m \"push the trunk menu\"",
+                "gh api repos/o/r/git/refs/heads/trunk --jq .object.sha",
+                "gh api repos/{owner}/{repo}/issues/5/dependencies/blocked_by --jq '.[]'",
+                "gh api --method POST repos/{owner}/{repo}/pulls/9/reviews --input f.json",
+                "gh api graphql -f id=x -f query='mutation { resolveReviewThread(input: {}) }'",
+                "gh pr view 5 --json mergeable",
+            ] {
+                assert!(!stops(tool, command), "{tool}: {command}");
+            }
+        }
+    }
+
+    /// What a skill allows runs without Claude Code's own judgement of it.
+    #[test]
+    fn no_skill_allows_more_of_the_api_than_it_uses() {
+        let mut used = 0;
+        for name in ["implement", "review", "fix-ci", "finish"] {
+            let file = crate::plugin::source_dir().join(format!("skills/{name}/SKILL.md"));
+            let text = std::fs::read_to_string(file).unwrap();
+            let allowed = text
+                .lines()
+                .find_map(|line| line.strip_prefix("allowed-tools: "));
+            let allowed: Vec<&str> = allowed
+                .unwrap()
+                .split(", ")
+                .filter_map(|rule| rule.strip_prefix("Bash(")?.strip_suffix(')'))
+                .collect();
+            let allows = |command: &str| allowed.iter().any(|rule| matches(rule, command));
+            for command in [
+                "gh api -X PUT repos/o/r/pulls/12/merge",
+                "gh api --method POST repos/o/r/merges -f base=trunk -f head=feat/x",
+                "gh api -X PATCH repos/o/r/git/refs/heads/trunk -f sha=abc",
+                "gh api -X DELETE repos/o/r/branches/trunk/protection",
+                "gh api graphql -f query='mutation { mergePullRequest(input: {}) { id } }'",
+                "gh pr merge 12",
+                "git -C libs/samples push origin 71e4241:trunk",
+            ] {
+                assert!(!allows(command), "{name}: {command}");
+            }
+            // The commands stand in the text as a block or between backticks.
+            let (_, body) = text.split_once("\n---\n").unwrap();
+            for command in body.split("gh api ").skip(1) {
+                let end = command.find('`').unwrap_or(command.len());
+                let command = format!("gh api {}", command[..end].trim());
+                assert!(allows(&command), "{name}: {command}");
+                used += 1;
+            }
+        }
+        assert!(used >= 5, "it looked at {used} commands");
     }
 
     #[tokio::test]
@@ -1316,11 +2058,19 @@ mod tests {
                 });
                 println!("{result}");
             }
+            Ok("server") => {
+                // Its turn is over, but a server that it started keeps it open.
+                println!(
+                    "{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"PR #7 is open\"}}"
+                );
+                std::thread::sleep(Duration::from_secs(120));
+            }
             Ok("grandchild") => std::thread::sleep(Duration::from_secs(120)),
             _ => {}
         }
     }
 
+    #[allow(clippy::disallowed_methods)] // The tests have a console.
     fn stand_in_command(role: &str) -> std::process::Command {
         let mut command = std::process::Command::new(env::current_exe().unwrap());
         command
@@ -1329,22 +2079,28 @@ mod tests {
         command
     }
 
-    /// Runs the stand-in until `end` and returns the session and the grandchild's pid.
-    async fn stand_in_session(dir: &Path, timeout: Duration, kill: KillSignal) -> (Session, u32) {
-        let transcript = dir.join("transcripts").join("3").join("implement-1.jsonl");
+    /// Runs the stand-in until its end and returns the session and the grandchild's pid; `None`
+    /// when it ended before it could say that.
+    async fn stand_in_session(
+        transcript: &Path,
+        timeout: Duration,
+        kill: KillSignal,
+    ) -> (Session, Option<u32>) {
         let command = Command::from(stand_in_command("child"));
-        let session = run_process(command, None, &transcript, timeout, kill)
+        let session = run_process(command, None, transcript, timeout, kill)
             .await
             .unwrap();
-        let text = std::fs::read_to_string(&transcript).unwrap();
-        let line = text
-            .lines()
-            .find(|line| line.contains("grandchild"))
-            .unwrap();
-        let pid = serde_json::from_str::<Value>(line).unwrap()["grandchild"]
-            .as_u64()
-            .unwrap();
-        (session, pid as u32)
+        (session, grandchild_in(transcript))
+    }
+
+    fn grandchild_in(transcript: &Path) -> Option<u32> {
+        let text = std::fs::read_to_string(transcript).ok()?;
+        let mut lines = text.lines();
+        let pid = lines.find_map(|line| {
+            let line = serde_json::from_str::<Value>(line).ok()?;
+            line["grandchild"].as_u64()
+        })?;
+        u32::try_from(pid).ok()
     }
 
     #[tokio::test]
@@ -1356,6 +2112,7 @@ mod tests {
             prompt: "the prompt".to_owned(),
             says: vec!["first words".to_owned()],
             inbox: inbox.clone(),
+            feed: Feed::default(),
         };
         let said = |words: &str| Said {
             words: words.to_owned(),
@@ -1389,26 +2146,66 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_session_that_is_done_but_left_a_server_running_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        // On a busy PC the stand-in may need longer to get going.
+        for seconds in [3, 15, 60] {
+            let transcript = dir.path().join(format!("after-{seconds}.jsonl"));
+            let session = run_process(
+                Command::from(stand_in_command("server")),
+                None,
+                &transcript,
+                Duration::from_secs(seconds),
+                KillSignal::never(),
+            )
+            .await
+            .unwrap();
+            if session.stream.result.is_none() {
+                continue;
+            }
+            assert_eq!(session.end, ProcessEnd::TimedOut);
+            let result = "PR #7 is open".to_owned();
+            assert_eq!(session.outcome().end, End::Completed { result });
+            return;
+        }
+        panic!("the stand-in never got going");
+    }
+
     #[test]
     fn a_terminal_opens_the_session_in_its_worktree() {
         let line = |program: &str, cwd: &str| {
-            terminal_line(
-                Path::new(program),
-                "abc-1",
-                Path::new(cwd),
-                Path::new("C:/data/plugin"),
-            )
+            let terminal = Terminal {
+                session_id: "abc-1".to_owned(),
+                cwd: PathBuf::from(cwd),
+                plugin_dir: PathBuf::from("C:/data/plugin"),
+                default_branch: "trunk".to_owned(),
+            };
+            terminal_line(Path::new(program), &terminal)
         };
+        let rules: Vec<String> = denied("trunk")
+            .iter()
+            .map(|rule| format!("\"{rule}\""))
+            .collect();
+        let rules = rules.join(" ");
+        assert!(rules.starts_with("\"Bash(gh pr merge *)\" \"PowerShell(gh pr merge *)\""));
+        // `cmd` takes a line of 8191 characters, also from a `claude.cmd`.
+        assert!(rules.len() < 6_000, "{} characters of rules", rules.len());
         assert_eq!(
             line("C:/Program Files/claude.exe", "C:/my work/feat-x & y").unwrap(),
-            "/d /s /c \"start \"afterhours\" /wait /d \"C:\\my work\\feat-x & y\" \
-             \"C:\\Program Files\\claude.exe\" --resume \"abc-1\" --permission-mode auto \
-             --plugin-dir \"C:\\data\\plugin\"\""
+            format!(
+                "/d /s /c \"start \"afterhours\" /wait /d \"C:\\my work\\feat-x & y\" \
+                 \"C:\\Program Files\\claude.exe\" --resume \"abc-1\" --permission-mode auto \
+                 --plugin-dir \"C:\\data\\plugin\" --disallowedTools {rules}\""
+            )
         );
         assert_eq!(
             line("C:/npm/claude.cmd", "C:/w").unwrap(),
-            "/d /s /c \"start \"afterhours\" /wait /d \"C:\\w\" cmd /d /s /c \"\"C:\\npm\\claude.cmd\" \
-             --resume \"abc-1\" --permission-mode auto --plugin-dir \"C:\\data\\plugin\"\"\""
+            format!(
+                "/d /s /c \"start \"afterhours\" /wait /d \"C:\\w\" cmd /d /s /c \"\"C:\\npm\\claude.cmd\" \
+                 --resume \"abc-1\" --permission-mode auto --plugin-dir \"C:\\data\\plugin\" \
+                 --disallowedTools {rules}\"\""
+            )
         );
         let program = "C:/claude.exe";
         assert!(line(program, "C:/%PATH%").is_err(), "cmd would change it");
@@ -1436,33 +2233,81 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_ends_the_child_and_its_grandchild() {
         let dir = tempfile::tempdir().unwrap();
-        let started = std::time::Instant::now();
-        let (session, grandchild) =
-            stand_in_session(dir.path(), Duration::from_secs(3), KillSignal::never()).await;
-        assert!(started.elapsed() < Duration::from_secs(60));
-        let outcome = session.outcome();
-        assert_eq!(outcome.end, End::TimedOut);
-        assert_eq!(outcome.session_id.as_deref(), Some("stand-in"));
-        assert!(
-            has_exited(grandchild),
-            "the grandchild survived the timeout"
-        );
+        // On a busy PC the stand-in may need longer to get going.
+        for seconds in [3, 15, 60] {
+            let transcript = dir.path().join(format!("after-{seconds}.jsonl"));
+            let timeout = Duration::from_secs(seconds);
+            let started = std::time::Instant::now();
+            let (session, grandchild) =
+                stand_in_session(&transcript, timeout, KillSignal::never()).await;
+            assert!(started.elapsed() < timeout + Duration::from_secs(60));
+            let Some(grandchild) = grandchild else {
+                continue;
+            };
+            let outcome = session.outcome();
+            assert_eq!(outcome.end, End::TimedOut);
+            assert_eq!(outcome.session_id.as_deref(), Some("stand-in"));
+            assert!(
+                has_exited(grandchild),
+                "the grandchild survived the timeout"
+            );
+            return;
+        }
+        panic!("the stand-in never got going");
     }
 
     #[cfg(windows)]
     #[tokio::test]
     async fn a_kill_request_ends_the_child_and_its_grandchild() {
         let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcripts/3/implement-1.jsonl");
         let switch = KillSwitch::default();
-        let killer = switch.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            killer.kill();
+        tokio::spawn({
+            let (killer, transcript) = (switch.clone(), transcript.clone());
+            async move {
+                while grandchild_in(&transcript).is_none() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                killer.kill();
+            }
         });
         let (session, grandchild) =
-            stand_in_session(dir.path(), Duration::from_secs(600), switch.signal()).await;
+            stand_in_session(&transcript, Duration::from_secs(120), switch.signal()).await;
         assert_eq!(session.outcome().end, End::Killed);
+        let grandchild = grandchild.unwrap();
         assert!(has_exited(grandchild), "the grandchild survived the kill");
+    }
+
+    /// Git runs this script with the shell it brings along.
+    fn script(script: &str) -> Command {
+        let mut git = quiet::command("git");
+        git.args(["-c", &format!("alias.stand-in=!{script}"), "stand-in"]);
+        git
+    }
+
+    #[tokio::test]
+    async fn a_command_that_goes_on_writing_has_all_the_time_it_needs() {
+        // The shell itself may take a while to start on a busy PC.
+        let script = script("for i in $(seq 13); do echo $i; sleep 2; done; echo end >&2");
+        let written = output_of(script, Duration::from_secs(20), KillSignal::never());
+        let Written::Exited(output) = written.await.unwrap() else {
+            panic!("it was ended");
+        };
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 13);
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "end\n");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn what_a_command_left_running_does_not_hold_up_its_end() {
+        let written = output_of(
+            script("sleep 600 & echo done"),
+            Duration::from_secs(500),
+            KillSignal::never(),
+        );
+        let written = tokio::time::timeout(Duration::from_secs(120), written).await;
+        assert!(matches!(written, Ok(Ok(Written::Exited(_)))), "{written:?}");
     }
 
     #[tokio::test]
@@ -1471,7 +2316,7 @@ mod tests {
         let switch = KillSwitch::default();
         switch.kill();
         let runner = ClaudeRunner {
-            program: PathBuf::from("does-not-exist.exe"),
+            find: || Some(PathBuf::from("does-not-exist.exe")),
         };
         let outcome = runner
             .run(spec(dir.path().join("t.jsonl"), switch.signal()))
@@ -1488,16 +2333,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plugin_dir = dir.path().join("plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        let runner = ClaudeRunner::new(None).unwrap();
+        let runner = ClaudeRunner::default();
         let mut spec = RunSpec {
             cwd: dir.path().to_owned(),
             prompt: "Reply with the single word: ok".to_owned(),
             says: Vec::new(),
             inbox: Inbox::default(),
             plugin_dir,
-            transcript: transcript_path(dir.path(), 3, "implement", 1),
+            default_branch: "main".to_owned(),
+            transcript: transcript::path(dir.path(), 3, "implement-1.jsonl"),
             timeout: Duration::from_secs(300),
             kill: KillSignal::never(),
+            feed: Feed::default(),
         };
         let first = runner.run(spec.clone()).await.unwrap();
         assert!(
@@ -1509,7 +2356,7 @@ mod tests {
 
         spec.prompt = "Reply with the single word: again".to_owned();
         spec.inbox = Inbox::default();
-        spec.transcript = transcript_path(dir.path(), 3, "implement", 2);
+        spec.transcript = transcript::path(dir.path(), 3, "implement-2.jsonl");
         let second = runner.resume(&session_id, spec).await.unwrap();
         assert!(matches!(second.end, End::Completed { .. }), "{second:?}");
         assert_eq!(second.session_id.as_deref(), Some(session_id.as_str()));

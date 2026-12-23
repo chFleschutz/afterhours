@@ -1,0 +1,420 @@
+//! What the driver says to sessions, and what it reads from what they left.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::github::CommentText;
+use crate::plugin;
+use crate::runner::{End, StreamParser};
+use crate::store::StepRecord;
+use crate::transcript;
+
+/// Stands for the issue's number in a project's implement prompt.
+pub const ISSUE_PLACEHOLDER: &str = "{issue}";
+/// The implement prompt of a project without one of its own.
+pub const DEFAULT_IMPLEMENT: &str = "/afterhours:implement {issue} auto";
+
+/// The prompt that resumes a session after a usage limit reset.
+pub const LIMIT_RESET_PROMPT: &str =
+    "The usage limit has reset. Carry on with your task where you left off.";
+/// The prompt that resumes a session which lost its connection or its sign-in in the middle.
+pub const CONNECTED_PROMPT: &str = "The connection to Claude was lost and is back. Check the \
+     worktree's state, then carry on with your task where you left off.";
+/// The prompt that resumes a session after the driver or the PC died.
+pub const INTERRUPTED_PROMPT: &str = "This session was interrupted: afterhours or the PC \
+     restarted. Check the worktree's and the PR's state, and read the owner's newest comments on \
+     the issue and the PR, then carry on with your task where you left off.";
+/// The prompt that resumes the session of an issue the owner stopped and handed back.
+pub const STOPPED_PROMPT: &str = "The owner stopped this session and has now handed the issue \
+     back to you. Read what they changed or commented since, on the issue and on its PR if \
+     there is one. Check the worktree's state, then carry on with your task where you left off.";
+/// The prompt that resumes the session of an issue that stopped with a question.
+pub const ANSWERED_PROMPT: &str = "The owner has handed the issue back after your question. Read \
+     the issue's body, labels and the owner's comments again for the answer, and check the \
+     worktree's state and whether its base branch moved on. Then claim the issue again and carry \
+     on with your task. If the answer leaves something open, stop with a new question.";
+/// Added to the review prompt when the owner handed back a PR that was waiting for them.
+pub const HANDED_BACK_NOTE: &str = "The owner handed this PR back: first do what their \
+     unresolved review threads and their PR comments ask, then review.";
+/// Added to the fix-ci prompt when the owner handed back an issue whose CI step failed.
+pub const HANDED_BACK_FIX_NOTE: &str = "The owner handed this PR back after its CI step ended \
+     without a fix: read their comments on the PR and the issue first, and follow them.";
+/// Added to the fix-ci prompt when the PR conflicts with its base branch.
+pub const CONFLICT_NOTE: &str = "The PR conflicts with its base branch, because something else \
+     merged first: resolve that as the section on conflicts says. Its checks may be green.";
+/// Resumes an implement session the owner talked to and handed back.
+pub const TALKED_PROMPT: &str = "The owner talked with you here and has now handed the issue \
+     back to you. What they decided in this conversation is settled, but later sessions do not \
+     see it. So claim the issue again, then note each decision that changes the task, unless you \
+     noted it already, in one short comment on the issue that begins with `Decided with the \
+     owner:`. Read the issue's body, its labels and the owner's newest comments again too: they \
+     may have answered there. Check the worktree's state and whether its base branch moved on, \
+     then carry on with your task where you left off. If something is still open, stop with a new \
+     question.";
+/// Added to the prompt of another step that goes on in a session the owner talked to.
+pub const TALKED_NOTE: &str = "The owner talked with you here before they handed this back. What \
+     they decided in this conversation is settled, but later sessions do not see it: do it, and \
+     unless you noted it already, note it in one short comment, on the PR if there is an open one \
+     and else on the issue, that begins with `Decided with the owner:`.";
+/// Added to the finish prompt when the owner asked for changes on a milestone's PR, answered a
+/// question there or stopped its session.
+pub const CHANGES_NOTE: &str = "The owner handed this PR back to you. First do what they ask: in \
+     their words below if there are any, and in their comments, reviews and threads on the PR. \
+     Then go through the skill again from its first section: the branch may have moved on.";
+/// Tells an implement session that its issue ran before.
+pub const AGAIN_NOTE: &str = "An earlier run of this issue did not finish. Look at the branch and \
+     the worktree first, and keep what is good.";
+/// Tells an implement session that its issue is open although its PR merged.
+pub const REOPENED_NOTE: &str = "An earlier PR of this issue merged, but the issue is open and the \
+     owner handed it back. Read on the issue what is still missing, and do only that.";
+/// Stands before what the owner wrote when they handed the issue back.
+pub const MESSAGE_INTRO: &str = "The owner wrote you this in afterhours. It is their answer and \
+     decides what is open. Later sessions do not see it: if it changes the task, note it in one \
+     short comment, on the PR if there is one and else on the issue, that begins with `Decided \
+     with the owner:`. They write:";
+/// Stands before what the owner writes to a session while it works.
+pub const LIVE_INTRO: &str = "The owner follows this session in afterhours and writes to you. \
+     Answer in text here before you do anything else, not on GitHub, then go on with your task \
+     with that in mind. If you have just stopped with a question and this answers it, claim the \
+     issue again and remove `needs-design` first. Later sessions do not see this: if it changes \
+     the task, note it in one short comment, on the PR if there is one and else on the issue, \
+     that begins with `Decided with the owner:`. They write:";
+/// Stands before what the owner writes to a session that does not work on its task.
+pub const TALK_INTRO: &str = "The owner opened this session in afterhours to talk to you, and \
+     reads your answer here. Answer them here, not on GitHub, and do what they ask. Do not go on \
+     with your task on your own: they press Continue when you should. They write:";
+/// How a session's comment about what the owner told it begins. It asks nothing.
+const DECIDED: &str = "Decided with the owner:";
+/// What `claude --resume` answers for a session it no longer has.
+pub const NO_CONVERSATION: &str = "No conversation found";
+
+/// How a review session says in its last message that it could not review (see
+/// `plugin/skills/review/SKILL.md`).
+const NOT_REVIEWED: &str = "review not done:";
+/// How `claude` before 2.1.274 answers a prompt whose skill it does not have, as if all went well.
+const NO_SKILL: &str = "unknown command:";
+/// Tells a review session what to say when it does not have the skill. Newer versions of `claude`
+/// hand it the prompt as plain words then, and only the skill has the rule.
+pub const NO_SKILL_NOTE: &str = "If this command did not run because there is no such skill here, \
+     change nothing, do not review in another way, and end with the line `Review not done: the \
+     review skill is missing`.";
+
+/// The implement prompt: the project's own implement `command`, or [`DEFAULT_IMPLEMENT`], with
+/// the issue's number, then the worktree and the branch the driver started it from.
+pub fn implement_prompt(
+    command: Option<&str>,
+    number: u64,
+    branch: &str,
+    base: Option<&str>,
+) -> String {
+    let own = command.filter(|command| !command.trim().is_empty());
+    let command = own.unwrap_or(DEFAULT_IMPLEMENT);
+    let mut prompt = command.replace(ISSUE_PLACEHOLDER, &number.to_string());
+    let _ = write!(
+        prompt,
+        "\n\nThe afterhours driver created this worktree on branch `{branch}`"
+    );
+    if let Some(base) = base {
+        let _ = write!(
+            prompt,
+            " from `origin/{base}`. Open the PR against `{base}`"
+        );
+    }
+    prompt.push('.');
+    prompt
+}
+
+pub fn review_prompt(pr: u64, handed_back: bool) -> String {
+    let prompt = skill("review", pr, handed_back.then_some(HANDED_BACK_NOTE));
+    format!("{prompt}\n\n{NO_SKILL_NOTE}")
+}
+
+pub fn fix_ci_prompt(pr: u64, handed_back: bool) -> String {
+    skill("fix-ci", pr, handed_back.then_some(HANDED_BACK_FIX_NOTE))
+}
+
+pub fn conflict_prompt(pr: u64) -> String {
+    skill("fix-ci", pr, Some(CONFLICT_NOTE))
+}
+
+/// The last session on a round's PR.
+pub fn finish_prompt(pr: u64, handed_back: bool) -> String {
+    skill("finish", pr, handed_back.then_some(CHANGES_NOTE))
+}
+
+fn skill(name: &str, pr: u64, note: Option<&str>) -> String {
+    let mut prompt = format!("/{}:{name} {pr}", plugin::NAME);
+    if let Some(note) = note {
+        let _ = write!(prompt, "\n\n{note}");
+    }
+    prompt
+}
+
+/// The owner's messages as the end of a prompt.
+pub fn with_intro(messages: &[String]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    format!("\n\n{MESSAGE_INTRO}\n\n{}", messages.join("\n\n"))
+}
+
+/// Why there was no review, when a review session ended well without one. Nobody has looked at
+/// the PR then, so it may not go on.
+pub fn not_reviewed(end: &End) -> Option<String> {
+    let End::Completed { result } = end else {
+        return None;
+    };
+    result.lines().find_map(|line| {
+        let line = line.trim_start_matches(['*', '#', '`', ' ']);
+        let says = |begin: &str| {
+            let begins = line.get(..begin.len());
+            begins.is_some_and(|text| text.eq_ignore_ascii_case(begin))
+        };
+        if says(NOT_REVIEWED) {
+            let why = line[NOT_REVIEWED.len()..].trim_matches(['*', '`', ' ', '.']);
+            return Some(match why {
+                "" => "its session does not say why".to_owned(),
+                why => why.to_owned(),
+            });
+        }
+        says(NO_SKILL).then(|| line.trim_end().to_owned())
+    })
+}
+
+/// What the owner has to know about the end of a session that answered them.
+pub fn talk_note(end: &End, now: u64) -> Option<String> {
+    Some(match end {
+        End::Completed { .. } => return None,
+        End::Killed => "stopped by you".to_owned(),
+        End::TimedOut => "stopped: it ran past the step timeout".to_owned(),
+        End::UsageLimit { resets_at } => match resets_at.and_then(|at| at.checked_sub(now)) {
+            Some(left) => format!(
+                "the usage limit is reached: write again in {} min",
+                left / 60 + 1
+            ),
+            None => "the usage limit is reached: write again later".to_owned(),
+        },
+        End::Failed { error, .. } if error.contains(NO_CONVERSATION) => {
+            "claude no longer has this session: Continue starts a new one".to_owned()
+        }
+        End::Failed { error, .. } => format!("the session failed: {error}"),
+    })
+}
+
+/// What a session asked: its newest comment, without the mark sessions leave. They post from
+/// the owner's account. Of the `new` comments since the session began, one without the mark
+/// counts too, because a project's own implement prompt may not ask for it.
+pub fn question_of(comments: &[CommentText], owner: &str, new: usize) -> Option<String> {
+    let by_owner = |comment: &&CommentText| {
+        let author = comment.author.as_deref();
+        author.is_some_and(|login| login.eq_ignore_ascii_case(owner))
+    };
+    let since = &comments[comments.len().saturating_sub(new)..];
+    let marked = |comment: &&CommentText| comment.body.contains(plugin::MARK);
+    let asks = |comment: &&CommentText| {
+        by_owner(comment) && !comment.body.trim_start().starts_with(DECIDED)
+    };
+    let asked = since
+        .iter()
+        .rev()
+        .filter(asks)
+        .find(marked)
+        .or_else(|| since.iter().rev().find(asks))?;
+    let text = asked.body.replace(plugin::MARK, "");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// A step's session id: from the run log, else from its transcript.
+pub fn session_id_of(data_dir: &Path, step: &StepRecord) -> Option<String> {
+    let id = step.session_id.clone();
+    id.or_else(|| session_id_in(&transcript_of(data_dir, step)))
+}
+
+pub fn transcript_of(data_dir: &Path, step: &StepRecord) -> PathBuf {
+    let name = transcript::name(step.step, step.attempt);
+    transcript::path(data_dir, step.issue, &name)
+}
+
+/// The session id a transcript reports, if it has one.
+pub fn session_id_in(transcript: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(transcript).ok()?;
+    let mut stream = StreamParser::default();
+    for line in text.lines() {
+        stream.line(line);
+    }
+    stream.session_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_implement_prompt_names_the_skill_and_the_base() {
+        let implement_prompt = |number, branch, base: Option<&str>| {
+            let none = implement_prompt(None, number, branch, base);
+            assert_eq!(implement_prompt(Some(" "), number, branch, base), none);
+            none
+        };
+        assert_eq!(
+            implement_prompt(5, "feat/x", Some("main")),
+            "/afterhours:implement 5 auto\n\n\
+             The afterhours driver created this worktree on branch `feat/x` from `origin/main`. \
+             Open the PR against `main`."
+        );
+        let round = implement_prompt(6, "issue/6", Some("milestone/m1"));
+        let says = "from `origin/milestone/m1`. Open the PR against `milestone/m1`.";
+        assert!(round.contains(says), "{round}");
+        assert!(!implement_prompt(6, "feat/y", None).contains("origin/"));
+    }
+
+    #[test]
+    fn a_projects_own_implement_command_gets_the_number_and_the_base() {
+        let prompt = implement_prompt(
+            Some("/work-issue {issue} --unattended"),
+            12,
+            "feat/x",
+            Some("main"),
+        );
+        assert!(
+            prompt.starts_with("/work-issue 12 --unattended\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("branch `feat/x` from `origin/main`. Open the PR against `main`."));
+    }
+
+    #[test]
+    fn every_other_prompt_names_its_skill_and_the_pr() {
+        let review = review_prompt(9, false);
+        assert_eq!(review, format!("/afterhours:review 9\n\n{NO_SKILL_NOTE}"));
+        assert!(review_prompt(9, true).contains(HANDED_BACK_NOTE));
+        assert_eq!(fix_ci_prompt(9, false), "/afterhours:fix-ci 9");
+        assert_eq!(finish_prompt(9, false), "/afterhours:finish 9");
+        let back = finish_prompt(9, true);
+        assert_eq!(back, format!("/afterhours:finish 9\n\n{CHANGES_NOTE}"));
+        assert!(conflict_prompt(9).ends_with(CONFLICT_NOTE));
+    }
+
+    #[test]
+    fn the_owners_words_come_last_in_a_prompt() {
+        assert_eq!(with_intro(&[]), "");
+        let both = with_intro(&["use A".to_owned(), "and B".to_owned()]);
+        assert!(both.contains(MESSAGE_INTRO));
+        assert!(both.ends_with("They write:\n\nuse A\n\nand B"), "{both}");
+    }
+
+    #[test]
+    fn the_question_is_the_sessions_newest_comment() {
+        let comment = |author: &str, body: &str| CommentText {
+            author: Some(author.to_owned()),
+            body: body.to_owned(),
+        };
+        let comments = [
+            comment("owner", "old one <!-- afterhours -->"),
+            comment("Owner", "Red or blue?\n\n<!-- afterhours -->"),
+            comment("owner", "I am thinking"),
+            comment("someone", "Blue <!-- afterhours -->"),
+        ];
+        let ask = |new| question_of(&comments, "owner", new);
+        assert_eq!(ask(3).as_deref(), Some("Red or blue?"));
+        assert_eq!(ask(9).as_deref(), Some("Red or blue?"));
+        assert_eq!(
+            ask(2).as_deref(),
+            Some("I am thinking"),
+            "a prompt without the mark"
+        );
+        assert_eq!(ask(1), None, "nobody else asks for the session");
+        assert_eq!(ask(0), None);
+    }
+
+    #[test]
+    fn a_note_of_a_decision_is_no_question() {
+        let by_owner = |body: &str| CommentText {
+            author: Some("owner".to_owned()),
+            body: format!("{body}\n\n{}", plugin::MARK),
+        };
+        let mut comments = vec![
+            by_owner("Red or blue?"),
+            by_owner(&format!("{DECIDED} red")),
+        ];
+        let asked = question_of(&comments, "owner", 2);
+        assert_eq!(asked.as_deref(), Some("Red or blue?"));
+        comments.remove(0);
+        assert_eq!(question_of(&comments, "owner", 1), None);
+    }
+
+    #[test]
+    fn a_review_that_did_not_happen_is_told_from_one_that_did() {
+        let why = |result: &str| {
+            not_reviewed(&End::Completed {
+                result: result.to_owned(),
+            })
+        };
+        for (result, expected) in [
+            (
+                "Review not done: code-review is switched off.",
+                "code-review is switched off",
+            ),
+            (
+                "I tried twice.\n\n**Review not done:** the tool was refused",
+                "the tool was refused",
+            ),
+            ("review not done:", "its session does not say why"),
+            (
+                "Unknown command: /afterhours:review",
+                "Unknown command: /afterhours:review",
+            ),
+        ] {
+            assert_eq!(why(result).as_deref(), Some(expected));
+        }
+        for result in [
+            "",
+            "Threads resolved: 2. Not verified: the slow tests.",
+            "The PR said \"Review not done:\" before, now it is.",
+        ] {
+            assert_eq!(why(result), None, "{result}");
+        }
+        assert_eq!(not_reviewed(&End::TimedOut), None);
+        // A session that does what the prompt says when it has no skill.
+        let (_, line) = NO_SKILL_NOTE.split_once("with the line `").unwrap();
+        let said = why(line.trim_end_matches(['.', '`']));
+        assert_eq!(said.as_deref(), Some("the review skill is missing"));
+        let skill = plugin::source_dir().join("skills/review/SKILL.md");
+        let skill = std::fs::read_to_string(skill).unwrap().to_lowercase();
+        assert!(skill.contains(NOT_REVIEWED), "the skill has to say it");
+        assert!(
+            skill.contains("could not post a blocking finding"),
+            "nobody would see it"
+        );
+    }
+
+    #[test]
+    fn a_talk_that_does_not_end_by_itself_says_why() {
+        let done = End::Completed {
+            result: String::new(),
+        };
+        assert_eq!(talk_note(&done, 0), None);
+        let failed = |error: &str| End::Failed {
+            exit_code: Some(1),
+            error: error.to_owned(),
+            said: None,
+        };
+        for (end, says) in [
+            (End::Killed, "stopped by you"),
+            (End::TimedOut, "timeout"),
+            (
+                End::UsageLimit {
+                    resets_at: Some(700),
+                },
+                "in 11 min",
+            ),
+            (End::UsageLimit { resets_at: None }, "later"),
+            (failed("boom"), "boom"),
+            (failed(NO_CONVERSATION), "Continue starts a new one"),
+        ] {
+            let note = talk_note(&end, 100).unwrap();
+            assert!(note.contains(says), "{note}");
+        }
+    }
+}

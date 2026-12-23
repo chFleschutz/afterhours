@@ -1,0 +1,153 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import { app } from './app.svelte';
+  import { settingsKey, typed } from './drafts.svelte';
+  import type { AppState } from './types/AppState';
+  import type { Project } from './types/Project';
+  import { closing } from './words';
+
+  let { project, state: all, onclose }: { project: Project; state: AppState; onclose: () => void } = $props();
+
+  // What the owner types stays, also when a new state arrives or they look at something else
+  // meanwhile.
+  const key = $derived(settingsKey(project.id));
+  const before = untrack(() => typed(app.drafts.get(key)));
+  let prepare = $state(untrack(() => before?.prepare ?? project.settings.prepare ?? ''));
+  let implement = $state(untrack(() => before?.implement ?? project.settings.implement ?? ''));
+  const changed = $derived(prepare.trim() !== (project.settings.prepare ?? '') || implement.trim() !== (project.settings.implement ?? ''));
+  const id = $props.id();
+  const isOn = $derived(all.projects.some((other) => other.activity === 'working'));
+  const running = $derived(all.working.filter((work) => work.project === project.id).length);
+
+  function keep() {
+    app.drafts.set(key, changed ? JSON.stringify({ prepare, implement }) : '');
+  }
+
+  function done() {
+    app.drafts.set(key, '');
+    onclose();
+  }
+
+  function close() {
+    const does = () => app.tell((core) => core.closeProject(project.id));
+    const question = closing(project, running);
+    if (question === null) return does();
+    app.ask(question, { label: 'Close the project', does });
+  }
+
+  async function save(event: SubmitEvent) {
+    event.preventDefault();
+    const settings = { prepare: prepare.trim() || null, implement: implement.trim() || null };
+    if (await app.act(project.id, { act: 'settings', settings }, { say: 'Saved. It applies from the next step on.' })) done();
+  }
+</script>
+
+<section>
+  <form onsubmit={save} oninput={keep}>
+    <h2>This project</h2>
+    <label for="{id}-prepare">Prepare new worktrees with</label>
+    <input id="{id}-prepare" bind:value={prepare} placeholder="nothing" spellcheck="false" autocomplete="off" aria-describedby="{id}-prepare-help" />
+    <p id="{id}-prepare-help">A command that Git Bash runs once in every new worktree, for example <code>npm ci</code>.</p>
+    <label for="{id}-implement">Implement with</label>
+    <input
+      id="{id}-implement"
+      bind:value={implement}
+      placeholder={'/afterhours:implement {issue} auto'}
+      spellcheck="false"
+      autocomplete="off"
+      aria-describedby="{id}-implement-help"
+    />
+    <p id="{id}-implement-help">A prompt of your own, with <code>{'{issue}'}</code> for the number. Empty: the one that comes with afterhours.</p>
+    <div class="buttons">
+      <button class="b" class:p={changed} disabled={!changed || app.pending !== null}>Save</button>
+      <button type="button" class="b q" onclick={done}>Cancel</button>
+      <button type="button" class="b q end" onclick={close} title="Its folder, branches and history stay">
+        Close this project
+      </button>
+    </div>
+  </form>
+  <div class="pc">
+    <h2>All projects on this PC</h2>
+    <label class="check">
+      <input
+        type="checkbox"
+        checked={all.notifications}
+        onchange={(event) => {
+          const on = event.currentTarget.checked;
+          app.tell((core) => core.setNotifications(on));
+        }}
+      />
+      Windows notifications when something waits for you
+    </label>
+    <div class="buttons">
+      {#if isOn}<button class="b s" onclick={() => app.tell((core) => core.pauseAll())}>Pause all projects</button>{/if}
+      {#if all.paused_together}<button class="b s" onclick={() => app.tell((core) => core.resumeAll())}>Resume all projects</button>{/if}
+      <button class="b s" onclick={() => app.tell((core) => core.quit())}>Quit afterhours</button>
+      <span class="version">Version {all.version}</span>
+    </div>
+  </div>
+</section>
+
+<style>
+  section {
+    display: grid;
+    gap: 20px;
+    padding: 16px 18px 18px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+  label {
+    display: block;
+    margin-top: 10px;
+    font-weight: 600;
+  }
+  input:not([type]) {
+    width: 100%;
+    height: 32px;
+    margin-top: 4px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--raised);
+    font: 12.5px/20px var(--mono);
+  }
+  input::placeholder {
+    color: var(--ink3);
+    opacity: 1;
+  }
+  p {
+    margin-top: 4px;
+    color: var(--ink3);
+    font-size: 12px;
+  }
+  .buttons {
+    margin-top: 14px;
+  }
+  .end {
+    margin-left: auto;
+  }
+  .pc {
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: fit-content;
+    margin-top: 6px;
+    font-weight: 400;
+  }
+  .check input {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--work);
+  }
+  .version {
+    margin-left: auto;
+    color: var(--ink3);
+    font-size: 12px;
+  }
+</style>

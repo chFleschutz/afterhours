@@ -3,4 +3,4 @@
 /**
  * The step an issue is in while the driver works on it.
  */
-export type Step = "implement" | "review" | "ci";
+export type Step = "implement" | "review" | "ci" | "finish";

@@ -1,93 +1,88 @@
 # afterhours
 
-Runs autonomous agent loops over GitHub milestones on your PC and shows them on a dashboard
-you can open from the PC or your phone.
-
-## Requirements
-
-Rust (stable), Node 24+, git with Git Bash, the GitHub CLI (`gh`, logged in) and Claude Code
-(`claude`, logged in). The project is on GitHub and its default branch is `main`.
-
-## Build
+Runs the issues of your GitHub milestones through Claude Code while you do something else, and
+brings you one pull request per milestone to merge.
 
 ```
-cd web && npm ci && npm run build && cd ..
-cargo build --release
+cd my-project
+afterhours .
 ```
 
-Copy `target/release/afterhours.exe` to a folder on your PATH that stays put.
+Press **Run** on a milestone. That is the whole setup: no config file, no account, no server.
 
-## Use it on a project
+## What happens
 
-1. In the project's checkout, run `afterhours init`. It reads the GitHub repository from
-   `origin`, writes `%LOCALAPPDATA%\afterhours\config.toml`, creates the labels the pipeline
-   reads and says what is missing (`gh` login, `claude`, Git Bash, the project's `CLAUDE.md`
-   or `AGENTS.md`). See `config.example.toml` for the other settings, such as
-   your own implement prompt or a setup command for each new worktree.
-2. `afterhours serve` runs the daemon, with the dashboard at http://127.0.0.1:7400;
-   `afterhours install` starts it at every logon instead.
-3. Put issues in a milestone, written as `plugin/skills/implement/ISSUE-FORMAT.md` describes,
-   and start the milestone on the dashboard (or run `afterhours start <milestone>`).
+For every issue that is ready, afterhours makes a worktree, has a Claude session implement it, a
+second one review it, and waits for CI. The finished issue goes into the milestone's own branch.
+When all of them are in, a last session merges your default branch into it, runs the full tests and
+writes down how to try the result. Then the milestone's pull request is ready, and you merge it with
+one click. **Nothing reaches your default branch before that click.**
 
-An issue is **ready** when you wrote it, nobody is assigned, no open issue blocks it and it is not
-labelled `needs-design` or `idea`. For each ready one afterhours implements the issue, reviews the
-PR and waits for CI. A PR whose issue is labelled `auto-merge` is then merged; every other one waits
-for you.
+You can run a single issue too: it gets a pull request of its own.
 
-## Several milestones, several issues at once
-
-**Add** puts more milestones in the queue. **At once** says how many issues run at the same time,
-from 1 to 4:
-
-- With 1, the milestones run one after the other: an issue of the next one starts only when the
-  first has nothing ready.
-- With more, the milestones share the places: with 2 at once and two milestones, each gets one.
-
-Both can change while issues run. Sessions that run at once use up your Claude limit faster, and
-their PRs can conflict. An `auto-merge` PR that does gets a session that resolves the conflict before
-it merges; any other says so, and **Send back** has a session resolve it.
+An issue is **ready** when you wrote it and it is more than an outline, nobody is assigned, everything
+that blocks it is done, and it is not labelled `needs-design` or `idea`. The app says for each other
+issue what it waits for. Issues that share an `area/…` label never run at the same time, because they
+would change the same files.
+[ISSUE-FORMAT.md](plugin/skills/implement/ISSUE-FORMAT.md) describes an issue body that works well.
 
 ## When it needs you
 
-The dashboard shows it first, and [ntfy](https://ntfy.sh) can push it to your phone (`[notify]` in
-the config).
+**Your turn** at the top of the window has everything that waits for you, from all projects:
 
 | What | What to do |
 |---|---|
-| A session has a question | Read it on the dashboard and answer right there: **Answer and continue**. Not sure yet? **Talk to the session** first |
-| A PR waits for your merge | Merge or close it. To have something changed, **Send back** and write what |
-| You stopped an issue | **Continue**, with a message for the session if you like. Stopped while it waited for CI, the PR is reviewed again first |
-| An issue failed | See what the session did, then **Try again**, with a message if you like |
-| Too many PRs of a milestone wait (`max_waiting_prs`, default 3) | Merge or close one; its next issue then starts |
+| **Question** | Read it and answer in the box below. The session goes on with your answer |
+| **Merge** | A milestone or a single issue is ready. Read what is in it, what was decided for you and what you have to do first, try it, merge. To have something changed, write it in the box |
+| **Failed** | See what the session did, then let it try again, with a hint if you have one |
+| **Look** | A review finding is open, or someone else commented. Read it there, then let the session go on, or accept it as it is |
+| **Paused** | Two failures in a row paused the project. See what failed, then press **Resume** |
+| **Problem** | Something keeps a project from going on, such as a sign-in that ended or a folder that was moved. The project says what to do |
+| **Left over** | A folder next to your checkout still holds work that is in no pull request, so it was kept. Save what you need, then take it off the list |
 
-### Talk to a session
+A session decides by itself what can be changed again in one place, and lists each choice with the
+way to undo it. It asks when a choice cannot be undone, when the issue contradicts the code, or when
+something is hazardous.
 
-Open an issue on the dashboard to read along with its session and write to it, from the phone too.
+You can write to any session: while it works it reads your message at its next step, and one that
+has ended answers without going on (Ctrl+Shift+Enter). **Open in Claude Code** continues the
+same session in a terminal.
 
-- **While it works,** it reads your message at its next step, answers and works on.
-- **When it does not** (it asked something, you stopped it, it failed, its PR waits for you),
-  **Send** gets you an answer and nothing else happens. **Continue** lets it go on with what you
-  agreed on. This works while afterhours is paused, too.
-- **Open in terminal** (on the PC only) opens the same session in Claude Code. The issue waits until
-  you close that window.
+## Good to know
 
-What you write stays between you and the session. When it changes the task, the session notes the
-decision on the issue or PR in a comment that begins with `Decided with the owner:`, because later
-sessions do not see your conversation. A PR that would merge on its own waits for you once you
-talked about it.
+- **Several projects:** open another folder and it joins the same window. *At once* (1 to 4) is how
+  many sessions run on this PC, for all projects together.
+- **Closing the window** keeps the work going; the icon is next to the clock and shows how many
+  things wait for you. **Quit** is in its menu. What was interrupted goes on when you open
+  afterhours again. While something is switched on, afterhours also starts when you sign in to
+  Windows.
+- **When Claude's usage limit is reached, or Claude cannot be reached,** sessions wait and go on
+  by themselves where they were. If you bought more usage or changed the account meanwhile, press
+  **Try again** beside the limit.
+- **Two failures in a row** pause the project, so a broken setup does not use up your limit.
+- **What it may do:** sessions run without permission prompts in worktrees next to your checkout
+  (`<folder>.worktrees`), with your sign-in to GitHub. Claude Code refuses them every command that
+  merges, force-pushes or pushes to the default branch. That stops mistakes; it is no wall against a
+  session that looks for a way around. Texts of other people on an issue or pull request are never
+  followed, and never go in unseen.
+- **In your checkout** it changes one setting: it switches on Git's `core.longpaths` when that is not
+  set, so that files with long paths fit into the worktrees too.
+- **Per project** you can set a command that prepares each new worktree and an implement prompt of
+  your own. Most projects need neither: Claude reads the project's `CLAUDE.md` or `AGENTS.md`.
+- Its data is in `%USERPROFILE%\.afterhours`.
 
-You can answer on GitHub too: comment, unassign the issue and remove `needs-design`.
+## Install
 
-**Pause** lets the running issues finish and starts nothing after them; **Stop** ends every session
-at once, and **Stop** on an issue only that one. The PC stays awake while an issue runs.
+You need Windows 11, git with Git Bash, the GitHub CLI (`gh`) and Claude Code (`claude`). The app
+tells you when one of them is missing or signed out, with a button where one can fix it.
 
-From a terminal: `afterhours status`, `start [milestone]`, `pause`, `stop [issue]`,
-`queue [add|remove|first <milestone>]`, `parallel <n>`, `reply <issue> "<text>"`,
-`hand-back <issue>` and `logs [issue]`.
-On the phone, reach the dashboard through [Tailscale](https://tailscale.com/kb/1312/serve)
-(`tailscale serve 7400`) and add it to the home screen.
+To build it you also need Rust (stable) and Node 24:
 
-afterhours works on one project at a time: `afterhours init --force` in another checkout switches
-it.
+```
+cd web && npm ci && npm run build && cd ..
+cargo build --release --features custom-protocol
+```
+
+Copy `target/release/afterhours.exe` to a folder on your PATH.
 
 Development and conventions: see [CLAUDE.md](CLAUDE.md).

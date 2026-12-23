@@ -1,4 +1,4 @@
-//! The Claude Code plugin in `plugin/`: the `implement`, `review` and `fix-ci` skills every
+//! The Claude Code plugin in `plugin/`: the `implement`, `review`, `fix-ci` and `finish` skills every
 //! session loads with `--plugin-dir`, and the issue format they expect.
 //!
 //! Release builds embed the folder and write it to `<data_dir>/plugin/<version>/` at startup,
@@ -6,6 +6,7 @@
 //! skill applies to the next session without a rebuild.
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -38,8 +39,45 @@ pub fn source_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin")
 }
 
-/// Replaces `dir` with the embedded files, so no file of an earlier build stays behind.
+/// By the path below the folder, with `/` between its parts.
+type Files = BTreeMap<String, Vec<u8>>;
+
+fn embedded() -> Files {
+    PluginFiles::iter()
+        .map(|path| {
+            let file = PluginFiles::get(&path).expect("iter lists only embedded files");
+            (path.into_owned(), file.data.into_owned())
+        })
+        .collect()
+}
+
+fn files_under(root: &Path) -> io::Result<Files> {
+    fn walk(root: &Path, dir: &Path, files: &mut Files) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                walk(root, &path, files)?;
+                continue;
+            }
+            let below = path.strip_prefix(root).expect("it was found below root");
+            let parts = below.components().map(|part| part.as_os_str());
+            let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
+            files.insert(parts.join("/"), fs::read(&path)?);
+        }
+        Ok(())
+    }
+    let mut files = Files::new();
+    walk(root, root, &mut files)?;
+    Ok(files)
+}
+
+/// Makes `dir` hold the embedded files and none of an earlier build. When it does already, it is
+/// left alone: a session in a terminal may outlive the app and still read them.
 fn write_embedded(dir: &Path) -> anyhow::Result<()> {
+    let files = embedded();
+    if files_under(dir).is_ok_and(|there| there == files) {
+        return Ok(());
+    }
     match fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -47,8 +85,7 @@ fn write_embedded(dir: &Path) -> anyhow::Result<()> {
             return Err(error).with_context(|| format!("cannot clear {}", dir.display()));
         }
     }
-    for path in PluginFiles::iter() {
-        let file = PluginFiles::get(&path).expect("iter lists only embedded files");
+    for (path, data) in files {
         let target = path
             .split('/')
             .fold(dir.to_owned(), |dir, part| dir.join(part));
@@ -56,48 +93,17 @@ fn write_embedded(dir: &Path) -> anyhow::Result<()> {
             fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        fs::write(&target, &file.data)
-            .with_context(|| format!("cannot write {}", target.display()))?;
+        fs::write(&target, data).with_context(|| format!("cannot write {}", target.display()))?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
-    /// Every file under `dir`, keyed by its path relative to `dir` with `/` separators.
-    fn files_under(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-        fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(root, &path, files);
-                } else {
-                    let relative = path.strip_prefix(root).unwrap();
-                    let key = relative
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    files.insert(key, fs::read(&path).unwrap());
-                }
-            }
-        }
-        let mut files = BTreeMap::new();
-        walk(dir, dir, &mut files);
-        files
-    }
-
-    fn embedded() -> BTreeMap<String, Vec<u8>> {
-        PluginFiles::iter()
-            .map(|path| {
-                let data = PluginFiles::get(&path).unwrap().data.into_owned();
-                (path.into_owned(), data)
-            })
-            .collect()
+    fn files_under(dir: &Path) -> Files {
+        super::files_under(dir).unwrap()
     }
 
     #[test]
@@ -117,8 +123,12 @@ mod tests {
         write_embedded(&dir).unwrap();
         assert_eq!(files_under(&dir), files_under(&source_dir()));
 
-        // A second start over the same folder gives the same result.
+        // A second start leaves them alone, even one that somebody has open.
+        let manifest = dir.join(".claude-plugin").join("plugin.json");
+        let written = || fs::metadata(&manifest).unwrap().modified().unwrap();
+        let before = written();
         write_embedded(&dir).unwrap();
+        assert_eq!(written(), before);
         assert_eq!(files_under(&dir), files_under(&source_dir()));
     }
 
@@ -139,9 +149,38 @@ mod tests {
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     }
 
+    fn skill(name: &str) -> String {
+        let path = source_dir().join("skills").join(name).join("SKILL.md");
+        let text = fs::read_to_string(path).unwrap();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// afterhours waits for CI without a place on the PC, a session keeps its own.
+    #[test]
+    fn no_skill_lets_an_unattended_session_wait_for_ci() {
+        for name in ["implement", "review", "fix-ci", "finish"] {
+            let text = skill(name);
+            assert!(!text.contains("--watch"), "{name}");
+            assert!(text.contains("Do not wait for"), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_skill_has_its_session_leave_nothing_behind() {
+        for name in ["implement", "review", "fix-ci", "finish"] {
+            let text = skill(name);
+            for rule in [
+                "Files for your own use (texts to post, notes, logs) go outside the repository",
+                "stop every server, watcher and other background program you started",
+            ] {
+                assert!(text.contains(rule), "{name}: {rule}");
+            }
+        }
+    }
+
     #[test]
     fn each_skill_is_named_after_its_folder() {
-        for skill in ["implement", "review", "fix-ci"] {
+        for skill in ["implement", "review", "fix-ci", "finish"] {
             let path = source_dir().join("skills").join(skill).join("SKILL.md");
             let text = fs::read_to_string(&path).unwrap();
             let front_matter = text

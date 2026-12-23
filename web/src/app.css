@@ -1,247 +1,297 @@
+/*
+ * One rule for colour: amber waits for the owner, blue is the machine at work, red failed,
+ * green is done. A window without amber needs nothing. Dark and light follow Windows.
+ */
 :root {
   color-scheme: light dark;
-  --bg: #f4f5f8;
-  --card: #ffffff;
-  --inset: #f0f2f6;
-  --text: #1b1e27;
-  --muted: #5d6474;
-  --border: #dcdfe7;
-  --field: #8b92a3;
-  --rest: #c3c8d4;
-  --accent: #2b5fc7;
-  --accent-soft: #e6edfb;
-  --on-accent: #ffffff;
-  --warn: #a8480a;
-  --warn-soft: #fdf0e4;
-  --bad: #b3261e;
-  --bad-soft: #fcebea;
-  --good: #17703a;
-  --good-soft: #e4f4e9;
-  --radius: 12px;
-  --mono: ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace;
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  font-size: 16px;
-  line-height: 1.45;
-  background: var(--bg);
-  color: var(--text);
-  -webkit-text-size-adjust: 100%;
+  --desk: light-dark(#eceef3, #12141a);
+  --sheet: light-dark(#ffffff, #1a1d25);
+  --raised: light-dark(#ffffff, #232732);
+  --well: light-dark(#eef0f5, #12141a);
+  --hover: light-dark(#e3e6ed, #1c2029);
+  --pick: light-dark(#dadfe9, #282e3c);
+  --line: light-dark(#d9dde6, #2b303c);
+  --cell: light-dark(#c5cbd8, #363c4b);
+  --ink: light-dark(#171a21, #e8eaf0);
+  --ink2: light-dark(#4d5464, #a9afbe);
+  --ink3: light-dark(#5f6676, #8d94a6);
+  --you: light-dark(#f7be4f, #f4bc55);
+  --youink: #231600;
+  --youtext: light-dark(#7d4b00, #f4bc55);
+  --youline: light-dark(#cf8f22, #f4bc55);
+  --wash: light-dark(#fff6e3, #2a2419);
+  --work: light-dark(#3a52c6, #93a9ff);
+  --bad: light-dark(#b0281e, #ff8f82);
+  --badwash: light-dark(#fdeeec, #2e1f21);
+  --ok: light-dark(#186c41, #7ccba0);
+  --okfill: light-dark(#4fa67a, #4f9d78);
+  --code: light-dark(#eef0f5, #242936);
+  --ui: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  --display: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
+  /* The pane's texts, lists and buttons end at one edge, however wide the window is. */
+  --col: 840px;
+  /* In a wide window they stand in the middle of it, wherever a scroll bar shows. */
+  --side: max(0px, calc((100cqw - var(--col)) / 2 - 28px));
+  --mono: 'Cascadia Code', 'Cascadia Mono', ui-monospace, Consolas, monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #14161b;
-    --card: #1d2027;
-    --inset: #16191f;
-    --text: #e6e8ee;
-    --muted: #a0a7b7;
-    --border: #30343f;
-    --field: #6c7487;
-    --rest: #4a505e;
-    --accent: #8ab0fa;
-    --accent-soft: #243150;
-    --on-accent: #10141d;
-    --warn: #f0ab66;
-    --warn-soft: #35291c;
-    --bad: #f58f86;
-    --bad-soft: #3a2222;
-    --good: #83cf8b;
-    --good-soft: #1e3125;
-  }
-}
-
-* {
+*,
+::before,
+::after {
   box-sizing: border-box;
+  min-width: 0;
+  margin: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
 }
 
 body {
-  margin: 0;
-}
-
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-
-h1:focus,
-h2:focus {
-  outline: none;
-}
-
-a {
-  color: var(--accent);
-  text-underline-offset: 2px;
-}
-
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  overflow: hidden;
+  background: var(--desk);
+  color: var(--ink);
+  font: 13px/20px var(--ui);
 }
 
 button,
-.button {
-  position: relative;
+select,
+input,
+textarea {
   font: inherit;
-  font-size: 0.9375rem;
-  font-weight: 550;
-  min-height: 40px;
-  padding: 0 14px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--text);
+  color: inherit;
 }
 
-button,
-.button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
+button {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
   cursor: pointer;
-  text-decoration: none;
-  white-space: nowrap;
-}
-
-/* Behind the name of a link that leaves the page. */
-.button[target='_blank'] svg {
-  width: 11px;
-  height: 11px;
-  margin-left: -2px;
-  opacity: 0.75;
-}
-
-button:hover:not(:disabled),
-.button:hover {
-  border-color: var(--muted);
 }
 
 button:disabled {
   cursor: default;
-  opacity: 0.55;
+  opacity: 0.5;
 }
 
-.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+:focus-visible {
+  outline: 2px solid var(--work);
+  outline-offset: 1px;
 }
 
-.danger {
-  color: var(--bad);
-}
-
-.danger.primary {
-  background: var(--bad);
-  border-color: var(--bad);
-  color: var(--on-accent);
-}
-
-.quiet {
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-  font-weight: 500;
-}
-
-/* The small buttons of a list row. */
-.compact {
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 8px;
-  font-size: 0.8125rem;
-}
-
-/* A button inside a sentence. */
-.link {
-  display: inline;
-  min-height: 0;
-  padding: 0 2px;
-  border: 0;
-  background: none;
-  color: var(--accent);
-  font-size: inherit;
-  font-weight: inherit;
-  text-decoration: underline;
+a {
+  color: var(--work);
   text-underline-offset: 2px;
-  white-space: normal;
 }
 
-@media (pointer: coarse) {
-  button:not(.compact, .link),
-  .button:not(.compact) {
-    min-height: 44px;
-  }
-  .compact {
-    min-height: 34px;
-  }
-  /* A small button takes a finger that lands next to it. */
-  .compact::after,
-  .link::after {
-    content: '';
-    position: absolute;
-    inset: -5px -2px;
-  }
-}
-
-textarea {
-  display: block;
-  width: 100%;
-  min-height: 72px;
-  max-height: 50vh;
-  padding: 10px 12px;
-  border: 1px solid var(--field);
-  border-radius: 9px;
-  background: var(--card);
-  color: var(--text);
-  /* Below 16px a phone zooms in on the field. */
-  font: inherit;
-  resize: vertical;
-  field-sizing: content;
-}
-
-textarea::placeholder {
-  color: var(--muted);
-}
-
-.card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-
-.muted {
-  color: var(--muted);
-}
-
-.problem {
-  color: var(--bad);
+code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--code);
+  font: 0.9em/1.4 var(--mono);
   overflow-wrap: anywhere;
 }
 
-.count {
-  font-size: 0.8125rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  padding: 0 8px;
-  border-radius: 99px;
-  background: var(--border);
-  color: var(--muted);
+h1 {
+  font: 600 21px/28px var(--display);
+  letter-spacing: -0.005em;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
-/* The heading above a group of cards. */
-.section {
-  display: flex;
+h2 {
+  margin-bottom: 4px;
+  font: 600 14px/20px var(--ui);
+}
+
+h2 small {
+  margin-left: 6px;
+  color: var(--ink3);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+/* Buttons: plain, `p` the main one, `y` settles what waits for the owner, `q` quiet, `s` small. */
+.b {
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  margin: 4px 0 8px;
-  font-size: 1rem;
-  font-weight: 650;
+  height: 30px;
+  padding: 0 13px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
 }
 
-.small {
-  font-size: 0.875rem;
+.b:hover:not(:disabled) {
+  border-color: var(--ink3);
+}
+
+.b.p {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--sheet);
+}
+
+.b.y {
+  border-color: var(--youline);
+  background: var(--you);
+  color: var(--youink);
+}
+
+.b.p:hover:not(:disabled),
+.b.y:hover:not(:disabled) {
+  filter: brightness(1.07);
+}
+
+.b.q {
+  border-color: transparent;
+  background: none;
+  color: var(--ink2);
+  font-weight: 400;
+}
+
+.b.q:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.b.s {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A name that leads somewhere. */
+.go {
+  border-radius: 4px;
+}
+
+.go:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.you {
+  color: var(--youtext);
+}
+
+.bad {
+  color: var(--bad);
+}
+
+.dim {
+  color: var(--ink2);
+}
+
+/* A number or a code in front of a title. */
+.n {
+  margin-right: 6px;
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+}
+
+.cut {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+kbd {
+  font: 11px/1 var(--ui);
+  opacity: 0.72;
+}
+
+/* The lists in the pane: a time or number, what it is, how it is. */
+.table > * {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  gap: 12px;
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.table > button:hover {
+  background: var(--hover);
+}
+
+.table :is(time, .no) {
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.table .m {
+  max-width: 34ch;
+  color: var(--ink3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.table .m.you {
+  color: var(--youtext);
+}
+
+.table .m.bad {
+  color: var(--bad);
+}
+
+/* Leads out of this window, into the browser. */
+a.b::after,
+a[role='menuitem']::after {
+  content: '\2197' / '';
+  margin-left: -3px;
+  color: var(--ink3);
+  font-size: 12px;
+}
+
+a[role='menuitem']::after {
+  margin-left: 5px;
+}
+
+/* Something the pane says about itself. */
+.wash {
+  display: grid;
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: 8px;
+  background: var(--wash);
+}
+
+.wash.failed {
+  background: var(--badwash);
+}
+
+/* Code in the amber of the rest. */
+.wash:not(.failed) :is(code, pre) {
+  background: light-dark(#fbe9c4, #3a3222);
 }
 
 .sr-only {
@@ -253,9 +303,23 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
+/* Nothing moves at the edge of the eye while the owner works in another window. */
+.away * {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+/* Windows' contrast themes drop backgrounds: what is chosen keeps an edge. */
+@media (forced-colors: active) {
+  [aria-current='true'],
+  [aria-pressed='true'] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }
