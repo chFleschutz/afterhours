@@ -403,6 +403,68 @@ pub fn has_landed(round: &Round, snapshot: &Snapshot) -> bool {
     prs.any(|pr| pr.state == PrState::Merged && pr.base_branch == round.branch)
 }
 
+/// What is in a round's branch, and what of its milestone is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contents<'a> {
+    /// The open issues whose work is in the branch, each with the PR that brought it there. Also
+    /// those that are in another milestone by now: the round's merge takes their work along.
+    pub landed: Vec<(&'a Issue, &'a PullRequest)>,
+    /// The milestone's other open issues.
+    pub open: Vec<&'a Issue>,
+}
+
+impl Contents<'_> {
+    /// How much is there while an issue is missing; `None` once the round is complete. An idea
+    /// is no planned work, so it is not missing.
+    pub fn partial(&self) -> Option<Partial> {
+        let missing = self.open.iter().filter(|issue| !issue.has_label(IDEA));
+        let missing = missing.count();
+        (missing > 0).then_some(Partial {
+            landed: self.landed.len(),
+            all: self.landed.len() + missing,
+        })
+    }
+}
+
+/// How many of a milestone's issues are in its round, as long as some are missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partial {
+    pub landed: usize,
+    pub all: usize,
+}
+
+impl fmt::Display for Partial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} of {} issues", self.landed, self.all)
+    }
+}
+
+impl Partial {
+    /// The same as a short sentence for the owner, without a full stop.
+    pub fn reason(&self) -> String {
+        format!("{self} are in it")
+    }
+}
+
+pub fn contents<'a>(round: &Round, snapshot: &'a Snapshot) -> Contents<'a> {
+    let landed = |issue: &'a Issue| {
+        let mut prs = issue.pull_requests.iter().rev();
+        prs.find(|pr| pr.state == PrState::Merged && pr.base_branch == round.branch)
+    };
+    let mut contents = Contents {
+        landed: Vec::new(),
+        open: Vec::new(),
+    };
+    for issue in &snapshot.issues {
+        match landed(issue) {
+            Some(pr) => contents.landed.push((issue, pr)),
+            None if issue.milestone.as_ref() == Some(&round.milestone) => contents.open.push(issue),
+            None => {}
+        }
+    }
+    contents
+}
+
 /// Whether the round's own work has something to do as soon as nothing of the round runs, and
 /// how it begins. `conflict`: the default branch does not go into the round's branch by itself.
 ///
@@ -1012,6 +1074,44 @@ mod tests {
             None,
             "GitHub opens no PR without a commit"
         );
+    }
+
+    #[test]
+    fn a_round_is_partial_while_planned_issues_of_its_milestone_are_not_in_it() {
+        let partial = |issues: Vec<Issue>| {
+            let world = round_with(issues);
+            let partial = contents(&world.kept.rounds[0], &world.snapshot).partial();
+            partial.map(|partial| (partial.to_string(), partial.reason()))
+        };
+        assert_eq!(partial(Vec::new()), None);
+        assert_eq!(partial(vec![labelled(2, IDEA)]), None);
+        // Whatever holds them.
+        let missing = vec![
+            issue(2, OWNER),
+            labelled(3, NEEDS_DESIGN),
+            with_pr(4),
+            issue(5, "alice"),
+            labelled(6, IDEA),
+        ];
+        let says = (
+            "1 of 5 issues".to_owned(),
+            "1 of 5 issues are in it".to_owned(),
+        );
+        assert_eq!(partial(missing), Some(says));
+        let elsewhere = with(2, |issue| issue.milestone = Some("M2".to_owned()));
+        assert_eq!(partial(vec![elsewhere]), None);
+    }
+
+    #[test]
+    fn what_landed_counts_also_after_it_moved_to_another_milestone() {
+        let mut world = round_with(vec![issue(2, OWNER)]);
+        let landed = world.snapshot.issues.iter_mut();
+        for issue in landed.filter(|issue| issue.landed) {
+            issue.milestone = Some("M2".to_owned());
+        }
+        let contents = contents(&world.kept.rounds[0], &world.snapshot);
+        let all = Partial { landed: 1, all: 2 };
+        assert_eq!(contents.partial(), Some(all));
     }
 
     #[test]

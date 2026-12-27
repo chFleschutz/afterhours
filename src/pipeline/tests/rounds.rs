@@ -760,6 +760,7 @@ async fn an_issue_answered_after_the_pr_was_ready_lands_and_the_own_work_comes_a
     let pr = world.round().pr.unwrap();
     let first = world.branch_head();
     assert!(world.github.pr(pr).body.contains("Waits for your answer"));
+    assert_eq!(world.github.pr(pr).title, "M1 (1 of 2 issues)");
 
     world.act(go_on(3)).await;
     world.until_landed(3).await;
@@ -769,6 +770,7 @@ async fn an_issue_answered_after_the_pr_was_ready_lands_and_the_own_work_comes_a
     assert_eq!(world.round().finished_head, Some(second));
     assert_eq!(world.round().pr, Some(pr), "the same PR");
     assert_eq!(world.count(pr, "finish"), 2);
+    assert_eq!(world.github.pr(pr).title, "M1");
     let body = world.github.pr(pr).body;
     assert!(
         body.contains("Closes #1") && body.contains("Closes #3"),

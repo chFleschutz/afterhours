@@ -441,10 +441,11 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             return Err(closed_meanwhile(run));
         };
         let branch = &run.branch;
-        let body = round_text(&state, branch, &self.config.owner, &found.body);
-        if body != found.body {
-            let edit = || self.github.edit_pr_body(pr, &body);
-            self.insist(run, "GitHub did not take the PR's new text", edit)
+        if let Some(text) = round_text(&state, branch, &self.config.owner, &found.body)
+            && !text.is_on(&found)
+        {
+            let write = || self.write_text(&found, &text);
+            self.insist(run, "GitHub did not take the PR's new text", write)
                 .await?;
         }
         if found.draft {
