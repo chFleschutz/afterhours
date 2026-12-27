@@ -61,6 +61,16 @@ pub struct RunSpec {
     pub kill: KillSignal,
     /// Hears what the session says while it runs.
     pub feed: Feed,
+    /// What has to be on GitHub before the session may end; `None` lets it end freely.
+    pub contract: Option<Contract>,
+}
+
+/// An implement session ends with an open PR from `branch`, or with a question on `issue`. The
+/// plugin's `Stop` hook (`plugin/hooks/exit-contract.sh`) holds it until then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contract {
+    pub issue: u64,
+    pub branch: String,
 }
 
 /// What a running session tells beside its transcript.
@@ -317,8 +327,8 @@ impl KillSignal {
 }
 
 /// The real runner: `claude -p --input-format stream-json --output-format stream-json
-/// --verbose --permission-mode auto --plugin-dir <dir>` in the worktree, one Job Object per
-/// session. Its stdin stays open until the turn's result, for the owner's messages.
+/// --verbose --include-hook-events --permission-mode auto --plugin-dir <dir>` in the worktree, one
+/// Job Object per session. Its stdin stays open until the turn's result, for the owner's messages.
 ///
 /// It looks for `claude` before every session: the owner may install or move it meanwhile. A
 /// `.cmd` shim is fine: Rust runs it through `cmd.exe`, and the job holds its children.
@@ -357,6 +367,11 @@ const NO_BACKGROUND: (&str, &str) = ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"
 /// Code allows 10. A full build and its tests, one after the other, need about 30. A command that
 /// hangs for all of it still leaves the session more than half of its step. The skills name it.
 pub(crate) const LONGEST_COMMAND: (&str, &str) = ("BASH_MAX_TIMEOUT_MS", "2700000");
+
+/// Tell the plugin's `Stop` hook which [`Contract`] the session has. Without them it does nothing,
+/// as in the owner's own sessions and in a terminal.
+pub(crate) const CONTRACT_ISSUE: &str = "AFTERHOURS_ISSUE";
+pub(crate) const CONTRACT_BRANCH: &str = "AFTERHOURS_BRANCH";
 
 impl ClaudeRunner {
     /// Without it the error is the one of a program that is not there.
@@ -489,6 +504,11 @@ fn claude_command(program: &Path, spec: &RunSpec, resume: Option<&str>) -> Comma
             NO_BACKGROUND,
             LONGEST_COMMAND,
         ]);
+    if let Some(contract) = &spec.contract {
+        command
+            .env(CONTRACT_ISSUE, contract.issue.to_string())
+            .env(CONTRACT_BRANCH, &contract.branch);
+    }
     command
 }
 
@@ -500,6 +520,8 @@ fn claude_args(spec: &RunSpec, resume: Option<&str>) -> Vec<OsString> {
         "--output-format",
         "stream-json",
         "--verbose",
+        // The transcript then shows each time the plugin's hook held the session.
+        "--include-hook-events",
         "--permission-mode",
         "auto",
         "--plugin-dir",
@@ -1334,6 +1356,7 @@ pub mod fake {
         pub says: Vec<String>,
         pub transcript: PathBuf,
         pub default_branch: String,
+        pub contract: Option<Contract>,
     }
 
     /// What the session does to the world (GitHub, mostly) before it ends.
@@ -1421,6 +1444,7 @@ pub mod fake {
                 says: spec.says,
                 transcript: spec.transcript,
                 default_branch: spec.default_branch,
+                contract: spec.contract,
             };
             self.calls.lock().unwrap().push(call.clone());
             let script = self.scripts.lock().unwrap().pop_front();
@@ -1499,6 +1523,7 @@ mod tests {
     const USAGE_LIMIT: &str =
         include_str!("../tests/fixtures/stream-json/usage-limit-session-record.jsonl");
     const API_ERROR: &str = include_str!("../tests/fixtures/stream-json/api-error.jsonl");
+    const HELD: &str = include_str!("../tests/fixtures/stream-json/held.jsonl");
 
     #[test]
     fn a_successful_session_completes_with_its_id_and_result() {
@@ -1793,6 +1818,56 @@ mod tests {
         }
     }
 
+    /// The first result closes the inbox and with it the session's stdin, so none may come before.
+    #[test]
+    fn a_session_that_the_hook_held_has_one_result_at_its_end() {
+        let mut stream = StreamParser::default();
+        let (before, last) = HELD.trim_end().rsplit_once('\n').unwrap();
+        for line in before.lines() {
+            stream.line(line);
+            assert_eq!(stream.result, None, "{line}");
+            assert_eq!(stream.error, None, "{line}");
+        }
+        stream.line(last);
+        let said = "turn 2: I will go on later".to_owned();
+        assert_eq!(
+            classify(ProcessEnd::Exited(Some(0)), &stream, ""),
+            End::Completed {
+                result: said.clone(),
+                last: said,
+                cut: false,
+            }
+        );
+    }
+
+    /// The plugin's hook goes by them: it holds a session that has them and no other.
+    #[test]
+    fn only_a_session_with_a_contract_gets_its_issue_and_branch() {
+        let mut spec = spec(PathBuf::from("t.jsonl"), KillSignal::never());
+        for contract in [
+            None,
+            Some(Contract {
+                issue: 31,
+                branch: "feat/exit contract".to_owned(),
+            }),
+        ] {
+            let expected = match contract {
+                None => [None, None],
+                Some(_) => [Some("31"), Some("feat/exit contract")],
+            };
+            spec.contract = contract;
+            for resume in [None, Some("a-session")] {
+                let command = claude_command("claude.exe".as_ref(), &spec, resume);
+                let var = |name: &str| {
+                    let mut set = command.as_std().get_envs();
+                    set.find_map(|(key, value)| (key == name).then_some(value?.to_str()?))
+                };
+                let set = ["AFTERHOURS_ISSUE", "AFTERHOURS_BRANCH"].map(var);
+                assert_eq!(set, expected, "{resume:?}");
+            }
+        }
+    }
+
     /// As the documentation of Claude Code has it. Not recorded.
     #[test]
     fn a_session_whose_actions_nobody_checks_has_failed_however_it_ends() {
@@ -1890,6 +1965,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             kill,
             feed: Feed::default(),
+            contract: None,
         }
     }
 
@@ -1906,8 +1982,8 @@ mod tests {
         let (flags, rules) = new.split_at(new.len() - denied("trunk").len());
         assert_eq!(
             flags.join(" "),
-            "-p --input-format stream-json --output-format stream-json --verbose --permission-mode auto \
-             --plugin-dir C:/after hours/plugin --disallowedTools"
+            "-p --input-format stream-json --output-format stream-json --verbose --include-hook-events \
+             --permission-mode auto --plugin-dir C:/after hours/plugin --disallowedTools"
         );
         assert_eq!(rules, denied("trunk"));
         let resumed = args(Some("abc")).join(" ");
@@ -2411,6 +2487,7 @@ mod tests {
             timeout: Duration::from_secs(300),
             kill: KillSignal::never(),
             feed: Feed::default(),
+            contract: None,
         };
         let first = runner.run(spec.clone()).await.unwrap();
         assert!(
