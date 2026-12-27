@@ -1197,9 +1197,10 @@ async fn an_issue_that_failed_on_a_landed_ones_branch_is_not_landed() {
     world.run().await;
     world.until_landed(1).await;
     world.until_ended(2, Outcome::Failed).await;
-    world.until_ready().await;
+    world.until_partial().await;
     assert!(!world.state().issue(2).unwrap().landed);
-    assert_eq!(world.reasons().len(), 1, "the owner hears of it");
+    let failed = world.state().kept.item(2, ItemKind::Failed).cloned();
+    assert!(failed.is_some(), "the owner hears of it");
     let pr = world.round().pr.unwrap();
     let body = world.github.pr(pr).body;
     assert!(
@@ -1958,7 +1959,9 @@ async fn the_worktree_of_an_issue_that_was_closed_without_work_goes() {
     world.github.edit(1, |issue| issue.open = false);
     let gone = || !world.workspace.has_worktree(&branch_of(1));
     world.eventually("the removal", gone).await;
-    assert_eq!(world.reasons(), Vec::<String>::new());
+    // With #2 landed the milestone was partial until now.
+    let nothing = || world.reasons().is_empty();
+    world.eventually("nothing to need the owner", nothing).await;
 }
 
 #[tokio::test]

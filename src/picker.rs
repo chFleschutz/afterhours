@@ -403,6 +403,68 @@ pub fn has_landed(round: &Round, snapshot: &Snapshot) -> bool {
     prs.any(|pr| pr.state == PrState::Merged && pr.base_branch == round.branch)
 }
 
+/// What is in a round's branch, and what of its milestone is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contents<'a> {
+    /// The open issues whose work is in the branch, each with the PR that brought it there. Also
+    /// those that are in another milestone by now: the round's merge takes their work along.
+    pub landed: Vec<(&'a Issue, &'a PullRequest)>,
+    /// The milestone's other open issues.
+    pub open: Vec<&'a Issue>,
+}
+
+impl Contents<'_> {
+    /// How much is there while an issue is missing; `None` once the round is complete. An idea
+    /// is no planned work, so it is not missing.
+    pub fn partial(&self) -> Option<Partial> {
+        let missing = self.open.iter().filter(|issue| !issue.has_label(IDEA));
+        let missing = missing.count();
+        (missing > 0).then_some(Partial {
+            landed: self.landed.len(),
+            all: self.landed.len() + missing,
+        })
+    }
+}
+
+/// How many of a milestone's issues are in its round, as long as some are missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partial {
+    pub landed: usize,
+    pub all: usize,
+}
+
+impl fmt::Display for Partial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} of {} issues", self.landed, self.all)
+    }
+}
+
+impl Partial {
+    /// The same as a short sentence for the owner, without a full stop.
+    pub fn reason(&self) -> String {
+        format!("{self} are in it")
+    }
+}
+
+pub fn contents<'a>(round: &Round, snapshot: &'a Snapshot) -> Contents<'a> {
+    let landed = |issue: &'a Issue| {
+        let mut prs = issue.pull_requests.iter().rev();
+        prs.find(|pr| pr.state == PrState::Merged && pr.base_branch == round.branch)
+    };
+    let mut contents = Contents {
+        landed: Vec::new(),
+        open: Vec::new(),
+    };
+    for issue in &snapshot.issues {
+        match landed(issue) {
+            Some(pr) => contents.landed.push((issue, pr)),
+            None if issue.milestone.as_ref() == Some(&round.milestone) => contents.open.push(issue),
+            None => {}
+        }
+    }
+    contents
+}
+
 /// Whether the round's own work has something to do as soon as nothing of the round runs, and
 /// how it begins. `conflict`: the default branch does not go into the round's branch by itself.
 ///
@@ -437,9 +499,17 @@ pub fn own_work_due(round: &Round, scene: &Scene, conflict: bool) -> Option<Due>
     }
     let head = &branch.head;
     if round.finished_head.as_ref() == Some(head) {
+        if !round.accepted && contents(round, snapshot).partial().is_some() {
+            // It waits for more issues, or for the owner to take it as it is.
+            return None;
+        }
+        let pr = pr?;
+        // It was partial, and what was missing is gone: closed, or in no milestone any more. Where
+        // GitHub has no drafts only the item says so.
+        let was_partial = pr.draft || scene.kept.item(pr.number, ItemKind::Look).is_some();
         // A check that came late, or ran again.
-        let red = pr.is_some_and(|pr| pr.head_commit == *head && pr.ci == CiStatus::Failure);
-        return red.then_some(Due::Ci);
+        let red = pr.head_commit == *head && pr.ci == CiStatus::Failure;
+        return (was_partial || red).then_some(Due::Ci);
     }
     if round.updated {
         return Some(Due::Ci);
@@ -1015,6 +1085,44 @@ mod tests {
     }
 
     #[test]
+    fn a_round_is_partial_while_planned_issues_of_its_milestone_are_not_in_it() {
+        let partial = |issues: Vec<Issue>| {
+            let world = round_with(issues);
+            let partial = contents(&world.kept.rounds[0], &world.snapshot).partial();
+            partial.map(|partial| (partial.to_string(), partial.reason()))
+        };
+        assert_eq!(partial(Vec::new()), None);
+        assert_eq!(partial(vec![labelled(2, IDEA)]), None);
+        // Whatever holds them.
+        let missing = vec![
+            issue(2, OWNER),
+            labelled(3, NEEDS_DESIGN),
+            with_pr(4),
+            issue(5, "alice"),
+            labelled(6, IDEA),
+        ];
+        let says = (
+            "1 of 5 issues".to_owned(),
+            "1 of 5 issues are in it".to_owned(),
+        );
+        assert_eq!(partial(missing), Some(says));
+        let elsewhere = with(2, |issue| issue.milestone = Some("M2".to_owned()));
+        assert_eq!(partial(vec![elsewhere]), None);
+    }
+
+    #[test]
+    fn what_landed_counts_also_after_it_moved_to_another_milestone() {
+        let mut world = round_with(vec![issue(2, OWNER)]);
+        let landed = world.snapshot.issues.iter_mut();
+        for issue in landed.filter(|issue| issue.landed) {
+            issue.milestone = Some("M2".to_owned());
+        }
+        let contents = contents(&world.kept.rounds[0], &world.snapshot);
+        let all = Partial { landed: 1, all: 2 };
+        assert_eq!(contents.partial(), Some(all));
+    }
+
+    #[test]
     fn a_finished_head_needs_no_own_work_until_something_lands_on_it() {
         let mut world = round_with(Vec::new());
         world.snapshot.prs.push(round_pr(|pr| pr.draft = false));
@@ -1023,6 +1131,58 @@ mod tests {
         assert_eq!(world.due(), None);
         world.kept.rounds[0].finished_head = Some("before".to_owned());
         assert_eq!(world.due(), Some(Due::Finish));
+    }
+
+    /// The own work is through, and #2 waits for an answer.
+    fn partial_round() -> World {
+        let mut world = round_with(vec![labelled(2, NEEDS_DESIGN)]);
+        world.snapshot.prs.push(round_pr(|_| {}));
+        world.kept.rounds[0].pr = Some(50);
+        world.kept.rounds[0].finished_head = Some("r0".to_owned());
+        world
+    }
+
+    #[test]
+    fn a_partial_round_that_is_through_waits_for_issues_or_for_the_owner() {
+        let mut world = partial_round();
+        for ci in [CiStatus::Success, CiStatus::Failure, CiStatus::Pending] {
+            world.snapshot.prs.last_mut().unwrap().ci = ci;
+            assert_eq!(world.due(), None);
+        }
+        let mut accepted = partial_round();
+        accepted.kept.rounds[0].accepted = true;
+        assert_eq!(accepted.due(), Some(Due::Ci));
+        accepted.snapshot.prs.last_mut().unwrap().draft = false;
+        assert_eq!(accepted.due(), None, "it is ready");
+        // As for any other round.
+        let mut landed = partial_round();
+        landed.kept.rounds[0].finished_head = Some("before".to_owned());
+        assert_eq!(landed.due(), Some(Due::Finish));
+        let mut conflicts = partial_round();
+        conflicts.snapshot.prs.last_mut().unwrap().merge_state = MergeState::Dirty;
+        assert_eq!(conflicts.due(), Some(Due::Finish));
+        let mut asked = partial_round();
+        asked.kept.rounds[0].changes_asked = true;
+        assert_eq!(asked.due(), Some(Due::Finish));
+    }
+
+    #[test]
+    fn a_draft_that_became_complete_only_needs_its_checks() {
+        let mut world = partial_round();
+        world.snapshot.issues.retain(|issue| issue.number != 2);
+        assert_eq!(world.due(), Some(Due::Ci));
+        // Where GitHub has no drafts, the owner's turn says that it is not ready yet.
+        world.snapshot.prs.last_mut().unwrap().draft = false;
+        assert_eq!(world.due(), None);
+        world.kept.items = vec![Item {
+            issue: 50,
+            title: String::new(),
+            kind: ItemKind::Look,
+            reason: "1 of 2 issues are in it".to_owned(),
+            question: None,
+            since: 1,
+        }];
+        assert_eq!(world.due(), Some(Due::Ci));
     }
 
     #[test]

@@ -19,7 +19,7 @@
   import { firstTab, runKey } from './steps';
   import type { Action } from './types/Action';
   import type { Project } from './types/Project';
-  import { boxOf, isFree, issueRuns, onceResumed, statusLine } from './words';
+  import { boxOf, isFree, issueRuns, onceResumed, statusLine, takenAsItIs } from './words';
   import Words from './Words.svelte';
 
   // An issue, or a milestone's own work on its PR.
@@ -105,7 +105,7 @@
   }
 
   const accepted = $derived(
-    `${name} is accepted as it is.${milestone && later ? ` It goes into the milestone's branch${later}.` : ''}`,
+    found.own ? takenAsItIs(name, project) : `${name} is accepted as it is.${milestone && later ? ` It goes into the milestone's branch${later}.` : ''}`,
   );
 
   /** The milestone's next issue that needs a decision, after the last one the milestone and its Run. */
@@ -138,7 +138,11 @@
   {:else if row.status === 'look'}
     <div class="wash">
       <p class="what you"><Glyph mark="look" /><span><Words parts={sentence(row.reason ?? 'The review left findings open')} project={project.id} /></span></p>
-      <p>It goes no further by itself. Say what to do about it{has('land_anyway') ? ', or accept it as it is' : ''}.</p>
+      {#if found.own}
+        <p>It gets ready by itself once the missing issues are in. You can also accept it as it is.</p>
+      {:else}
+        <p>It goes no further by itself. Say what to do about it{has('land_anyway') ? ', or accept it as it is' : ''}.</p>
+      {/if}
       {#if row.pr}<Findings pr={row.pr} />{/if}
     </div>
   {:else if row.status === 'ready'}

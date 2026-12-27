@@ -641,7 +641,8 @@ impl Handle {
         Ok(())
     }
 
-    /// Lets an issue's PR land as the owner sees it now, over comments and open findings.
+    /// Lets an issue's PR land as the owner sees it now, over comments and open findings. With
+    /// the number of a round's PR: takes the round as it is, though issues are missing.
     async fn land_anyway(&self, issue: u64) -> Done {
         let owner = &self.config.owner;
         // The page did not show them what somebody wrote since the last read.
@@ -652,10 +653,18 @@ impl Handle {
         if state.runs(issue) {
             return rejected(format!("#{issue} still runs."));
         }
+        if state.kept.round_of_pr(issue).is_some() {
+            if state.kept.item(issue, ItemKind::Look).is_none() {
+                return rejected(format!("#{issue} does not wait for you."));
+            }
+            self.send(Order::Accept { pr: issue }).await?;
+            self.shared.outdated();
+            return Ok(());
+        }
         let pr = state
             .issue(issue)
             .and_then(|issue| open_pr(&issue).cloned());
-        let Some(pr) = pr.filter(|_| state.kept.round_of_pr(issue).is_none()) else {
+        let Some(pr) = pr else {
             return rejected(format!("#{issue} has no PR to land."));
         };
         let snapshot = state

@@ -18,6 +18,7 @@ import {
   onceResumed,
   ownWord,
   phaseLine,
+  takenAsItIs,
   problemsOf,
   projectWord,
   rowWord,
@@ -190,6 +191,8 @@ test('in a paused project nothing is said to go on by itself', () => {
   expect(onceResumed(engine('working'))).toBe('');
   expect(onceResumed(engine('paused'))).toBe(' once you resume engine');
   expect(onceResumed(engine('pausing'))).toBe(' once you resume engine');
+  expect(takenAsItIs('M1', engine('working'))).toBe('M1 is accepted as it is. Its checks run, then it is your turn to merge.');
+  expect(takenAsItIs('M1', engine('paused'))).toBe('M1 is accepted as it is. Its checks run once you resume engine, then it is your turn to merge.');
   const on = milestone('M1: A', [], { phase: 'working' });
   expect(isFree('#1', on, engine('paused'))).toBe('#1 can run once you resume engine.');
   expect(isFree('#1', on, engine('working'))).toBe('#1 can run now.');

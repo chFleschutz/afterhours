@@ -125,6 +125,10 @@ pub enum Write {
         pr: u64,
         body: String,
     },
+    EditTitle {
+        pr: u64,
+        title: String,
+    },
     MarkReady {
         pr: u64,
     },
@@ -859,6 +863,16 @@ impl Github for FakeGithub {
         Ok(())
     }
 
+    async fn edit_pr_title(&self, pr: u64, title: &str) -> anyhow::Result<()> {
+        self.reachable()?;
+        self.state().pr(pr)?.title = title.to_owned();
+        self.wrote(Write::EditTitle {
+            pr,
+            title: title.to_owned(),
+        });
+        Ok(())
+    }
+
     async fn mark_ready(&self, pr: u64) -> anyhow::Result<()> {
         self.reachable()?;
         self.state().pr(pr)?.draft = false;
@@ -1173,13 +1187,15 @@ mod tests {
         let number = github.create_pr(&new).await.unwrap();
         assert_eq!(number, 10);
         github.edit_pr_body(number, "Later").await.unwrap();
+        github.edit_pr_title(number, "M1, later").await.unwrap();
         github.mark_ready(number).await.unwrap();
         let opened = read(&github).await.pr(number).unwrap().clone();
         assert_eq!((opened.draft, opened.body.as_str()), (false, "Later"));
+        assert_eq!(opened.title, "M1, later");
         assert_eq!(opened.head_commit, "r1");
         github.close_pr(number).await.unwrap();
         assert!(read(&github).await.pr(number).is_none());
-        assert_eq!(github.writes().len(), 4);
+        assert_eq!(github.writes().len(), 5);
     }
 
     #[tokio::test]

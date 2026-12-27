@@ -12,7 +12,7 @@ use crate::github::{
     CiStatus, Issue, MergeState, PrNow, PrState, PullRequest, Snapshot, is_closing_word,
 };
 use crate::model::{Before, Decision, Step};
-use crate::picker::{self, NEEDS_DESIGN, Scene};
+use crate::picker::{self, NEEDS_DESIGN, Partial, Scene};
 use crate::state::Said;
 use crate::store::{Outcome, StepRecord};
 
@@ -26,6 +26,8 @@ const LONG_BLOCK: usize = 40_000;
 const LONG_DECISION: usize = 500;
 /// The same for something the owner has to do before the merge. It often ends with a command.
 const LONG_BEFORE: usize = 2_000;
+/// The longest milestone's title in front of the counts: GitHub takes 256 characters for both.
+const LONG_TITLE: usize = 200;
 /// How much of such a text the question before a merge has. The page shows it whole.
 const SHORT_BEFORE: usize = 200;
 /// How many of them that question names.
@@ -401,9 +403,18 @@ pub fn before_merging(pr: &PullRequest, landed: &[(u64, &PullRequest)]) -> Vec<B
     landed.chain(of(None, pr)).collect()
 }
 
+/// The title of a round's PR: its milestone's, with how much is in it while issues are missing.
+pub fn round_title(milestone: &str, partial: Option<Partial>) -> String {
+    match partial {
+        Some(partial) => format!("{} ({partial})", clip(milestone, LONG_TITLE)),
+        None => milestone.to_owned(),
+    }
+}
+
 /// The text of a round's PR: `existing` with a new block of what is in the round and what is
 /// not. The block closes the issues once the PR merges. `open` has why each one is not in it.
 /// `no_checks`: GitHub runs no checks on PRs into the round's branch, as far as the driver saw.
+/// `partial`: how much is in the round while issues of the milestone are missing.
 ///
 /// What the owner has to do first stands on top, and is the last to be left out.
 ///
@@ -414,8 +425,12 @@ pub fn round_body(
     landed: &[(&Issue, &PullRequest)],
     open: &[(&Issue, String)],
     no_checks: bool,
+    partial: Option<Partial>,
 ) -> String {
     let mut block = String::from(BLOCK_BEGIN);
+    if let Some(partial) = partial {
+        let _ = write!(block, "\n**Partial:** {}.\n", partial.reason());
+    }
     let mut before = String::new();
     let mut left_out = 0;
     for (issue, pr) in landed {
@@ -1577,6 +1592,7 @@ mod tests {
             &[(&seven, &pr), (&eight, &other)],
             &[(&nine, "Waits for your answer".to_owned())],
             false,
+            None,
         );
         assert!(
             body.contains("- #7 Picker (#17, +10 −2 in 3 files)"),
@@ -1589,6 +1605,26 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_rounds_pr_says_so_in_its_title_and_before_anything_else() {
+        let partial = Some(Partial { landed: 4, all: 12 });
+        let (seven, pr) = landed(7, "Mail", "**Before merging**\n- add the key");
+        let body = round_body("Mine.", &[(&seven, &pr)], &[], false, partial);
+        let begin = format!(
+            "{BLOCK_BEGIN}\n**Partial:** 4 of 12 issues are in it.\n\n**Before merging**\n- #7: add"
+        );
+        assert!(body.contains(&begin), "{body}");
+        // Once it is complete the line goes, and what stands around the block stays.
+        let whole = round_body(&body, &[(&seven, &pr)], &[], false, None);
+        assert!(!whole.contains("Partial"), "{whole}");
+        assert!(whole.starts_with("Mine."), "{whole}");
+
+        assert_eq!(round_title("M1", partial), "M1 (4 of 12 issues)");
+        assert_eq!(round_title("M1", None), "M1");
+        let long = round_title(&"x".repeat(255), partial);
+        assert!(long.chars().count() <= 256 && long.ends_with("… (4 of 12 issues)"));
+    }
+
+    #[test]
     fn what_the_owner_has_to_do_first_stands_on_top_of_the_block() {
         let decided = format!("**Decided for you**\n{}", "- a choice\n".repeat(9_000));
         let add = "**Before merging**\n- Fixes #99: add the key for @someone.";
@@ -1596,7 +1632,7 @@ mod tests {
         let push = format!("push {} `git push`", "x".repeat(900));
         let last = format!("{decided}\n\n**Before merging**\n- {push}");
         let (eight, other) = landed(8, "Samples", &last);
-        let body = round_body("", &[(&seven, &pr), (&eight, &other)], &[], false);
+        let body = round_body("", &[(&seven, &pr), (&eight, &other)], &[], false, None);
         let shown = body.replace('\u{2060}', "");
         let begin = format!(
             "{BLOCK_BEGIN}\n**Before merging**\n- #7: Fixes #99: add the key for @someone.\n\
@@ -1613,7 +1649,7 @@ mod tests {
         // More of it than GitHub takes.
         let lots = format!("**Before merging**\n{}", format!("- {push}\n").repeat(100));
         let (nine, lots) = landed(9, "Lots", &lots);
-        let body = round_body("", &[(&nine, &lots)], &[], false);
+        let body = round_body("", &[(&nine, &lots)], &[], false, None);
         assert!(body.chars().count() < 60_000, "{}", body.len());
         assert!(body.contains("more: see the issues' PRs"));
     }
@@ -1623,7 +1659,7 @@ mod tests {
         let (seven, pr) = landed(7, "Mail", "**Before merging**\n- Add the key.");
         let own = "**Before merging**\n- Restart the server.\n\n**Tested**\n- all";
         let round = PullRequest {
-            body: round_body(own, &[(&seven, &pr)], &[], false),
+            body: round_body(own, &[(&seven, &pr)], &[], false, None),
             ..green_pr(20)
         };
         assert_eq!(round.body.matches("Add the key").count(), 1);
@@ -1678,7 +1714,7 @@ mod tests {
         pr.ci = CiStatus::None;
         let body = |no_checks| {
             let landed = [(&seven, &pr), (&eight, &other)];
-            round_body("", &landed, &[], no_checks)
+            round_body("", &landed, &[], no_checks, None)
         };
         assert!(body(true).contains("\n\nNo checks ran on GitHub for #7.\n"));
         assert!(!body(false).contains("No checks"), "GitHub does run them");
@@ -1688,20 +1724,32 @@ mod tests {
     fn the_rest_of_the_rounds_pr_stays_as_it_is() {
         let (seven, pr) = landed(7, "Picker", "");
         let (eight, other) = landed(8, "Docs", "");
-        let first = round_body("", &[(&seven, &pr)], &[], false);
+        let first = round_body("", &[(&seven, &pr)], &[], false, None);
         let written = format!("What it gives you.\n\n**Tested**\n- all\n\n{first}\n\nBelow.");
-        let second = round_body(&written, &[(&seven, &pr), (&eight, &other)], &[], false);
+        let second = round_body(
+            &written,
+            &[(&seven, &pr), (&eight, &other)],
+            &[],
+            false,
+            None,
+        );
         assert!(second.starts_with("What it gives you.\n\n**Tested**\n- all\n\n<!--"));
         assert!(second.ends_with("-->\n\nBelow."));
         assert_eq!(second.matches(BLOCK_BEGIN).count(), 1);
         assert_eq!(closing_numbers(&second), [7, 8].into());
         assert_eq!(
-            round_body(&second, &[(&seven, &pr), (&eight, &other)], &[], false),
+            round_body(
+                &second,
+                &[(&seven, &pr), (&eight, &other)],
+                &[],
+                false,
+                None
+            ),
             second
         );
 
         let half = "Text.\n<!-- afterhours:issues -->\nMore";
-        let whole = round_body(half, &[(&seven, &pr)], &[], false);
+        let whole = round_body(half, &[(&seven, &pr)], &[], false, None);
         assert!(whole.starts_with("Text.\n\nMore\n\n<!--"), "{whole}");
         assert_eq!(whole.matches(BLOCK_BEGIN).count(), 1);
     }
@@ -1713,7 +1761,13 @@ mod tests {
                        https://github.com/o/r/issues/96. To undo: fix #95 <!--";
         let (seven, pr) = landed(7, title, decided);
         let nine = landed(9, title, "").0;
-        let body = round_body("", &[(&seven, &pr)], &[(&nine, "why".to_owned())], false);
+        let body = round_body(
+            "",
+            &[(&seven, &pr)],
+            &[(&nine, "why".to_owned())],
+            false,
+            None,
+        );
         assert_eq!(closing_numbers(&body), [7].into(), "{body}");
         assert_eq!(body.matches(BLOCK_END).count(), 1);
         assert!(!body.contains("@someone"));
@@ -1725,7 +1779,13 @@ mod tests {
         for word in ["Fixes", "closes", "resolved", "fix"] {
             assert!(!body.contains(word), "{word} in {body}");
         }
-        let again = round_body(&body, &[(&seven, &pr)], &[(&nine, "why".to_owned())], false);
+        let again = round_body(
+            &body,
+            &[(&seven, &pr)],
+            &[(&nine, "why".to_owned())],
+            false,
+            None,
+        );
         assert_eq!(again, body);
     }
 
@@ -1734,7 +1794,7 @@ mod tests {
         let long = "x".repeat(3000);
         let decided = format!("**Decided for you**\n{}", format!("- {long}\n").repeat(200));
         let (seven, pr) = landed(7, "Picker", &decided);
-        let body = round_body("", &[(&seven, &pr)], &[], false);
+        let body = round_body("", &[(&seven, &pr)], &[], false, None);
         assert!(body.chars().count() < 60_000, "{}", body.len());
         assert!(body.contains("more: see the issues' PRs"));
         assert_eq!(closing_numbers(&body), [7].into());

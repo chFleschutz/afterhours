@@ -84,13 +84,16 @@ pub struct Round {
     pub branch: String,
     /// Its PR into the default branch, once there is one.
     pub pr: Option<u64>,
-    /// The head of the branch that passed the round's own work: with it the PR is ready.
+    /// The head of the branch that the round's own work is through with: with it the PR is
+    /// ready, unless it is still a draft because issues of the milestone are missing.
     pub finished_head: Option<String>,
     /// The owner asked for changes, or answered: the own work begins again.
     pub changes_asked: bool,
     /// The driver only brought the finished branch up to date: CI has to pass again, but no
     /// session is needed.
     pub updated: bool,
+    /// The owner takes it as it is, whatever is missing: its PR gets ready all the same.
+    pub accepted: bool,
     /// Unix seconds, like the other times.
     pub created_at: u64,
     pub merged_at: Option<u64>,
@@ -109,6 +112,7 @@ impl Round {
             finished_head: None,
             changes_asked: false,
             updated: false,
+            accepted: false,
             created_at: at,
             merged_at: None,
             discarded_at: None,
@@ -511,6 +515,10 @@ pub enum Order {
         pr: u64,
         word: Approval,
     },
+    /// The owner takes the round with this PR as it is, though issues are missing.
+    Accept {
+        pr: u64,
+    },
     /// The round's PR merged.
     Merged {
         branch: String,
@@ -601,17 +609,31 @@ pub fn apply(state: &mut DriverState, order: Order, now: u64) -> Result<(), ActE
                 round.changes_asked = true;
             }
             if let Some(entry) = on {
-                switch_on(&mut state.kept, entry);
-                // What the owner paused stays paused.
-                if state.kept.run_state == RunState::Idle {
-                    state.kept.run_state = RunState::Running;
-                }
+                go_on(&mut state.kept, entry);
             }
             Ok(())
         }
         Order::Approve { issue, pr, word } => {
             state.kept.approved.insert(pr, word);
             unflag(&mut state.kept, issue, ItemKind::Look);
+            Ok(())
+        }
+        Order::Accept { pr } => {
+            let Some(round) = open_round_of_pr(&mut state.kept, pr) else {
+                return rejected(format!("#{pr} is no milestone's PR."));
+            };
+            round.accepted = true;
+            let read = state.snapshot.as_ref();
+            let branch = read.and_then(|read| read.branches.get(&round.branch));
+            if branch.is_some_and(|branch| round.finished_head.as_ref() == Some(&branch.head)) {
+                // Only CI has yet to pass, also where GitHub has no drafts and the PR looks
+                // ready. What came in since needs the whole own work.
+                round.finished_head = None;
+                round.updated = true;
+            }
+            let entry = Entry::Milestone(round.milestone.clone());
+            unflag(&mut state.kept, pr, ItemKind::Look);
+            go_on(&mut state.kept, entry);
             Ok(())
         }
         Order::Merged { branch } => {
@@ -695,6 +717,14 @@ fn switch_on(kept: &mut Kept, entry: Entry) {
     kept.entries.push(Switch { entry, on: true });
 }
 
+/// The owner lets something of the entry go on. What they paused stays paused.
+fn go_on(kept: &mut Kept, entry: Entry) {
+    switch_on(kept, entry);
+    if kept.run_state == RunState::Idle {
+        kept.run_state = RunState::Running;
+    }
+}
+
 fn switch_off(kept: &mut Kept, entry: &Entry) {
     for switch in &mut kept.entries {
         if switch.entry == *entry {
@@ -739,7 +769,7 @@ fn open_round_of_pr(kept: &mut Kept, pr: u64) -> Option<&mut Round> {
 fn dismiss(state: &mut DriverState, issue: Option<u64>, kind: ItemKind) -> Result<(), ActError> {
     match kind {
         ItemKind::Look => {
-            return rejected("It goes once you continue the issue or land it anyway.");
+            return rejected("It goes once you let it go on or take it as it is.");
         }
         // The driver looks at the worktrees again and again, and would list it anew.
         ItemKind::WorktreeKept => {
@@ -867,8 +897,12 @@ pub enum Event {
     Astray { pr: u64, into: String },
     /// The round has this PR.
     RoundPr { branch: String, pr: u64 },
-    /// The round's own work is through, and CI passed on `head`.
+    /// The round's own work is through with `head`: CI passed on it, or the PR stays a draft
+    /// because issues are missing.
     Finished { branch: String, head: String },
+    /// The round's own work ended while the driver can still start issues of the milestone: it
+    /// comes again after them, also when nothing lands.
+    Unfinished { branch: String },
     /// What the round left on GitHub is gone.
     Tidied { branch: String },
     /// The repository runs no checks on PRs into a round's branch, or into the default one.
@@ -893,7 +927,9 @@ pub fn log_event(event: &Event) {
             let step = transcript::step_name(*step);
             tracing::info!(issue, step, "the step begins");
         }
-        Event::Finished { branch, head } => tracing::info!(%branch, %head, "the round is ready"),
+        Event::Finished { branch, head } => {
+            tracing::info!(%branch, %head, "the round's own work is through")
+        }
         _ => {}
     }
 }
@@ -903,7 +939,8 @@ pub fn log_event(event: &Event) {
 pub enum Ending {
     /// It landed, or its PR is ready for the owner, or it closed meanwhile.
     Done,
-    /// It is through, but only the owner can let it land, for this reason.
+    /// It is through, but only the owner can let it land, or take the round as it is, for this
+    /// reason.
     Look(String),
     /// Its session stopped with a question, whose text the driver may have read. Not a
     /// failure.
@@ -1043,6 +1080,11 @@ pub fn apply_event(state: &mut DriverState, event: Event, now: u64) {
             if let Some(round) = kept.round_mut(&branch) {
                 round.finished_head = Some(head);
                 round.updated = false;
+            }
+        }
+        Event::Unfinished { branch } => {
+            if let Some(round) = kept.round_mut(&branch) {
+                round.finished_head = None;
             }
         }
         Event::Tidied { branch } => {
@@ -2142,6 +2184,41 @@ mod tests {
         };
         assert!(ready(&updated, &|_| {}));
         assert!(!ready(&updated, &|pr| pr.ci = CiStatus::Pending));
+    }
+
+    #[test]
+    fn a_round_the_owner_takes_as_it_is_needs_only_its_checks() {
+        let mut state = running();
+        state.kept.rounds[0].pr = Some(50);
+        state.kept.rounds[0].finished_head = Some("r0".to_owned());
+        let draft = round_pr(|pr| pr.draft = true);
+        sees(&mut state, read(Vec::new(), vec![draft]));
+        let look = Ending::Look("1 of 2 issues are in it".to_owned());
+        end(&mut state, 50, look);
+        // Also when the milestone was switched off, and with it everything.
+        take(
+            &mut state,
+            Order::SwitchOff {
+                entry: Entry::Milestone("M1".to_owned()),
+            },
+        );
+        assert_eq!(state.kept.run_state, RunState::Idle);
+        take(&mut state, Order::Accept { pr: 50 });
+        assert_eq!(items(&state), []);
+        assert_eq!(state.kept.run_state, RunState::Running);
+        assert!(state.kept.is_on(&Entry::Milestone("M1".to_owned())));
+        let round = &state.kept.rounds[0];
+        assert!(round.accepted && round.updated);
+        // Where GitHub has no drafts, the PR would look ready before its checks are through.
+        let pending = round_pr(|pr| pr.ci = CiStatus::Pending);
+        assert!(!round.is_ready(&read(Vec::new(), vec![pending])));
+        // It holds when more lands.
+        let landed = Event::Landed {
+            branch: ROUND.to_owned(),
+        };
+        apply_event(&mut state, landed, NOW);
+        assert!(state.kept.rounds[0].accepted);
+        refused(&mut state, Order::Accept { pr: 7 });
     }
 
     #[test]

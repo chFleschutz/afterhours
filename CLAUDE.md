@@ -29,6 +29,8 @@ The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6q
 
 - **Entry:** what the owner switched on, a milestone or one issue.
 - **Round:** one branch of a milestone (`milestone/…`) from its creation to the merge of its PR.
+- **Partial:** a round while open issues of its milestone, other than an `idea`, are not in its
+  branch. Its PR stays a draft until they are, or until the owner accepts it as it is.
 - **Land:** the driver merges an issue's PR into its round's branch, by itself.
 - **Merge:** a PR goes into the default branch. Only the owner's click does that.
 - **Own work:** the driver's work on the round's PR (last tests, conflicts, changes the owner asked

@@ -365,7 +365,8 @@ pub enum Action {
     Merge,
     /// Continue on a PR that is ready: say what should change.
     RequestChanges,
-    /// Land it although the review left findings or someone else commented.
+    /// Land it although the review left findings or someone else commented. For a milestone: take
+    /// its PR as it is, though issues are missing.
     LandAnyway,
     /// Take an issue that is assigned to the owner for the driver.
     Take,
@@ -625,6 +626,7 @@ pub enum Act {
         head: String,
         anyway: bool,
     },
+    /// `issue` is the PR's number for a milestone's own work.
     LandAnyway {
         #[ts(type = "number")]
         issue: u64,

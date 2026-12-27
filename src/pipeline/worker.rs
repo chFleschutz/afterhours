@@ -29,7 +29,7 @@ use crate::github::{
 use crate::landing::{self, Landing};
 use crate::machine::Machine;
 use crate::model::Step;
-use crate::picker::{self, Busy, Choice, LastSteps, NEEDS_DESIGN, Scene, open_pr};
+use crate::picker::{self, Busy, Choice, LastSteps, NEEDS_DESIGN, Partial, Scene, open_pr};
 use crate::runner::{KillSignal, KillSwitch, Runner};
 use crate::state::{
     Approval, DriverState, Ending, Entry, Event, ItemKind, Kept, Round, RunState, Running, Switch,
@@ -1012,11 +1012,14 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         let Some(snapshot) = &state.snapshot else {
             return;
         };
+        let Some(text) = round_text(state, &round.branch, &self.config.owner, "") else {
+            return;
+        };
         let new = NewPr {
             head: round.branch.clone(),
             base: snapshot.repo.default_branch.clone(),
-            title: round.milestone.clone(),
-            body: round_text(state, &round.branch, &self.config.owner, ""),
+            title: text.title,
+            body: text.body,
             draft: true,
         };
         match self.github.create_pr(&new).await {
@@ -1046,14 +1049,31 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         let Some(pr) = snapshot.and_then(|read| round.pr_in(read)) else {
             return;
         };
-        let body = round_text(state, &round.branch, &self.config.owner, &pr.body);
-        if body == pr.body {
+        let Some(text) = round_text(state, &round.branch, &self.config.owner, &pr.body) else {
+            return;
+        };
+        if text.is_on(pr) {
             return;
         }
-        if let Err(error) = self.github.edit_pr_body(pr.number, &body).await {
+        if let Err(error) = self.write_text(pr, &text).await {
             tracing::warn!(pr = pr.number, "cannot write what landed: {error:#}");
         }
         self.shared.outdated();
+    }
+
+    /// Writes what differs into the round's PR.
+    pub(super) async fn write_text(
+        &self,
+        pr: &PullRequest,
+        text: &RoundText,
+    ) -> anyhow::Result<()> {
+        if text.title != pr.title {
+            self.github.edit_pr_title(pr.number, &text.title).await?;
+        }
+        if text.body != pr.body {
+            self.github.edit_pr_body(pr.number, &text.body).await?;
+        }
+        Ok(())
     }
 
     /// GitHub did not do what the round needs. The owner hears of it when it said no.
@@ -1294,34 +1314,47 @@ pub(super) fn scene<'a>(
     })
 }
 
-/// The text of the PR of the open round on `branch`: `existing` with what is in the round now.
-pub(super) fn round_text(state: &DriverState, branch: &str, owner: &str, existing: &str) -> String {
+/// What the PR of a round says.
+pub(super) struct RoundText {
+    pub title: String,
+    pub body: String,
+    /// Issues are missing, and the owner has not taken the round as it is.
+    pub waits: Option<Partial>,
+    /// The driver can go on with some of them by itself.
+    pub goes_on: bool,
+}
+
+impl RoundText {
+    pub fn is_on(&self, pr: &PullRequest) -> bool {
+        self.title == pr.title && self.body == pr.body
+    }
+}
+
+/// The title and the text of the PR of the open round on `branch`: `existing` with what is in the
+/// round now. `None` once the round is over.
+pub(super) fn round_text(
+    state: &DriverState,
+    branch: &str,
+    owner: &str,
+    existing: &str,
+) -> Option<RoundText> {
     let log = last_steps(state);
     let mut rounds = state.kept.rounds.iter();
     let round = rounds.find(|round| round.is_open() && round.branch == branch);
-    let (Some(scene), Some(round)) = (scene(state, owner, &log, &[]), round) else {
-        return existing.to_owned();
-    };
-    let landed = landed_in(branch, scene.snapshot);
-    let mut open = Vec::new();
-    let issues = scene.snapshot.issues.iter();
-    for issue in issues.filter(|issue| issue.milestone.as_ref() == Some(&round.milestone)) {
-        if !landed.iter().any(|(other, _)| other.number == issue.number) {
-            open.push((issue, picker::left_out(issue, &scene)));
-        }
-    }
-    landing::round_body(existing, &landed, &open, state.kept.no_checks.round)
-}
-
-/// The open issues whose work is in a round's branch, each with the PR that brought it there.
-/// Also those that are in another milestone by now: the round's merge takes their work along.
-fn landed_in<'a>(branch: &str, snapshot: &'a Snapshot) -> Vec<(&'a Issue, &'a PullRequest)> {
-    let merged = |issue: &'a Issue| {
-        let mut prs = issue.pull_requests.iter().rev();
-        let pr = prs.find(|pr| pr.state == PrState::Merged && pr.base_branch == branch)?;
-        Some((issue, pr))
-    };
-    snapshot.issues.iter().filter_map(merged).collect()
+    let (scene, round) = (scene(state, owner, &log, &[])?, round?);
+    let contents = picker::contents(round, scene.snapshot);
+    let partial = contents.partial();
+    let entry = Entry::Milestone(round.milestone.clone());
+    let why = |issue| (issue, picker::left_out(issue, &scene));
+    let open: Vec<_> = contents.open.iter().copied().map(why).collect();
+    let no_checks = state.kept.no_checks.round;
+    Some(RoundText {
+        title: landing::round_title(&round.milestone, partial),
+        body: landing::round_body(existing, &contents.landed, &open, no_checks, partial),
+        // One that was only brought up to date for the owner's merge was ready before.
+        waits: partial.filter(|_| !round.accepted && !round.updated),
+        goes_on: state.kept.is_on(&entry) && !picker::can_run(&scene, &entry).is_empty(),
+    })
 }
 
 /// Whether something landed in the round that its open PR would not close. While the round's
@@ -1332,7 +1365,7 @@ fn is_unlisted(round: &Round, scene: &Scene) -> bool {
     };
     let own = scene.busy.iter().any(|on| on.number == pr.number);
     let closes = closing_numbers(&pr.body);
-    let landed = landed_in(&round.branch, scene.snapshot);
+    let landed = picker::contents(round, scene.snapshot).landed;
     let mut landed = landed.iter().map(|(issue, _)| issue.number);
     pr.state == PrState::Open && !own && landed.any(|number| !closes.contains(&number))
 }

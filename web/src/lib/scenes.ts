@@ -45,6 +45,7 @@ export const SCENES = [
   'big',
   'finishing',
   'last-question',
+  'partial',
   'talk',
 ] as const;
 
@@ -588,7 +589,8 @@ export function scene(name: string, now: number): Scene {
       break;
     }
     case 'finishing':
-    case 'last-question': {
+    case 'last-question':
+    case 'partial': {
       const at = now - 12 * MIN;
       const draft = pr(1103, { draft: true, checks: 'none', summary: null, files: 41, added: 2_204, removed: 310 });
       world.now.set(1103, 'Bash Examples.exe --scene scenes/course.scene');
@@ -606,6 +608,12 @@ export function scene(name: string, now: number): Scene {
           { activity: 'working' },
         ),
       ];
+      if (name === 'partial') {
+        const [open] = state.projects[0].milestones;
+        const asks = open.issues.find((issue) => issue.number === 1046)!;
+        Object.assign(asks, { status: 'question', question: CAPSULE_QUESTION, since: at - 60 * MIN, pr: null, steps: steps(at - 60 * MIN, false, ['implement', 21, 'stopped']) });
+        Object.assign(open.own!, { status: 'look', reason: '7 of 8 issues are in it', step: null, since: now, steps: steps(now, false, ['finish', 12]) });
+      }
       if (name === 'last-question') {
         Object.assign(state.projects[0].milestones[0].own!, { status: 'question', question: CAPSULE_QUESTION, step: null, steps: steps(now, false, ['finish', 12, 'stopped']) });
         const before = [

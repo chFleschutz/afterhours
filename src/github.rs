@@ -371,6 +371,13 @@ pub trait Github: Send + Sync + 'static {
     /// Replaces the text of PR `pr`.
     fn edit_pr_body(&self, pr: u64, body: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Replaces the title of PR `pr`.
+    fn edit_pr_title(
+        &self,
+        pr: u64,
+        title: &str,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
     /// Makes a draft ready for review; one that is ready already is fine.
     fn mark_ready(&self, pr: u64) -> impl Future<Output = anyhow::Result<()>> + Send;
 
@@ -919,6 +926,12 @@ impl Github for GraphqlGithub {
         self.patch_pr(pr, &json!({ "body": body }))
             .await
             .with_context(|| format!("cannot write the text of PR #{pr}"))
+    }
+
+    async fn edit_pr_title(&self, pr: u64, title: &str) -> anyhow::Result<()> {
+        self.patch_pr(pr, &json!({ "title": title }))
+            .await
+            .with_context(|| format!("cannot write the title of PR #{pr}"))
     }
 
     async fn mark_ready(&self, pr: u64) -> anyhow::Result<()> {

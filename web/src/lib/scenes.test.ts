@@ -30,6 +30,18 @@ test('the morning has one of everything that waits for the owner', () => {
   expect(shown('problems').turns.map((turn) => turn.kind)).toContain('problem');
 });
 
+test('a milestone with an issue missing can be accepted as it is', () => {
+  const state = shown('partial');
+  const [open] = state.projects[0].milestones;
+  expect(state.turns.map((turn) => [turn.kind, turn.subject.kind])).toEqual([
+    ['question', 'issue'],
+    ['look', 'milestone'],
+  ]);
+  expect(open.actions).toContain('land_anyway');
+  expect(open.actions).not.toContain('merge');
+  expect(open.own?.actions).toContain('land_anyway');
+});
+
 test('the quiet scenes ask nothing', () => {
   for (const name of ['welcome', 'first', 'evening', 'quiet', 'limit', 'finishing']) expect(shown(name).turns, name).toEqual([]);
 });

@@ -523,6 +523,31 @@ impl World {
         .await;
     }
 
+    /// Waits until M1's PR waits for the owner because issues are missing.
+    async fn until_partial(&self) {
+        self.until("the round to need a look", |state| {
+            let pr = state.kept.round("M1").and_then(|round| round.pr);
+            pr.is_some_and(|pr| state.kept.item(pr, ItemKind::Look).is_some())
+                && state.running.is_empty()
+        })
+        .await;
+    }
+
+    /// What waits for the owner, as the window lists it.
+    fn turns(&self) -> Vec<(Subject, TurnKind)> {
+        let state = self.state();
+        let about = crate::view::About {
+            repo: "o/r",
+            owner: OWNER,
+            left_at: None,
+        };
+        let turns = crate::view::turns(&state, &crate::view::project(&state, &about));
+        turns
+            .into_iter()
+            .map(|turn| (turn.subject, turn.kind))
+            .collect()
+    }
+
     async fn until_landed(&self, issue: u64) {
         let landed = |state: &DriverState| state.issue(issue).is_some_and(|issue| issue.landed);
         self.until(&format!("#{issue} to land"), landed).await;
