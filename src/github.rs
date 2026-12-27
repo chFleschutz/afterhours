@@ -31,7 +31,7 @@ mod remark;
 pub(crate) use link::is_closing_word;
 pub use link::{Known, closing_numbers, link_prs};
 pub use reader::Reader;
-pub use remark::Remark;
+pub use remark::{Remark, beginning};
 
 /// The repository as one read of it found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +331,9 @@ pub trait Github: Send + Sync + 'static {
     /// Adds a label to an issue or a PR; a label it already has is fine.
     fn add_label(&self, issue: u64, label: &str)
     -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Comments on an issue or a PR, from the owner's account like everything the driver writes.
+    fn comment(&self, number: u64, body: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     /// The newest comments on an issue or a PR, oldest first.
     fn recent_comments(
@@ -805,6 +808,14 @@ impl Github for GraphqlGithub {
         self.send(Method::POST, url, &json!({ "labels": [label] }))
             .await
             .with_context(|| format!("cannot add the label {label:?} to #{issue}"))?;
+        Ok(())
+    }
+
+    async fn comment(&self, number: u64, body: &str) -> anyhow::Result<()> {
+        let url = self.url(["issues", &number.to_string(), "comments"]);
+        self.send(Method::POST, url, &json!({ "body": body }))
+            .await
+            .with_context(|| format!("cannot comment on #{number}"))?;
         Ok(())
     }
 
@@ -1701,7 +1712,7 @@ impl SaidNode {
         Remark {
             path,
             author: login(self.author.as_ref()),
-            text: remark::beginning(&self.body),
+            text: beginning(&self.body),
             url: self.url,
         }
     }

@@ -1,7 +1,8 @@
 //! One worktree per issue, and one per milestone's branch, next to the project's checkout: the
 //! branch named after the issue, `git worktree add` from its base, then the project's `setup`
 //! command through Git Bash under the step timeout. After the issue's PR merges, the worktree and its local branch go,
-//! unless they hold work the merged PR does not.
+//! unless they hold work the merged PR does not. For a session that ended without its PR, it says
+//! what is on the branch and pushes it.
 //!
 //! The pipeline depends on the [`Workspace`] trait only. [`GitWorkspace`] is the real one;
 //! the pipeline's tests use [`fake::FakeWorkspace`] and never touch a repository.
@@ -255,6 +256,18 @@ pub enum Removal {
     Stuck(String),
 }
 
+/// What a session left on a branch and in its worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchState {
+    /// How many commits the branch has that its base on GitHub lacks.
+    pub ahead: u32,
+    /// Its worktree has changes that are not committed, or files git does not know.
+    pub dirty: bool,
+    /// What else is only here and would not come along with a push of the branch, as one sentence
+    /// without a full stop.
+    pub stray: Option<String>,
+}
+
 /// Makes an issue's worktree ready, and removes it after its PR merged.
 pub trait Workspace: Send + Sync + 'static {
     /// Where `branch`'s worktree is, or will be.
@@ -279,6 +292,21 @@ pub trait Workspace: Send + Sync + 'static {
         base: &str,
         kill: KillSignal,
     ) -> impl Future<Output = anyhow::Result<Prepared>> + Send;
+
+    /// What is on `branch` and in its worktree, compared with the branch `base` on GitHub.
+    fn branch_state(
+        &self,
+        branch: &str,
+        base: &str,
+    ) -> impl Future<Output = anyhow::Result<BranchState>> + Send;
+
+    /// Pushes `branch` to the branch of the same name on GitHub. Never forced: when that one has
+    /// commits this one lacks, it is an error.
+    fn push(
+        &self,
+        branch: &str,
+        kill: KillSignal,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     /// Removes `branch`'s worktree and deletes the local branch, now that its PR merged with
     /// head commit `merged_head`. Refused when the worktree has uncommitted changes or a
@@ -344,6 +372,12 @@ impl GitWorkspace {
         let ours = own.parent()?.canonicalize().ok()?;
         let folder = found.parent()?.canonicalize().ok()?;
         (folder == ours && found.exists()).then_some(found)
+    }
+
+    /// Where `branch` is checked out, or would be.
+    async fn folder(&self, branch: &str) -> PathBuf {
+        let other = self.other_folder(branch).await;
+        other.unwrap_or_else(|| worktree_path(&self.checkout, branch))
     }
 
     /// Waits until no other git changes the checkout. `None` when the owner's Stop comes first.
@@ -1094,9 +1128,41 @@ impl Workspace for GitWorkspace {
         self.set_up(issue, &path, &mark, kill).await
     }
 
+    async fn branch_state(&self, branch: &str, base: &str) -> anyhow::Result<BranchState> {
+        let path = self.folder(branch).await;
+        let own = format!("refs/heads/{branch}");
+        let lacks = format!("^refs/remotes/origin/{base}");
+        let ahead = git_in(&path, &["rev-list", "--count", &own, &lacks]).await?;
+        // The session may have left the branch.
+        let beside = ["rev-list", "-n", "1", "HEAD", "--not", &own];
+        let stray = match git_in(&path, &beside).await?.is_empty() {
+            false => Some("Its worktree has commits that are not on its branch".to_owned()),
+            true if path.join(".gitmodules").exists() => only_in_a_submodule(&path).await?,
+            true => None,
+        };
+        Ok(BranchState {
+            ahead: ahead.parse().context("git counts no commits")?,
+            dirty: changes(&path).await?.is_some(),
+            stray,
+        })
+    }
+
+    async fn push(&self, branch: &str, kill: KillSignal) -> anyhow::Result<()> {
+        let path = self.folder(branch).await;
+        // Both sides by their full names: neither a tag nor a setting makes it another branch.
+        let same = format!("refs/heads/{branch}:refs/heads/{branch}");
+        git_within(
+            &path,
+            &["push", "--progress", "origin", &same],
+            SILENCE,
+            kill,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
-        let other = self.other_folder(branch).await;
-        let path = other.unwrap_or_else(|| worktree_path(&self.checkout, branch));
+        let path = self.folder(branch).await;
         self.take_away(path, branch, Against::Merged(merged_head))
             .await
     }
@@ -1122,6 +1188,8 @@ pub mod fake {
         pub root: PathBuf,
         /// Runs at each call of [`Workspace::prepare`], with how many there were.
         pub at_call: Option<Box<dyn Fn(usize) + Send + Sync>>,
+        /// Answers each [`Workspace::push`], with how many there were.
+        pub at_push: Option<Box<dyn Fn(usize) -> anyhow::Result<()> + Send + Sync>>,
         error: Option<String>,
         /// The drive is full.
         full: Mutex<bool>,
@@ -1135,8 +1203,10 @@ pub mod fake {
         present: Mutex<Vec<String>>,
         /// Branches whose worktree has uncommitted work.
         dirty: Mutex<Vec<String>>,
-        /// Branches with commits that no other branch has.
+        /// Branches with commits that no other branch has, once for each commit.
         ahead: Mutex<Vec<String>>,
+        /// The branches that were pushed, or should have been.
+        pushes: Mutex<Vec<String>>,
         /// What git says instead of removing any worktree.
         stuck: Mutex<Option<String>>,
         /// How many removals of a worktree were tried.
@@ -1190,6 +1260,11 @@ pub mod fake {
         /// The session of `branch` committed something.
         pub fn commit(&self, branch: &str) {
             self.ahead.lock().unwrap().push(branch.to_owned());
+        }
+
+        /// The branches that were pushed, or should have been, in order.
+        pub fn pushes(&self) -> Vec<String> {
+            self.pushes.lock().unwrap().clone()
         }
 
         /// The owner deletes the folder of `branch`'s worktree.
@@ -1284,6 +1359,30 @@ pub mod fake {
                 present.push(branch.to_owned());
             }
             Ok(Prepared::Ready(self.path(branch)))
+        }
+
+        async fn branch_state(&self, branch: &str, base: &str) -> anyhow::Result<BranchState> {
+            assert_ne!(branch, base);
+            let of = |all: &Mutex<Vec<String>>| {
+                let all = all.lock().unwrap();
+                all.iter().filter(|on| *on == branch).count()
+            };
+            Ok(BranchState {
+                ahead: u32::try_from(of(&self.ahead))?,
+                dirty: of(&self.dirty) > 0,
+                stray: None,
+            })
+        }
+
+        async fn push(&self, branch: &str, _: KillSignal) -> anyhow::Result<()> {
+            let pushes = {
+                let mut pushes = self.pushes.lock().unwrap();
+                pushes.push(branch.to_owned());
+                pushes.len()
+            };
+            self.at_push
+                .as_ref()
+                .map_or(Ok(()), |answer| answer(pushes))
         }
 
         async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
@@ -2033,6 +2132,68 @@ mod tests {
         );
         assert!(path.is_dir());
         assert!(has_local_branch(&checkout, "feat/ahead"));
+    }
+
+    #[tokio::test]
+    async fn what_a_session_left_is_counted_and_pushed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout, root.path(), None);
+        let never = KillSignal::never;
+        let prepared = workspace.prepare(6, "feat/left", "origin/main", never());
+        assert!(matches!(prepared.await.unwrap(), Prepared::Ready(_)));
+        let path = workspace.path("feat/left");
+        let state = async || workspace.branch_state("feat/left", "main").await.unwrap();
+        let left = |ahead, dirty| BranchState {
+            ahead,
+            dirty,
+            stray: None,
+        };
+        assert_eq!(state().await, left(0, false));
+
+        std::fs::write(path.join("work.txt"), "new\n").unwrap();
+        assert_eq!(state().await, left(0, true), "git does not know the file");
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-q", "-m", "work"]);
+        assert_eq!(state().await, left(1, false));
+
+        workspace.push("feat/left", never()).await.unwrap();
+        let origin = root.path().join("origin");
+        let head = rev_parse(&path, "HEAD");
+        assert_eq!(rev_parse(&origin, "refs/heads/feat/left"), head);
+        // It may be done twice: the answer to the first may have got lost.
+        workspace.push("feat/left", never()).await.unwrap();
+
+        // Never forced: what is on GitHub and not here stays there.
+        git(&path, &["commit", "-q", "--amend", "-m", "other"]);
+        let error = workspace.push("feat/left", never()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("rejected"), "{error:#}");
+        assert_eq!(rev_parse(&origin, "refs/heads/feat/left"), head);
+
+        // What it committed beside its branch would not come along.
+        git(&path, &["checkout", "-q", "--detach"]);
+        git(&path, &["commit", "-q", "--allow-empty", "-m", "beside"]);
+        let beside = state().await;
+        assert_eq!((beside.ahead, beside.dirty), (1, false));
+        assert!(beside.stray.unwrap().contains("not on its branch"));
+
+        assert!(workspace.branch_state("feat/left", "gone").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_submodule_commit_that_is_only_here_is_told_with_the_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let (workspace, path, _) = with_submodule(root.path()).await;
+        let state = async || workspace.branch_state("feat/merged", "main").await.unwrap();
+        assert_eq!(state().await.stray, None);
+        let lib = path.join("lib");
+        std::fs::write(lib.join("b.txt"), "b\n").unwrap();
+        git(&lib, &["add", "."]);
+        git(&lib, &["commit", "-q", "-m", "only here"]);
+        git(&path, &["commit", "-q", "-a", "-m", "names it"]);
+        let state = state().await;
+        assert!(!state.dirty && state.ahead > 0, "{state:?}");
+        assert!(state.stray.unwrap().contains("submodule"));
     }
 
     /// A worktree on `feat/merged` whose submodule is there, pushed as the PR's head.
