@@ -395,7 +395,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         let asks = match step.step {
             Step::Implement => open_pr(&issue).is_none() && issue.assignees.is_empty(),
             Step::Finish => true,
-            Step::Review | Step::Ci => false,
+            Step::Review | Step::Ci | Step::Gate => false,
         };
         if unfinished && asks && issue.has_label(NEEDS_DESIGN) {
             // Its session had stopped with a question; only the run log did not know yet.
@@ -444,7 +444,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 job
             }
             (Step::Implement, Some(_)) => return None,
-            (Step::Review | Step::Ci | Step::Finish, _) => continue_job(
+            (Step::Review | Step::Ci | Step::Finish | Step::Gate, _) => continue_job(
                 issue,
                 entry,
                 picker::step_back(previous?),

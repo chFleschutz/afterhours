@@ -29,12 +29,13 @@ test('an answer does not show up under the next question, nor in another project
 test('settings that were not saved come back, also a field that was emptied', () => {
   const store = storage();
   const key = settingsKey('owner/engine');
-  const text = { prepare: '', implement: '/mine {issue}' };
+  const text = { prepare: '', implement: '/mine {issue}', gate: 'npm test' };
   new Drafts(store).set(key, JSON.stringify(text));
   const after = new Drafts(store);
   expect(typed(after.get(key))).toEqual(text);
   expect(typed(after.get(settingsKey('owner/site')))).toBeNull();
   expect(typed('{"prepare":1}')).toBeNull();
+  expect(typed('{"prepare":"npm ci","implement":""}')).toEqual({ prepare: 'npm ci', implement: '', gate: '' });
 });
 
 test('a sent text is gone after a reload, too', () => {

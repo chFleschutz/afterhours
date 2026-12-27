@@ -19,11 +19,12 @@ export function settingsKey(project: string): string {
   return `settings:${project}`;
 }
 
-/** Those settings; both fields are one text, or a field they emptied would be filled again. */
-export function typed(draft: string): { prepare: string; implement: string } | null {
+/** Those settings; all fields are one text, or a field they emptied would be filled again. */
+export function typed(draft: string): { prepare: string; implement: string; gate: string } | null {
   try {
-    const { prepare, implement } = JSON.parse(draft);
-    return typeof prepare === 'string' && typeof implement === 'string' ? { prepare, implement } : null;
+    // A draft from before there was a gate has none.
+    const { prepare, implement, gate = '' } = JSON.parse(draft);
+    return [prepare, implement, gate].every((text) => typeof text === 'string') ? { prepare, implement, gate } : null;
   } catch {
     return null;
   }

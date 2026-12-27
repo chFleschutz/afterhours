@@ -423,7 +423,7 @@ impl Play {
         match step {
             Step::Implement => self.begin(row, Step::Review),
             Step::Review => self.begin(row, Step::Ci),
-            Step::Ci | Step::Finish => {
+            Step::Ci | Step::Finish | Step::Gate => {
                 row.pr = Some(pull_request(row.number + 100, Checks::Passed));
                 row.status = Status::Landed;
             }

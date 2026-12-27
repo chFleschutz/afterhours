@@ -27,9 +27,10 @@ const NOW: Record<Step, string[]> = {
   review: ['Bash gh pr diff', 'Read queries.cppm', 'Edit character.test.cpp', 'Bash ctest', 'Bash git push'],
   ci: ['Waits for CI'],
   finish: ['Bash git merge origin/main', 'Bash ctest -L gpu', 'Read controls.scene', 'Bash gh pr edit'],
+  gate: ['Waits for a place'],
 };
 
-const NEXT: Partial<Record<Step, Step>> = { implement: 'review', review: 'ci', finish: 'ci' };
+const NEXT: Partial<Record<Step, Step>> = { implement: 'review', review: 'ci', finish: 'ci', gate: 'ci' };
 
 const seconds = () => Date.now() / 1000;
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

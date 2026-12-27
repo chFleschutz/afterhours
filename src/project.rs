@@ -796,6 +796,7 @@ pub fn check_settings(settings: ProjectSettings) -> Result<ProjectSettings, ActE
     let settings = ProjectSettings {
         prepare: set(settings.prepare),
         implement: set(settings.implement),
+        gate: set(settings.gate),
     };
     match &settings.implement {
         Some(prompt) if !prompt.contains("{issue}") => {

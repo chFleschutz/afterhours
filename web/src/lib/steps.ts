@@ -5,9 +5,13 @@ import type { StepView } from './types/StepView';
 /** One kind of step with all its runs, the oldest first. */
 export type Tab = { step: Step; runs: StepView[] };
 
-/** The steps an issue goes through, reached or not; a milestone's own work begins with its last tests. */
+/**
+ * The steps an issue goes through, reached or not; a milestone's own work begins with its last tests.
+ * Its gate shows once it ran: most projects have none.
+ */
 export function tabs(steps: StepView[], own: boolean): Tab[] {
   const kinds: Step[] = own ? ['finish', 'ci'] : ['implement', 'review', 'ci'];
+  if (own && steps.some(({ step }) => step === 'gate')) kinds.splice(1, 0, 'gate');
   for (const { step } of steps) if (!kinds.includes(step)) kinds.push(step);
   return kinds.map((step) => ({ step, runs: steps.filter((run) => run.step === step) }));
 }

@@ -146,6 +146,11 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE approvals ADD COLUMN threads INTEGER NOT NULL DEFAULT 0;",
     // 7: the owner takes a round as it is, though issues of its milestone are missing.
     "ALTER TABLE rounds ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0;",
+    // 8: the runs of the project's gate command, each in its step's row.
+    "ALTER TABLE steps ADD COLUMN gate_command TEXT;
+     ALTER TABLE steps ADD COLUMN gate_head TEXT;
+     ALTER TABLE steps ADD COLUMN gate_seconds INTEGER;
+     ALTER TABLE steps ADD COLUMN gate_exit_code INTEGER;",
 ];
 
 /// The schema version a fully migrated database has.
@@ -194,6 +199,49 @@ pub struct StepRecord {
     pub outcome: Option<Outcome>,
     /// The session the owner talked to after this step, while no newer one ran.
     pub talked_to: Option<String>,
+    /// Of a [`Step::Gate`], once its command began.
+    pub gate: Option<GateRun>,
+}
+
+/// One run of the project's gate command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRun {
+    /// The command as it was then: the owner may set another one.
+    pub command: String,
+    /// The commit it ran on.
+    pub head: String,
+    /// How long it ran, in seconds; `None` until it is over. The step's own times have the wait
+    /// for a place and the session that follows in them.
+    pub took: Option<u64>,
+    /// `None` when it ran out of time, or is not over.
+    pub exit_code: Option<i32>,
+}
+
+impl GateRun {
+    pub fn passed(&self) -> bool {
+        self.took.is_some() && self.exit_code == Some(0)
+    }
+
+    /// How it failed, in words that go after "failed".
+    pub fn failure(&self) -> String {
+        match self.exit_code {
+            Some(code) => format!("exit code {code}"),
+            None => "it ran out of time".to_owned(),
+        }
+    }
+}
+
+/// The newest result of the gate in `steps`, the oldest first, also while a session fixes it.
+pub fn last_gate(steps: &[StepRecord]) -> Option<&GateRun> {
+    let mut runs = steps.iter().rev().filter_map(|step| step.gate.as_ref());
+    runs.find(|run| run.took.is_some())
+}
+
+/// Whether the gate passed on commit `head`, by its newest result there. `None` when it has none.
+pub fn gate_passed(steps: &[StepRecord], head: &str) -> Option<bool> {
+    let mut runs = steps.iter().rev().filter_map(|step| step.gate.as_ref());
+    let run = runs.find(|run| run.took.is_some() && run.head == head)?;
+    Some(run.passed())
 }
 
 /// The run log.
@@ -606,6 +654,23 @@ impl Store {
         expect_one(changed, step_id)
     }
 
+    /// Records what the gate command of this step ran on, and how it went once it is over.
+    pub fn set_gate(&mut self, step_id: i64, run: &GateRun) -> anyhow::Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE steps SET gate_command = ?2, gate_head = ?3, gate_seconds = ?4,
+                 gate_exit_code = ?5
+             WHERE id = ?1",
+            params![
+                step_id,
+                run.command,
+                run.head,
+                run.took.map(to_sql_u64).transpose()?,
+                run.exit_code,
+            ],
+        )?;
+        expect_one(changed, step_id)
+    }
+
     /// Records how and when a step ended.
     pub fn end_step(
         &mut self,
@@ -807,7 +872,8 @@ fn sync_items(tx: &Transaction, items: &[Item]) -> anyhow::Result<()> {
 }
 
 const STEP_COLUMNS: &str = "SELECT id, issue, step, attempt, session_id, worktree, branch, \
-                            started_at, ended_at, outcome, talked_to FROM steps";
+                            started_at, ended_at, outcome, talked_to, gate_command, gate_head, \
+                            gate_seconds, gate_exit_code FROM steps";
 
 /// A `steps` row before its text columns are parsed.
 struct RawStep {
@@ -822,6 +888,10 @@ struct RawStep {
     ended_at: Option<i64>,
     outcome: Option<String>,
     talked_to: Option<String>,
+    gate_command: Option<String>,
+    gate_head: Option<String>,
+    gate_seconds: Option<i64>,
+    gate_exit_code: Option<i32>,
 }
 
 impl RawStep {
@@ -838,10 +908,23 @@ impl RawStep {
             ended_at: row.get(8)?,
             outcome: row.get(9)?,
             talked_to: row.get(10)?,
+            gate_command: row.get(11)?,
+            gate_head: row.get(12)?,
+            gate_seconds: row.get(13)?,
+            gate_exit_code: row.get(14)?,
         })
     }
 
     fn into_record(self) -> anyhow::Result<StepRecord> {
+        let gate = match self.gate_command.zip(self.gate_head) {
+            Some((command, head)) => Some(GateRun {
+                command,
+                head,
+                took: self.gate_seconds.map(from_sql_u64).transpose()?,
+                exit_code: self.gate_exit_code,
+            }),
+            None => None,
+        };
         Ok(StepRecord {
             id: self.id,
             issue: from_sql_u64(self.issue)?,
@@ -854,6 +937,7 @@ impl RawStep {
             ended_at: self.ended_at.map(from_sql_u64).transpose()?,
             outcome: self.outcome.as_deref().map(parse_outcome).transpose()?,
             talked_to: self.talked_to,
+            gate,
         })
     }
 }
@@ -931,6 +1015,7 @@ fn step_name(step: Step) -> &'static str {
         Step::Review => "review",
         Step::Ci => "ci",
         Step::Finish => "finish",
+        Step::Gate => "gate",
     }
 }
 
@@ -940,6 +1025,7 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "review" => Step::Review,
         "ci" => Step::Ci,
         "finish" => Step::Finish,
+        "gate" => Step::Gate,
         other => bail!("unknown step {other:?} in the run log"),
     })
 }
@@ -1442,6 +1528,7 @@ mod tests {
                     ended_at: Some(1_500),
                     outcome: Some(Outcome::Done),
                     talked_to: None,
+                    gate: None,
                 },
                 StepRecord {
                     id: second,
@@ -1455,9 +1542,59 @@ mod tests {
                     ended_at: None,
                     outcome: None,
                     talked_to: None,
+                    gate: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_run_of_the_gate_round_trips_before_and_after_its_end() {
+        let mut store = Store::open_in_memory().unwrap();
+        let step = NewStep {
+            step: Step::Gate,
+            ..step_of(50)
+        };
+        let id = store.start_step(&step).unwrap();
+        let read = |store: &Store| store.steps_for_issue(50).unwrap().remove(0);
+        assert_eq!((read(&store).step, read(&store).gate), (Step::Gate, None));
+        let mut run = GateRun {
+            command: "ctest".to_owned(),
+            head: "r1".to_owned(),
+            took: None,
+            exit_code: None,
+        };
+        store.set_gate(id, &run).unwrap();
+        assert_eq!(read(&store).gate, Some(run.clone()));
+        run.took = Some(90);
+        run.exit_code = Some(-1);
+        store.set_gate(id, &run).unwrap();
+        assert_eq!(read(&store).gate, Some(run));
+    }
+
+    #[test]
+    fn the_newest_result_of_the_gate_on_a_commit_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ran = |head: &str, took, exit_code| {
+            let id = store.start_step(&step_of(50)).unwrap();
+            let run = GateRun {
+                command: "ctest".to_owned(),
+                head: head.to_owned(),
+                took,
+                exit_code,
+            };
+            store.set_gate(id, &run).unwrap();
+            store.steps_for_issue(50).unwrap()
+        };
+        let steps = ran("r1", Some(1), Some(0));
+        assert_eq!(gate_passed(&steps, "r1"), Some(true));
+        assert_eq!(gate_passed(&steps, "r2"), None);
+        let steps = ran("r2", None, None);
+        assert_eq!(gate_passed(&steps, "r2"), None, "it still runs");
+        assert_eq!(last_gate(&steps).unwrap().head, "r1");
+        let steps = ran("r1", Some(9), None);
+        assert_eq!(gate_passed(&steps, "r1"), Some(false), "out of time");
+        assert_eq!(last_gate(&steps).unwrap().took, Some(9));
     }
 
     #[test]

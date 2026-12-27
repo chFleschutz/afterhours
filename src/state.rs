@@ -1609,6 +1609,7 @@ mod tests {
             ended_at: None,
             outcome: Some(Outcome::Done),
             talked_to: None,
+            gate: None,
         }
     }
 

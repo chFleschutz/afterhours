@@ -17,6 +17,9 @@ pub enum Step {
     /// The last session on a milestone's own PR: it merges the default branch in, runs the
     /// project's full tests and says how to try it. Also makes the changes the owner asks for.
     Finish,
+    /// The project's gate command on a milestone's branch, and the session that fixes what it
+    /// found.
+    Gate,
 }
 
 /// How a recorded step ended.
@@ -219,7 +222,7 @@ pub struct Project {
     pub settings: ProjectSettings,
 }
 
-/// What the owner can set for a project. Both have a default that fits most.
+/// What the owner can set for a project. Each has a default that fits most.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
@@ -228,6 +231,9 @@ pub struct ProjectSettings {
     pub prepare: Option<String>,
     /// The project's own implement prompt, with `{issue}` for the number.
     pub implement: Option<String>,
+    /// A command that Git Bash runs on a milestone's branch. Only its exit code 0 lets the
+    /// milestone's PR become ready.
+    pub gate: Option<String>,
 }
 
 /// A milestone: its issues land in one branch, which ends as one PR.
@@ -391,7 +397,7 @@ pub struct StepView {
     #[ts(type = "number | null")]
     pub ended_at: Option<u64>,
     pub outcome: Option<StepOutcome>,
-    /// Names the transcript for `follow`, when a session ran.
+    /// Names the transcript for `follow`, when a session ran, or the output of a command.
     pub transcript: Option<String>,
     /// What happened in a step without a session, as one sentence: "The checks on GitHub
     /// passed."

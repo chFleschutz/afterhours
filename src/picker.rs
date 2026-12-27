@@ -666,6 +666,7 @@ mod tests {
             ended_at: None,
             outcome,
             talked_to: None,
+            gate: None,
         }
     }
 

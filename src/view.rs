@@ -1629,6 +1629,7 @@ mod tests {
                 ended_at: outcome.map(|_| at + 5),
                 outcome,
                 talked_to: None,
+                gate: None,
             };
             change(&mut record);
             steps.push(record);

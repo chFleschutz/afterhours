@@ -334,6 +334,7 @@ mod tests {
                     settings: ProjectSettings {
                         prepare: Some("scripts/setup.sh".to_owned()),
                         implement: None,
+                        gate: Some("scripts/gate.sh".to_owned()),
                     },
                     activity: Activity::Paused,
                     paused_together: true,
@@ -352,6 +353,7 @@ mod tests {
                 ProjectSettings {
                     prepare: None,
                     implement: Some("/mine {issue}".to_owned()),
+                    gate: None,
                 },
             )]),
         }

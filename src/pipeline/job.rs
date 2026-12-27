@@ -26,6 +26,8 @@ pub enum Stage {
     Review,
     /// The last session on a round's PR.
     Finish,
+    /// The project's gate command on a round's branch.
+    Gate,
     Ci,
     /// Only the landing is left; the branch may have to be updated and CI to pass again.
     Land,
@@ -38,6 +40,7 @@ impl Stage {
             Self::Implement => Step::Implement,
             Self::Review => Step::Review,
             Self::Finish => Step::Finish,
+            Self::Gate => Step::Gate,
             Self::Ci | Self::Land => Step::Ci,
         }
     }
@@ -49,6 +52,7 @@ impl From<Step> for Stage {
             Step::Implement => Self::Implement,
             Step::Review => Self::Review,
             Step::Finish => Self::Finish,
+            Step::Gate => Self::Gate,
             Step::Ci => Self::Ci,
         }
     }
@@ -293,7 +297,7 @@ pub fn resume_job(
     let begin = match step.step {
         step if interrupted => step.into(),
         Step::Implement => Stage::Review,
-        Step::Review | Step::Ci | Step::Finish => Stage::Ci,
+        Step::Review | Step::Ci | Step::Finish | Step::Gate => Stage::Ci,
     };
     let branch = step.branch.clone();
     let branch = branch.unwrap_or_else(|| worktree::branch_name(issue));
@@ -342,7 +346,7 @@ pub fn follows(previous: &StepRecord, step: &StepRecord) -> bool {
         && match step.step {
             Step::Implement | Step::Finish => false,
             Step::Review => previous.step == Step::Implement,
-            Step::Ci => true,
+            Step::Ci | Step::Gate => true,
         }
 }
 
@@ -601,6 +605,7 @@ mod tests {
             ended_at: None,
             outcome,
             talked_to: None,
+            gate: None,
         }
     }
 

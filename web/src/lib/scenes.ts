@@ -161,7 +161,7 @@ export function project(id: string, name: string, over: Partial<Project> = {}): 
     read_at: null,
     milestones: [],
     loose: [],
-    settings: { prepare: null, implement: null },
+    settings: { prepare: null, implement: null, gate: null },
     ...over,
   };
 }
@@ -207,7 +207,7 @@ function steps(until: number, runs: boolean, ...list: [Step, number, StepView['o
       started_at,
       ended_at: isRunning ? null : start,
       outcome: isRunning ? null : (outcome ?? 'done'),
-      transcript: hasSession ? `${step}-${attempt}.jsonl` : null,
+      transcript: hasSession ? `${step}-${attempt}.${step === 'gate' ? 'log' : 'jsonl'}` : null,
       note: hasSession || isRunning ? null : CI_PASSED,
     };
   });
@@ -335,6 +335,7 @@ export function transcript(issue: number, file: string, of: IssueRow | null): Tr
     }
   }
   const step = file.split('-')[0];
+  if (file.endsWith('.log') && file !== 'setup.log') return [entry('plain', 'Test project C:/Workspace/repos/aegis-engine/build'), entry('plain', '100% tests passed, 0 tests failed out of 812')];
   if (file === 'setup.log') return [entry('plain', 'npm ci'), entry('plain', 'added 212 packages in 9 s')];
   if (of?.status === 'question' || of?.question) {
     const words = of.question ?? CAPSULE_QUESTION;
@@ -562,7 +563,7 @@ export function scene(name: string, now: number): Scene {
     return milestone('M53: UI for tools', tools.map((number, index) => landed(number, time(23, 30) + index * 25 * MIN, { into: 'milestone/m53-ui-for-tools' })), {
       phase: 'ready',
       pr: own,
-      own: { ...row(1042, 'UI for tools'), url: own.url, status: 'idle', since: at, pr: own, steps: steps(at, false, ['finish', 31], ['ci', 14]) },
+      own: { ...row(1042, 'UI for tools'), url: own.url, status: 'idle', since: at, pr: own, steps: steps(at, false, ['finish', 31], ['gate', 12], ['ci', 14]) },
       history: [moment(time(4, 3), 'started', 1042), moment(at, 'ready')],
     });
   };

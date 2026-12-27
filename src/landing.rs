@@ -864,6 +864,7 @@ mod tests {
             ended_at: Some(20),
             outcome: Some(Outcome::Done),
             talked_to: None,
+            gate: None,
         };
         (issue, pr, step)
     }

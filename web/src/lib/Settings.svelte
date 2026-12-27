@@ -14,13 +14,18 @@
   const before = untrack(() => typed(app.drafts.get(key)));
   let prepare = $state(untrack(() => before?.prepare ?? project.settings.prepare ?? ''));
   let implement = $state(untrack(() => before?.implement ?? project.settings.implement ?? ''));
-  const changed = $derived(prepare.trim() !== (project.settings.prepare ?? '') || implement.trim() !== (project.settings.implement ?? ''));
+  let gate = $state(untrack(() => before?.gate ?? project.settings.gate ?? ''));
+  const changed = $derived(
+    prepare.trim() !== (project.settings.prepare ?? '') ||
+      implement.trim() !== (project.settings.implement ?? '') ||
+      gate.trim() !== (project.settings.gate ?? ''),
+  );
   const id = $props.id();
   const isOn = $derived(all.projects.some((other) => other.activity === 'working'));
   const running = $derived(all.working.filter((work) => work.project === project.id).length);
 
   function keep() {
-    app.drafts.set(key, changed ? JSON.stringify({ prepare, implement }) : '');
+    app.drafts.set(key, changed ? JSON.stringify({ prepare, implement, gate }) : '');
   }
 
   function done() {
@@ -37,7 +42,7 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    const settings = { prepare: prepare.trim() || null, implement: implement.trim() || null };
+    const settings = { prepare: prepare.trim() || null, implement: implement.trim() || null, gate: gate.trim() || null };
     if (await app.act(project.id, { act: 'settings', settings }, { say: 'Saved. It applies from the next step on.' })) done();
   }
 </script>
@@ -58,6 +63,9 @@
       aria-describedby="{id}-implement-help"
     />
     <p id="{id}-implement-help">A prompt of your own, with <code>{'{issue}'}</code> for the number. Empty: the one that comes with afterhours.</p>
+    <label for="{id}-gate">Test a milestone with</label>
+    <input id="{id}-gate" bind:value={gate} placeholder="nothing" spellcheck="false" autocomplete="off" aria-describedby="{id}-gate-help" />
+    <p id="{id}-gate-help">A command that Git Bash runs on a milestone's branch: exit code 0 lets its pull request become ready.</p>
     <div class="buttons">
       <button class="b" class:p={changed} disabled={!changed || app.pending !== null}>Save</button>
       <button type="button" class="b q" onclick={done}>Cancel</button>

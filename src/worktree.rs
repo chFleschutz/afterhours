@@ -2,7 +2,8 @@
 //! branch named after the issue, `git worktree add` from its base, then the project's `setup`
 //! command through Git Bash under the step timeout. After the issue's PR merges, the worktree and its local branch go,
 //! unless they hold work the merged PR does not. For a session that ended without its PR, it says
-//! what is on the branch and pushes it.
+//! what is on the branch and pushes it. The project's gate command runs in the worktree of a
+//! milestone's branch.
 //!
 //! The pipeline depends on the [`Workspace`] trait only. [`GitWorkspace`] is the real one;
 //! the pipeline's tests use [`fake::FakeWorkspace`] and never touch a repository.
@@ -241,6 +242,34 @@ pub enum Prepared {
     Killed,
 }
 
+/// Where and what a run of the project's gate command is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    /// The PR of the round, whose transcripts the output goes to.
+    pub pr: u64,
+    /// Names the output's file, see [`transcript::gate_log`].
+    pub attempt: u32,
+    /// The round's branch.
+    pub branch: String,
+    /// The branch's head on GitHub.
+    pub head: String,
+    pub command: String,
+}
+
+/// How a run of the gate ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateEnd {
+    /// The command ended with this code.
+    Exited(i32),
+    /// It ran past the step timeout.
+    TimedOut,
+    /// A kill request ended it.
+    Killed,
+    /// It did not run: the worktree has something that is not on GitHub. One short sentence for
+    /// the owner, without a full stop.
+    Refused(String),
+}
+
 /// How removing a worktree that nobody needs any more ended. The texts are one short sentence
 /// for the owner, without a full stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +337,14 @@ pub trait Workspace: Send + Sync + 'static {
         kill: KillSignal,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Runs the gate command in the worktree of its branch, which it brings to `gate.head` first.
+    /// Its whole output goes to its own file. An error means that it did not run.
+    fn run_gate(
+        &self,
+        gate: &Gate,
+        kill: KillSignal,
+    ) -> impl Future<Output = anyhow::Result<GateEnd>> + Send;
+
     /// Removes `branch`'s worktree and deletes the local branch, now that its PR merged with
     /// head commit `merged_head`. Refused when the worktree has uncommitted changes or a
     /// commit the merged head does not contain. An error means that it could not be tried now.
@@ -335,9 +372,9 @@ pub struct GitWorkspace {
     /// With the setup command, if the project has one. It may change meanwhile.
     pub settings: watch::Receiver<ProjectSettings>,
     pub git_bash: PathBuf,
-    /// The setup's hard timeout.
+    /// The hard timeout of the setup and of the gate.
     pub timeout: Duration,
-    /// Where setup logs go: `<logs>/<issue>/setup.log`.
+    /// Where their logs go: `<logs>/<issue>/setup.log`, `<logs>/<pr>/gate-1.log`.
     pub logs: PathBuf,
     /// One `git` command that changes the checkout at a time: issues that start together
     /// would find each other's lock files. Setups run side by side.
@@ -556,14 +593,7 @@ impl GitWorkspace {
         worktree: &Path,
         kill: KillSignal,
     ) -> anyhow::Result<Prepared> {
-        if !self.git_bash.is_file() {
-            bail!(
-                "Git Bash is not at {}: install Git for Windows",
-                self.git_bash.display()
-            );
-        }
-        let mut command = quiet::command(&self.git_bash);
-        command.arg("-c").arg(setup).current_dir(worktree);
+        let command = self.bash(setup, worktree)?;
         let log = self.logs.join(issue.to_string()).join(transcript::SETUP);
         match runner::run_command(command, &log, self.timeout, kill).await? {
             CommandEnd::Exited { code: Some(0), .. } => Ok(Prepared::Ready(worktree.to_owned())),
@@ -575,6 +605,55 @@ impl GitWorkspace {
             CommandEnd::TimedOut => bail!("the setup command ran past the step timeout"),
             CommandEnd::Killed => Ok(Prepared::Killed),
         }
+    }
+
+    /// Git Bash with one of the owner's command lines in `worktree`.
+    fn bash(&self, line: &str, worktree: &Path) -> anyhow::Result<Command> {
+        if !self.git_bash.is_file() {
+            bail!(
+                "Git Bash is not at {}: install Git for Windows",
+                self.git_bash.display()
+            );
+        }
+        let mut command = quiet::command(&self.git_bash);
+        command.arg("-c").arg(line).current_dir(worktree);
+        Ok(command)
+    }
+
+    /// Brings the worktree of `branch` at `path` to `head`, a commit of that branch on GitHub,
+    /// without losing anything. Why it cannot, when it holds something else.
+    async fn bring_to(
+        &self,
+        path: &Path,
+        branch: &str,
+        head: &str,
+        kill: &KillSignal,
+    ) -> anyhow::Result<Option<String>> {
+        let on = git_in(path, &["branch", "--show-current"]).await?;
+        if on != branch {
+            return Ok(Some("Its worktree is on another branch".to_owned()));
+        }
+        if let Some(why) = changes(path).await? {
+            return Ok(Some(why));
+        }
+        let at = git_in(path, &["rev-parse", "HEAD"]).await?;
+        if at == head {
+            return Ok(None);
+        }
+        git_within(path, &FETCH, SILENCE, kill.clone()).await?;
+        let behind = ["merge-base", "--is-ancestor", "HEAD", head];
+        if git_in(path, &behind).await.is_err() {
+            let why = "Its worktree has commits that are not in the pull request";
+            return Ok(Some(why.to_owned()));
+        }
+        let forward = ["merge", "--ff-only", head];
+        git_within(path, &forward, ADD_SILENCE, kill.clone()).await?;
+        if path.join(".gitmodules").exists() {
+            // The merge leaves them at their old commits.
+            let modules = ["submodule", "update", "--recursive"];
+            git_within(path, &modules, ADD_SILENCE, kill.clone()).await?;
+        }
+        changes(path).await
     }
 }
 
@@ -1161,6 +1240,38 @@ impl Workspace for GitWorkspace {
         Ok(())
     }
 
+    async fn run_gate(&self, gate: &Gate, kill: KillSignal) -> anyhow::Result<GateEnd> {
+        let path = self.folder(&gate.branch).await;
+        {
+            let Some(_turn) = self.turn(&kill).await else {
+                return Ok(GateEnd::Killed);
+            };
+            match self.bring_to(&path, &gate.branch, &gate.head, &kill).await {
+                Err(_) if kill.is_requested() => return Ok(GateEnd::Killed),
+                Ok(Some(why)) => return Ok(GateEnd::Refused(why)),
+                brought => brought?,
+            };
+        }
+        let name = transcript::gate_log(gate.attempt);
+        let log = self.logs.join(gate.pr.to_string()).join(name);
+        // A run that was cut off may have begun it.
+        match tokio::fs::remove_file(&log).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("cannot replace {}", log.display()));
+            }
+            _ => {}
+        }
+        // Only what goes to stdout is in the log whole.
+        let line = format!("exec 2>&1\n{}", gate.command);
+        let command = self.bash(&line, &path)?;
+        let end = runner::run_command(command, &log, self.timeout, kill).await?;
+        Ok(match end {
+            CommandEnd::Exited { code, .. } => GateEnd::Exited(code.unwrap_or(-1)),
+            CommandEnd::TimedOut => GateEnd::TimedOut,
+            CommandEnd::Killed => GateEnd::Killed,
+        })
+    }
+
     async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
         let path = self.folder(branch).await;
         self.take_away(path, branch, Against::Merged(merged_head))
@@ -1176,6 +1287,7 @@ impl Workspace for GitWorkspace {
 /// A [`Workspace`] that only records what it was asked, for the pipeline's tests.
 #[cfg(test)]
 pub mod fake {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use super::*;
@@ -1190,6 +1302,12 @@ pub mod fake {
         pub at_call: Option<Box<dyn Fn(usize) + Send + Sync>>,
         /// Answers each [`Workspace::push`], with how many there were.
         pub at_push: Option<Box<dyn Fn(usize) -> anyhow::Result<()> + Send + Sync>>,
+        /// Answers the runs of the gate in order, then all of them with exit code 0.
+        gate_ends: Mutex<VecDeque<anyhow::Result<GateEnd>>>,
+        /// How many runs of the gate to come go on until a kill.
+        endless_gates: Mutex<u32>,
+        /// Every run of the gate, also one that was killed.
+        gates: Mutex<Vec<Gate>>,
         error: Option<String>,
         /// The drive is full.
         full: Mutex<bool>,
@@ -1275,6 +1393,20 @@ pub mod fake {
         /// The next setup goes on until somebody stops it.
         pub fn never_ready(&self) {
             *self.endless.lock().unwrap() += 1;
+        }
+
+        /// The next run of the gate that nothing was said about yet ends like this.
+        pub fn gate_ends(&self, end: anyhow::Result<GateEnd>) {
+            self.gate_ends.lock().unwrap().push_back(end);
+        }
+
+        /// The next run of the gate goes on until somebody stops it.
+        pub fn gate_never_ends(&self) {
+            *self.endless_gates.lock().unwrap() += 1;
+        }
+
+        pub fn gates(&self) -> Vec<Gate> {
+            self.gates.lock().unwrap().clone()
         }
 
         pub fn calls(&self) -> Vec<(u64, String, String)> {
@@ -1383,6 +1515,25 @@ pub mod fake {
             self.at_push
                 .as_ref()
                 .map_or(Ok(()), |answer| answer(pushes))
+        }
+
+        async fn run_gate(&self, gate: &Gate, mut kill: KillSignal) -> anyhow::Result<GateEnd> {
+            assert!(self.has_worktree(&gate.branch), "it runs in the worktree");
+            self.gates.lock().unwrap().push(gate.clone());
+            let endless = {
+                let mut endless = self.endless_gates.lock().unwrap();
+                let now = *endless > 0;
+                *endless = endless.saturating_sub(1);
+                now
+            };
+            if endless {
+                kill.requested().await;
+            }
+            if kill.is_requested() {
+                return Ok(GateEnd::Killed);
+            }
+            let end = self.gate_ends.lock().unwrap().pop_front();
+            end.unwrap_or(Ok(GateEnd::Exited(0)))
         }
 
         async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
@@ -1520,8 +1671,11 @@ mod tests {
 
     fn settings(setup: Option<&str>) -> watch::Receiver<ProjectSettings> {
         let prepare = setup.map(str::to_owned);
-        let implement = None;
-        watch::channel(ProjectSettings { prepare, implement }).1
+        let settings = ProjectSettings {
+            prepare,
+            ..ProjectSettings::default()
+        };
+        watch::channel(settings).1
     }
 
     fn workspace(checkout: PathBuf, logs: &Path, setup: Option<&str>) -> GitWorkspace {
@@ -1976,6 +2130,105 @@ mod tests {
         git(&path, &["push", "-q", "origin", branch]);
         let head = rev_parse(&path, "HEAD");
         (path, head)
+    }
+
+    fn gate_on(head: &str, command: &str) -> Gate {
+        Gate {
+            pr: 50,
+            attempt: 1,
+            branch: "milestone/m1".to_owned(),
+            head: head.to_owned(),
+            command: command.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_runs_in_the_worktree_and_all_it_writes_is_in_its_log() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout, root.path(), None);
+        let (_, head) = pushed_worktree(&workspace, "milestone/m1").await;
+        let run = async |command: &str| {
+            let gate = gate_on(&head, command);
+            workspace.run_gate(&gate, KillSignal::never()).await
+        };
+        // More than the tail of stderr that a session's end has.
+        let loud = "cat work.txt; for i in $(seq 1 2000); do echo \"line $i\" >&2; done; exit 3";
+        assert_eq!(run(loud).await.unwrap(), GateEnd::Exited(3));
+        let log = root.path().join("50/gate-1.log");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.starts_with("done"), "{text}");
+        assert!(text.contains("line 1\n") && text.ends_with("line 2000\n"));
+        // The same run again after a restart begins its log anew.
+        assert_eq!(run("echo again").await.unwrap(), GateEnd::Exited(0));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "again\n");
+    }
+
+    #[tokio::test]
+    async fn the_gate_runs_on_the_head_that_github_has() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout, root.path(), None);
+        let (path, first) = pushed_worktree(&workspace, "milestone/m1").await;
+        // GitHub brings the branch up to date.
+        let other = root.path().join("other");
+        let from = root.path().join("origin");
+        let clone = ["clone", "-q", "-b", "milestone/m1"];
+        let places = [from.to_str().unwrap(), other.to_str().unwrap()];
+        git(root.path(), &[&clone[..], &places].concat());
+        std::fs::write(other.join("newer.txt"), "newer\n").unwrap();
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-q", "-m", "newer"]);
+        git(&other, &["push", "-q", "origin", "milestone/m1"]);
+        let head = rev_parse(&other, "HEAD");
+        let run = async |head: &str| {
+            let gate = gate_on(head, "test -f newer.txt");
+            let end = workspace.run_gate(&gate, KillSignal::never()).await;
+            end.unwrap()
+        };
+        assert_eq!(run(&first).await, GateEnd::Exited(1));
+
+        // What is only here stays, and nothing runs beside it.
+        std::fs::write(path.join("notes.txt"), "mine").unwrap();
+        let refused = |why: &str| GateEnd::Refused(why.to_owned());
+        let changes = "Its worktree has changes that are not committed";
+        assert_eq!(run(&head).await, refused(changes));
+        assert_eq!(rev_parse(&path, "HEAD"), first);
+        std::fs::remove_file(path.join("notes.txt")).unwrap();
+
+        assert_eq!(run(&head).await, GateEnd::Exited(0));
+        assert_eq!(rev_parse(&path, "HEAD"), head);
+
+        std::fs::write(path.join("work.txt"), "more\n").unwrap();
+        git(&path, &["commit", "-q", "-a", "-m", "never pushed"]);
+        let commits = "Its worktree has commits that are not in the pull request";
+        assert_eq!(run(&head).await, refused(commits));
+        git(&path, &["checkout", "-q", "--detach", &head]);
+        let branch = "Its worktree is on another branch";
+        assert_eq!(run(&head).await, refused(branch));
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_goes_on_ends_at_its_timeout_or_at_a_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let mut workspace = workspace(checkout, root.path(), None);
+        let (path, head) = pushed_worktree(&workspace, "milestone/m1").await;
+        // Git Bash and the process it starts both go.
+        let gate = gate_on(&head, "touch ../began; (sleep 5; touch ../late) & sleep 60");
+        let began = path.with_file_name("began");
+        let switch = runner::KillSwitch::default();
+        let stopped = async {
+            until_there(&began).await;
+            switch.kill();
+        };
+        let (end, ()) = tokio::join!(workspace.run_gate(&gate, switch.signal()), stopped);
+        assert_eq!(end.unwrap(), GateEnd::Killed);
+        workspace.timeout = Duration::from_secs(2);
+        let end = workspace.run_gate(&gate, KillSignal::never()).await;
+        assert_eq!(end.unwrap(), GateEnd::TimedOut);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!path.with_file_name("late").exists());
     }
 
     fn has_local_branch(checkout: &Path, branch: &str) -> bool {
