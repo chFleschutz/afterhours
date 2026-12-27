@@ -1,0 +1,340 @@
+{
+  "data": {
+    "repository": {
+      "nameWithOwner": "o/r",
+      "isArchived": false,
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": false,
+      "rebaseMergeAllowed": true,
+      "defaultBranchRef": {
+        "name": "main",
+        "target": { "oid": "6f1c0d3b5a79e8421c2d4e6f80918273a4b5c6d7" }
+      },
+      "milestones": {
+        "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpHOAP1vEw==" },
+        "nodes": [
+          {
+            "number": 54,
+            "title": "M54: UI for tools",
+            "url": "https://github.com/o/r/milestone/54",
+            "dueOn": null,
+            "open": { "totalCount": 1 },
+            "closed": { "totalCount": 10 }
+          },
+          {
+            "number": 56,
+            "title": "M56: Movement",
+            "url": "https://github.com/o/r/milestone/56",
+            "dueOn": null,
+            "open": { "totalCount": 8 },
+            "closed": { "totalCount": 0 }
+          },
+          {
+            "number": 57,
+            "title": "M57: Sound",
+            "url": "https://github.com/o/r/milestone/57",
+            "dueOn": "2027-01-03T00:00:00Z",
+            "open": { "totalCount": 9 },
+            "closed": { "totalCount": 0 }
+          }
+        ]
+      },
+      "issues": {
+        "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpK5MjAyNi0xMi0wMQ==" },
+        "nodes": [
+          {
+            "number": 470,
+            "title": "Skip docs-only changes in CI",
+            "url": "https://github.com/o/r/issues/470",
+            "body": "",
+            "author": null,
+            "milestone": null,
+            "assignees": { "nodes": [] },
+            "labels": { "nodes": [{ "name": "idea" }] },
+            "comments": { "totalCount": 0, "nodes": [] },
+            "blockedBy": { "nodes": [] }
+          },
+          {
+            "number": 1010,
+            "title": "UI4: Text input",
+            "url": "https://github.com/o/r/issues/1010",
+            "body": "Branch `feat/ui-text-input` · size M\r\n\r\nWhat to do.",
+            "author": { "login": "owner" },
+            "milestone": { "title": "M54: UI for tools" },
+            "assignees": { "nodes": [] },
+            "labels": { "nodes": [] },
+            "comments": { "totalCount": 0, "nodes": [] },
+            "blockedBy": {
+              "nodes": [
+                { "number": 1009, "state": "CLOSED", "repository": { "nameWithOwner": "o/r" } },
+                { "number": 470, "state": "OPEN", "repository": { "nameWithOwner": "o/other" } },
+                { "number": 1011, "state": "CLOSED", "repository": { "nameWithOwner": "o/other" } }
+              ]
+            }
+          },
+          {
+            "number": 1011,
+            "title": "UI5: Scroll containers",
+            "url": "https://github.com/o/r/issues/1011",
+            "body": "Branch `feat/ui-scroll` · size L\r\n\r\nWhat to do.",
+            "author": { "login": "owner" },
+            "milestone": { "title": "M54: UI for tools" },
+            "assignees": { "nodes": [{ "login": "owner" }] },
+            "labels": { "nodes": [{ "name": "area/ui" }] },
+            "comments": {
+              "totalCount": 102,
+              "nodes": [{ "author": { "login": "owner" } }, { "author": null }]
+            },
+            "blockedBy": {
+              "nodes": [
+                { "number": 1009, "state": "CLOSED", "repository": { "nameWithOwner": "o/r" } },
+                { "number": 1010, "state": "OPEN", "repository": { "nameWithOwner": "o/r" } }
+              ]
+            }
+          }
+        ]
+      },
+      "open": {
+        "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpHOm1" },
+        "nodes": [
+          {
+            "number": 1106,
+            "title": "Scroll containers",
+            "url": "https://github.com/o/r/pull/1106",
+            "body": "Closes #1011\r\n\r\nWhat changed.",
+            "state": "OPEN",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "feat/ui-scroll",
+            "headRefOid": "0a4f4f3a4c2fbd1a51f2f8d9a6b9f9a7c3f0e111",
+            "baseRefName": "main",
+            "mergedAt": null,
+            "additions": 120,
+            "deletions": 14,
+            "changedFiles": 9,
+            "author": { "login": "owner" },
+            "closingIssuesReferences": {
+              "nodes": [
+                { "number": 1011, "repository": { "nameWithOwner": "o/r" } },
+                { "number": 3, "repository": { "nameWithOwner": "o/other" } }
+              ]
+            },
+            "mergeStateStatus": "BEHIND",
+            "labels": { "nodes": [{ "name": "needs-design" }] },
+            "comments": {
+              "nodes": [
+                {
+                  "author": { "login": "owner" },
+                  "body": "Not blocking: `list.rs` line 12 could use a slice.\r\n\r\n<!-- afterhours -->",
+                  "url": "https://github.com/o/r/pull/1106#issuecomment-4710001"
+                },
+                {
+                  "author": { "login": "alice" },
+                  "body": "Does it also scroll with the keyboard?",
+                  "url": "https://github.com/o/r/pull/1106#issuecomment-4710002"
+                }
+              ]
+            },
+            "reviews": {
+              "nodes": [
+                {
+                  "state": "COMMENTED",
+                  "author": { "login": "owner" },
+                  "body": "One finding.\n\n<!-- afterhours -->",
+                  "url": "https://github.com/o/r/pull/1106#pullrequestreview-5510001"
+                },
+                {
+                  "state": "APPROVED",
+                  "author": { "login": "carol" },
+                  "body": "",
+                  "url": "https://github.com/o/r/pull/1106#pullrequestreview-5510002"
+                },
+                {
+                  "state": "CHANGES_REQUESTED",
+                  "author": { "login": "bob" },
+                  "body": "This deletes user data.",
+                  "url": "https://github.com/o/r/pull/1106#pullrequestreview-5510003"
+                },
+                {
+                  "state": "COMMENTED",
+                  "author": null,
+                  "body": "",
+                  "url": "https://github.com/o/r/pull/1106#pullrequestreview-5510004"
+                }
+              ]
+            },
+            "reviewThreads": {
+              "nodes": [
+                { "id": "PRRT_kwDOx5a1", "isResolved": true, "path": "src/ui/list.rs" },
+                { "id": "PRRT_kwDOx5a2", "isResolved": false, "path": "src/ui/scroll.rs" }
+              ]
+            },
+            "statusCheckRollup": { "state": "FAILURE" }
+          },
+          {
+            "number": 1107,
+            "title": "My take on text input",
+            "url": "https://github.com/o/r/pull/1107",
+            "body": "Fixes #1010",
+            "state": "OPEN",
+            "isDraft": true,
+            "isCrossRepository": true,
+            "headRefName": "patch-1",
+            "headRefOid": "5b0c6f0f8f1f4c4f9c1f2b3d4e5f60718293a4b5",
+            "baseRefName": "main",
+            "mergedAt": null,
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "author": { "login": "alice" },
+            "closingIssuesReferences": {
+              "nodes": [{ "number": 1010, "repository": { "nameWithOwner": "o/r" } }]
+            },
+            "mergeStateStatus": "BLOCKED",
+            "labels": { "nodes": [] },
+            "comments": { "nodes": [] },
+            "reviews": { "nodes": [] },
+            "reviewThreads": {
+              "nodes": [
+                { "id": "PRRT_kwDOx5b1", "isResolved": false, "path": "src/ui/text.rs" }
+              ]
+            },
+            "statusCheckRollup": null
+          }
+        ]
+      },
+      "merged": {
+        "nodes": [
+          {
+            "number": 1105,
+            "title": "Quick protection for the audit",
+            "url": "https://github.com/o/r/pull/1105",
+            "body": "What changed.",
+            "state": "MERGED",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "fix/audit-quick-protection",
+            "headRefOid": "9d3c1f7f6e5d4c3b2a190817263544536271809f",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-20T09:12:44Z",
+            "additions": 30,
+            "deletions": 4,
+            "changedFiles": 3,
+            "author": { "login": "owner" },
+            "reviewThreads": { "nodes": [] },
+            "statusCheckRollup": { "state": "SUCCESS" },
+            "closingIssuesReferences": { "nodes": [] }
+          },
+          {
+            "number": 1064,
+            "title": "Scroll containers and lists",
+            "url": "https://github.com/o/r/pull/1064",
+            "body": "Closes #1012\r\n\r\nWhat changed.",
+            "state": "MERGED",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "feat/ui-item-list",
+            "headRefOid": "1f2e3d4c5b6a79880716253443526170fedcba98",
+            "baseRefName": "milestone/m2-tools",
+            "mergedAt": "2026-12-05T17:03:59Z",
+            "additions": 640,
+            "deletions": 71,
+            "changedFiles": 14,
+            "author": { "login": "owner" },
+            "reviewThreads": {
+              "nodes": [
+                { "id": "PRRT_kwDOx5c1", "isResolved": true, "path": "src/ui/list.rs" },
+                { "id": "PRRT_kwDOx5c2", "isResolved": true, "path": "src/ui/list.rs" }
+              ]
+            },
+            "statusCheckRollup": { "state": "FAILURE" },
+            "closingIssuesReferences": { "nodes": [] }
+          }
+        ]
+      }
+    },
+    "b0": {
+      "branch": {
+        "target": { "oid": "852538e6c1d75505ba07da7693d3bd69cab3eb0b" },
+        "compare": { "aheadBy": 3, "behindBy": 21 }
+      },
+      "into": {
+        "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpHOmZ" },
+        "nodes": [
+          {
+            "number": 995,
+            "title": "Input frame",
+            "url": "https://github.com/o/r/pull/995",
+            "body": "Closes #1008",
+            "state": "MERGED",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "feat/ui-input-frame",
+            "headRefOid": "77aa88bb99cc00dd11ee22ff33445566778899aa",
+            "baseRefName": "milestone/m2-tools",
+            "mergedAt": "2026-12-01T10:00:00Z",
+            "additions": 200,
+            "deletions": 20,
+            "changedFiles": 8,
+            "author": { "login": "owner" },
+            "reviewThreads": { "nodes": [] },
+            "statusCheckRollup": { "state": "SUCCESS" }
+          },
+          {
+            "number": 1064,
+            "title": "Scroll containers and lists",
+            "url": "https://github.com/o/r/pull/1064",
+            "body": "Closes #1012\r\n\r\nWhat changed.",
+            "state": "MERGED",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "feat/ui-item-list",
+            "headRefOid": "1f2e3d4c5b6a79880716253443526170fedcba98",
+            "baseRefName": "milestone/m2-tools",
+            "mergedAt": "2026-12-05T17:03:59Z",
+            "additions": 640,
+            "deletions": 71,
+            "changedFiles": 14,
+            "author": { "login": "owner" },
+            "reviewThreads": {
+              "nodes": [
+                { "id": "PRRT_kwDOx5c1", "isResolved": true, "path": "src/ui/list.rs" },
+                { "id": "PRRT_kwDOx5c2", "isResolved": true, "path": "src/ui/list.rs" }
+              ]
+            },
+            "statusCheckRollup": { "state": "FAILURE" }
+          }
+        ]
+      },
+      "out": {
+        "nodes": [
+          {
+            "number": 1042,
+            "title": "M53: UI for tools",
+            "url": "https://github.com/o/r/pull/1042",
+            "body": "Closes #1010\r\nCloses #1012",
+            "state": "MERGED",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "headRefName": "milestone/m2-tools",
+            "headRefOid": "44bb55cc66dd77ee88ff99001122334455667788",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-06T08:00:00Z",
+            "additions": 9000,
+            "deletions": 800,
+            "changedFiles": 120,
+            "author": { "login": "owner" },
+            "reviewThreads": { "nodes": [] },
+            "statusCheckRollup": { "state": "SUCCESS" }
+          }
+        ]
+      }
+    },
+    "b1": {
+      "branch": null,
+      "into": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+      "out": { "nodes": [] }
+    }
+  }
+}

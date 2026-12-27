@@ -1,27 +1,21 @@
-//! The run log in SQLite: the run (queued milestones, run state, how many issues run at once,
-//! consecutive failures), the issues that run, each step's session id and worktree, the "needs
-//! you" items and the owner's messages no session got yet, so a restarted daemon shows the same
-//! dashboard and can pick up where it stopped. Session transcripts are files beside it.
+//! The run log in SQLite: what the owner switched on, the rounds, the issues that run, each
+//! step's session id and worktree, what waits for the owner and the owner's messages no session
+//! got yet. After a restart the driver knows from it where every issue stopped. Session
+//! transcripts are files beside it.
 //!
-//! Design doc: "Safety and failures" (the driver or PC dies mid-issue) and "Stack and
-//! structure" (Run log).
-//!
-//! A "needs you" item keeps its issue's number, title and URL; the PR link and note are
-//! GitHub's to fill in again.
-//!
-//! One [`Store`] holds one connection. The driver task owns it and calls it through
-//! `spawn_blocking`, so a slow disk never stalls the async runtime.
+//! One [`Store`] holds one connection. The driver calls it through `spawn_blocking`, so a slow
+//! disk never stalls the async runtime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
-use crate::model::{
-    DashboardState, IssueRef, MAX_PARALLEL, MilestoneState, NeedsYouItem, NeedsYouKind, RunState,
-    Step,
+use crate::model::Step;
+use crate::state::{
+    Approval, Entry, Item, ItemKind, Kept, NoChecks, Round, RunState, Said, Steps, Switch,
 };
 
 /// File name of the database inside the data directory.
@@ -104,38 +98,61 @@ const MIGRATIONS: &[&str] = &[
      DELETE FROM messages WHERE posted = 0;
      ALTER TABLE messages DROP COLUMN posted;
      ALTER TABLE messages ADD COLUMN told INTEGER NOT NULL DEFAULT 0;",
+    // 5: milestones land in rounds. What was queued needs one first, so nothing is on. Kinds of
+    // items that are gone: a comment no longer waits by itself, a refused merge is a failure.
+    "CREATE TABLE rounds (
+         id            INTEGER PRIMARY KEY,
+         milestone     TEXT    NOT NULL,
+         branch        TEXT    NOT NULL UNIQUE,
+         pr            INTEGER,
+         finished_head TEXT,
+         changes_asked INTEGER NOT NULL DEFAULT 0,
+         updated       INTEGER NOT NULL DEFAULT 0,
+         created_at    INTEGER NOT NULL,
+         merged_at     INTEGER,
+         discarded_at  INTEGER,
+         tidied        INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE TABLE entries (
+         entry    TEXT    PRIMARY KEY,
+         position INTEGER NOT NULL,
+         is_on    INTEGER NOT NULL
+     );
+     DROP TABLE queue;
+     CREATE TABLE approvals (
+         pr   INTEGER PRIMARY KEY,
+         head TEXT    NOT NULL
+     );
+     CREATE TABLE milestones (
+         number INTEGER PRIMARY KEY,
+         title  TEXT    NOT NULL
+     );
+     ALTER TABLE run DROP COLUMN milestone;
+     ALTER TABLE run DROP COLUMN parallel;
+     ALTER TABLE run ADD COLUMN no_checks_round INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE run ADD COLUMN no_checks_default INTEGER NOT NULL DEFAULT 0;
+     UPDATE run SET run_state = 'paused' WHERE run_state = 'stopped';
+     ALTER TABLE running RENAME COLUMN milestone TO entry;
+     ALTER TABLE needs_you DROP COLUMN url;
+     ALTER TABLE needs_you DROP COLUMN milestone;
+     ALTER TABLE needs_you ADD COLUMN since INTEGER NOT NULL DEFAULT 0;
+     UPDATE needs_you SET since = COALESCE((SELECT MAX(COALESCE(ended_at, started_at)) FROM steps
+         WHERE steps.issue = needs_you.issue), 0);
+     UPDATE needs_you SET resolved = 1 WHERE kind = 'comment';
+     UPDATE needs_you SET kind = 'failed' WHERE kind IN ('comment', 'merge_refused');",
+    // 6: the owner's word for a PR covers what others had said by then. For an older one nobody
+    // knows, so with anything open they are asked again.
+    "ALTER TABLE approvals ADD COLUMN others INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE approvals ADD COLUMN threads INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version a fully migrated database has.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
-/// The run as the store keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunRecord {
-    /// The queued milestones, in order.
-    pub queue: Vec<String>,
-    pub run_state: RunState,
-    /// How many issues run at once.
-    pub parallel: u32,
-    /// Issues in a row that ended without a green PR. Two pause the pipeline.
-    pub consecutive_failures: u32,
-}
-
-impl Default for RunRecord {
-    fn default() -> Self {
-        Self {
-            queue: Vec::new(),
-            run_state: RunState::default(),
-            parallel: 1,
-            consecutive_failures: 0,
-        }
-    }
-}
-
 /// How a step ended, as the driver learns it from GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// An open PR is linked to the issue.
+    /// It did what it was for.
     Done,
     /// The session stopped with a question for the owner.
     Stopped,
@@ -225,58 +242,153 @@ impl Store {
         schema_version(&self.conn)
     }
 
-    // --- The run ---
+    // --- What the driver keeps ---
 
-    pub fn load_run(&self) -> anyhow::Result<RunRecord> {
-        let (run_state, parallel, failures) = self.conn.query_row(
-            "SELECT run_state, parallel, consecutive_failures FROM run WHERE id = 1",
+    pub fn load(&self) -> anyhow::Result<Kept> {
+        let (run_state, failures, no_checks) = self.conn.query_row(
+            "SELECT run_state, consecutive_failures, no_checks_round, no_checks_default
+             FROM run WHERE id = 1",
             [],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u32>(1)?,
-                    row.get::<_, u32>(2)?,
-                ))
+                let no_checks = NoChecks {
+                    round: row.get(2)?,
+                    default: row.get(3)?,
+                };
+                Ok((row.get::<_, String>(0)?, row.get(1)?, no_checks))
             },
         )?;
         let mut statement = self
             .conn
-            .prepare("SELECT milestone FROM queue ORDER BY position")?;
-        let queue = statement.query_map([], |row| row.get(0))?;
-        Ok(RunRecord {
-            queue: queue.collect::<Result<_, _>>()?,
+            .prepare("SELECT entry, is_on FROM entries ORDER BY position")?;
+        let entries = statement.query_map([], |row| {
+            Ok(Switch {
+                entry: Entry::from(row.get::<_, String>(0)?.as_str()),
+                on: row.get(1)?,
+            })
+        })?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT pr, head, others, threads FROM approvals")?;
+        let approved = statement.query_map([], |row| {
+            let said = Said {
+                others: row.get(2)?,
+                threads: row.get(3)?,
+            };
+            let head = row.get(1)?;
+            Ok((row.get(0)?, Approval { head, said }))
+        })?;
+        let approved = approved.map(|row| {
+            let (pr, word) = row?;
+            anyhow::Ok((from_sql_u64(pr)?, word))
+        });
+        Ok(Kept {
             run_state: parse_run_state(&run_state)?,
-            parallel: parallel.clamp(1, MAX_PARALLEL),
-            consecutive_failures: failures,
+            failures,
+            entries: entries.collect::<Result<_, _>>()?,
+            rounds: self.rounds()?,
+            items: open_items(&self.conn)?
+                .into_iter()
+                .map(|(_, item)| item)
+                .collect(),
+            approved: approved.collect::<Result<_, _>>()?,
+            no_checks,
+            milestones: milestones(&self.conn)?,
         })
     }
 
-    pub fn save_run(&mut self, run: &RunRecord) -> anyhow::Result<()> {
+    /// Every round, the oldest first.
+    pub fn rounds(&self) -> anyhow::Result<Vec<Round>> {
+        let mut statement = self.conn.prepare(
+            "SELECT milestone, branch, pr, finished_head, changes_asked, updated, created_at,
+                 merged_at, discarded_at, tidied FROM rounds ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let times: [Option<i64>; 4] = [row.get(2)?, row.get(6)?, row.get(7)?, row.get(8)?];
+            let round = Round {
+                finished_head: row.get(3)?,
+                changes_asked: row.get(4)?,
+                updated: row.get(5)?,
+                tidied: row.get(9)?,
+                ..Round::new(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?, 0)
+            };
+            Ok((round, times))
+        })?;
+        rows.map(|row| {
+            let (round, [pr, created_at, merged_at, discarded_at]) = row?;
+            let number = |value: Option<i64>| value.map(from_sql_u64).transpose();
+            Ok(Round {
+                pr: number(pr)?,
+                created_at: number(created_at)?.unwrap_or_default(),
+                merged_at: number(merged_at)?,
+                discarded_at: number(discarded_at)?,
+                ..round
+            })
+        })
+        .collect()
+    }
+
+    /// Writes `kept` in one transaction, and with it that issue `started` runs for an entry, or
+    /// that issue `ended` runs no more: a restart finds either all of it or nothing.
+    pub fn save(
+        &mut self,
+        kept: &Kept,
+        started: Option<(u64, &Entry)>,
+        ended: Option<u64>,
+    ) -> anyhow::Result<()> {
         let tx = self.conn.transaction()?;
-        save_run(&tx, run)?;
+        tx.execute(
+            "UPDATE run SET run_state = ?1, consecutive_failures = ?2, no_checks_round = ?3,
+                 no_checks_default = ?4 WHERE id = 1",
+            params![
+                run_state_name(kept.run_state),
+                kept.failures,
+                kept.no_checks.round,
+                kept.no_checks.default,
+            ],
+        )?;
+        tx.execute("DELETE FROM entries", [])?;
+        for (position, switch) in (0_i64..).zip(&kept.entries) {
+            tx.execute(
+                "INSERT INTO entries (entry, position, is_on) VALUES (?1, ?2, ?3)",
+                params![switch.entry.to_string(), position, switch.on],
+            )?;
+        }
+        for round in &kept.rounds {
+            save_round(&tx, round)?;
+        }
+        tx.execute("DELETE FROM approvals", [])?;
+        for (pr, Approval { head, said }) in &kept.approved {
+            tx.execute(
+                "INSERT INTO approvals (pr, head, others, threads) VALUES (?1, ?2, ?3, ?4)",
+                params![to_sql_u64(*pr)?, head, said.others, said.threads],
+            )?;
+        }
+        sync_milestones(&tx, &kept.milestones)?;
+        sync_items(&tx, &kept.items)?;
+        if let Some((issue, entry)) = started {
+            tx.execute(
+                "INSERT OR REPLACE INTO running (issue, entry) VALUES (?1, ?2)",
+                params![to_sql_u64(issue)?, entry.to_string()],
+            )?;
+        }
+        if let Some(issue) = ended {
+            tx.execute("DELETE FROM running WHERE issue = ?1", [to_sql_u64(issue)?])?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    /// Sets the count of issues in a row that ended without a green PR.
-    pub fn save_failures(&mut self, failures: u32) -> anyhow::Result<()> {
+    /// Pauses a project whose driver is closed: at its next start nothing goes on before the
+    /// owner resumes it, not even what ran. One with nothing on stays as it is.
+    pub fn pause(&mut self) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE run SET consecutive_failures = ?1 WHERE id = 1",
-            [failures],
+            "UPDATE run SET run_state = ?1 WHERE run_state <> ?2",
+            [RunState::Paused, RunState::Idle].map(run_state_name),
         )?;
         Ok(())
     }
 
     // --- The issues that run ---
-
-    /// Records that an issue of `milestone` runs, so a restart goes on with it.
-    pub fn set_running(&mut self, issue: u64, milestone: &str) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO running (issue, milestone) VALUES (?1, ?2)",
-            params![to_sql_u64(issue)?, milestone],
-        )?;
-        Ok(())
-    }
 
     /// Records that an issue runs no more; one that did not run is fine.
     pub fn set_ended(&mut self, issue: u64) -> anyhow::Result<()> {
@@ -285,17 +397,17 @@ impl Store {
         Ok(())
     }
 
-    /// The issues that run, or ran when the daemon ended, with their milestones.
-    pub fn running(&self) -> anyhow::Result<Vec<(u64, String)>> {
+    /// The issues that run, or ran when afterhours ended, with what they were taken for.
+    pub fn running(&self) -> anyhow::Result<Vec<(u64, Entry)>> {
         let mut statement = self
             .conn
-            .prepare("SELECT issue, milestone FROM running ORDER BY issue")?;
+            .prepare("SELECT issue, entry FROM running ORDER BY issue")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         rows.map(|row| {
-            let (issue, milestone) = row?;
-            Ok((from_sql_u64(issue)?, milestone))
+            let (issue, entry) = row?;
+            Ok((from_sql_u64(issue)?, Entry::from(entry.as_str())))
         })
         .collect()
     }
@@ -441,6 +553,29 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Notes where the worktree of each branch is now. They move with the project's folder.
+    pub fn set_worktrees(&mut self, path: impl Fn(&str) -> PathBuf) -> anyhow::Result<()> {
+        let known: Vec<(String, String)> = {
+            let mut query = self.conn.prepare(
+                "SELECT DISTINCT branch, worktree FROM steps
+                 WHERE branch IS NOT NULL AND worktree IS NOT NULL",
+            )?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (branch, before) in known {
+            let now = path(&branch);
+            let now = path_text(&now)?;
+            if now != before {
+                self.conn.execute(
+                    "UPDATE steps SET worktree = ?3 WHERE branch = ?1 AND worktree = ?2",
+                    params![branch, before, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Records that the owner talks to `session_id` after the issue's newest step: the issue
     /// goes on in that session.
     pub fn set_talked_to(&mut self, issue: u64, session_id: &str) -> anyhow::Result<()> {
@@ -491,90 +626,16 @@ impl Store {
         rows.map(|raw| raw?.into_record()).collect()
     }
 
-    /// The newest `limit` steps, of one issue or of all, newest first.
-    pub fn recent_steps(&self, issue: Option<u64>, limit: u32) -> anyhow::Result<Vec<StepRecord>> {
-        let issue = issue.map(to_sql_u64).transpose()?;
-        let mut statement = self.conn.prepare(&format!(
-            "{STEP_COLUMNS} WHERE ?1 IS NULL OR issue = ?1 ORDER BY id DESC LIMIT ?2"
-        ))?;
-        let rows = statement.query_map(params![issue, limit], RawStep::from_row)?;
-        rows.map(|raw| raw?.into_record()).collect()
-    }
-
-    /// The newest step that has not ended: the one a restart would resume.
-    pub fn unfinished_step(&self) -> anyhow::Result<Option<StepRecord>> {
-        self.conn
-            .query_row(
-                &format!("{STEP_COLUMNS} WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"),
-                [],
-                RawStep::from_row,
-            )
-            .optional()?
-            .map(RawStep::into_record)
-            .transpose()
-    }
-
-    // --- Needs you ---
-
-    /// Records an item and returns its id.
-    pub fn add_needs_you(&mut self, item: &NeedsYouItem) -> anyhow::Result<i64> {
-        add_needs_you(&self.conn, item)
-    }
-
-    /// Marks an item as handled; it no longer shows.
-    pub fn resolve_needs_you(&mut self, id: i64) -> anyhow::Result<()> {
-        let changed = self
-            .conn
-            .execute("UPDATE needs_you SET resolved = 1 WHERE id = ?1", [id])?;
-        expect_one(changed, id)
-    }
-
-    /// The unresolved items with their ids, oldest first.
-    pub fn open_needs_you(&self) -> anyhow::Result<Vec<(i64, NeedsYouItem)>> {
-        open_needs_you(&self.conn)
-    }
-
-    // --- The dashboard state ---
-
-    /// The part of the dashboard the store keeps: the queue, the run state, how many issues
-    /// run at once and the open "needs you" items. Everything else comes from GitHub.
-    pub fn load_state(&self) -> anyhow::Result<DashboardState> {
-        let run = self.load_run()?;
-        Ok(DashboardState {
-            run_state: run.run_state,
-            parallel: run.parallel,
-            milestones: run.queue.into_iter().map(MilestoneState::new).collect(),
-            needs_you: self
-                .open_needs_you()?
-                .into_iter()
-                .map(|(_, item)| item)
-                .collect(),
-            ..DashboardState::default()
-        })
-    }
-
-    /// Writes the part of `state` the store keeps, in one transaction. Open "needs you"
-    /// items missing from `state` are marked resolved; new ones are added. The failure
-    /// count is kept.
-    pub fn save_state(&mut self, state: &DashboardState) -> anyhow::Result<()> {
-        let tx = self.conn.transaction()?;
-        let failures: u32 = tx.query_row(
-            "SELECT consecutive_failures FROM run WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        save_run(
-            &tx,
-            &RunRecord {
-                queue: state.queue(),
-                run_state: state.run_state,
-                parallel: state.parallel,
-                consecutive_failures: failures,
-            },
-        )?;
-        sync_needs_you(&tx, &state.needs_you)?;
-        tx.commit()?;
-        Ok(())
+    /// Every step in the run log, by issue, the oldest first.
+    pub fn all_steps(&self) -> anyhow::Result<Steps> {
+        let mut statement = self.conn.prepare(&format!("{STEP_COLUMNS} ORDER BY id"))?;
+        let rows = statement.query_map([], RawStep::from_row)?;
+        let mut steps = Steps::new();
+        for raw in rows {
+            let step = raw?.into_record()?;
+            steps.entry(step.issue).or_default().push(step);
+        }
+        Ok(steps)
     }
 }
 
@@ -602,45 +663,79 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn save_run(tx: &Transaction, run: &RunRecord) -> anyhow::Result<()> {
+fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
+    let number = |value: Option<u64>| value.map(to_sql_u64).transpose();
     tx.execute(
-        "UPDATE run SET run_state = ?1, parallel = ?2, consecutive_failures = ?3 WHERE id = 1",
+        "INSERT INTO rounds (milestone, branch, pr, finished_head, changes_asked, updated,
+             created_at, merged_at, discarded_at, tidied)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT (branch) DO UPDATE SET milestone = ?1, pr = ?3, finished_head = ?4,
+             changes_asked = ?5, updated = ?6, merged_at = ?8, discarded_at = ?9, tidied = ?10",
         params![
-            run_state_name(run.run_state),
-            run.parallel,
-            run.consecutive_failures
+            round.milestone,
+            round.branch,
+            number(round.pr)?,
+            round.finished_head,
+            round.changes_asked,
+            round.updated,
+            to_sql_u64(round.created_at)?,
+            number(round.merged_at)?,
+            number(round.discarded_at)?,
+            round.tidied,
         ],
     )?;
-    tx.execute("DELETE FROM queue", [])?;
-    for (position, milestone) in (0_i64..).zip(&run.queue) {
+    Ok(())
+}
+
+/// The milestones' titles as the driver saw them last, by number.
+fn milestones(conn: &Connection) -> anyhow::Result<BTreeMap<u64, String>> {
+    let mut statement = conn.prepare("SELECT number, title FROM milestones")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.map(|row| {
+        let (number, title) = row?;
+        Ok((from_sql_u64(number)?, title))
+    })
+    .collect()
+}
+
+/// Writes the titles. What runs for a milestone with a new one runs for that from now on.
+fn sync_milestones(tx: &Transaction, titles: &BTreeMap<u64, String>) -> anyhow::Result<()> {
+    let known = milestones(tx)?;
+    if known == *titles {
+        return Ok(());
+    }
+    let mut running = Vec::new();
+    for (number, old) in &known {
+        let Some(new) = titles.get(number).filter(|new| *new != old) else {
+            continue;
+        };
+        let mut statement = tx.prepare("SELECT issue FROM running WHERE entry = ?1")?;
+        let issues = statement.query_map([old], |row| row.get::<_, i64>(0))?;
+        for issue in issues {
+            running.push((issue?, new));
+        }
+    }
+    // After all of them are read: two may have swapped their titles.
+    for (issue, title) in running {
         tx.execute(
-            "INSERT INTO queue (position, milestone) VALUES (?1, ?2)",
-            params![position, milestone],
+            "UPDATE running SET entry = ?2 WHERE issue = ?1",
+            params![issue, title],
+        )?;
+    }
+    tx.execute("DELETE FROM milestones", [])?;
+    for (number, title) in titles {
+        tx.execute(
+            "INSERT INTO milestones (number, title) VALUES (?1, ?2)",
+            params![to_sql_u64(*number)?, title],
         )?;
     }
     Ok(())
 }
 
-fn add_needs_you(conn: &Connection, item: &NeedsYouItem) -> anyhow::Result<i64> {
-    conn.execute(
-        "INSERT INTO needs_you (issue, title, url, reason, kind, milestone, question)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            to_sql_u64(item.issue.number)?,
-            item.issue.title,
-            item.issue.url,
-            item.reason,
-            kind_name(item.kind),
-            item.issue.milestone,
-            item.question,
-        ],
-    )?;
-    Ok(conn.last_insert_rowid())
-}
-
-fn open_needs_you(conn: &Connection) -> anyhow::Result<Vec<(i64, NeedsYouItem)>> {
+/// The items nobody dealt with yet, with their ids, the oldest first.
+fn open_items(conn: &Connection) -> anyhow::Result<Vec<(i64, Item)>> {
     let mut statement = conn.prepare(
-        "SELECT id, issue, title, url, reason, kind, milestone, question FROM needs_you
+        "SELECT id, issue, title, reason, kind, question, since FROM needs_you
          WHERE resolved = 0 ORDER BY id",
     )?;
     let rows = statement.query_map([], |row| {
@@ -650,55 +745,51 @@ fn open_needs_you(conn: &Connection) -> anyhow::Result<Vec<(i64, NeedsYouItem)>>
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, i64>(6)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, number, title, url, reason, kind, milestone, question) = row?;
-        Ok((
-            id,
-            NeedsYouItem {
-                issue: IssueRef {
-                    milestone,
-                    ..IssueRef::new(from_sql_u64(number)?, title, url)
-                },
-                kind: parse_kind(&kind)?,
-                reason,
-                question,
-            },
-        ))
+        let (id, issue, title, reason, kind, question, since) = row?;
+        let item = Item {
+            issue: from_sql_u64(issue)?,
+            title,
+            kind: parse_kind(&kind)?,
+            reason,
+            question,
+            since: from_sql_u64(since)?,
+        };
+        Ok((id, item))
     })
     .collect()
 }
 
-/// Makes the open items match `items`: an open row that no item matches is resolved, an
-/// item that no open row matches is added. Rows and items pair up in order, compared on
-/// what a row keeps (an issue's PR link and note are not kept).
-fn sync_needs_you(tx: &Transaction, items: &[NeedsYouItem]) -> anyhow::Result<()> {
-    let mut unmatched: Vec<&NeedsYouItem> = items.iter().collect();
-    for (id, open) in open_needs_you(tx)? {
-        if let Some(position) = unmatched.iter().position(|item| same_row(item, &open)) {
+/// Makes the open items match `items`: an open row that no item matches is resolved, an item
+/// that no open row matches is added. The resolved ones stay in the log.
+fn sync_items(tx: &Transaction, items: &[Item]) -> anyhow::Result<()> {
+    let mut unmatched: Vec<&Item> = items.iter().collect();
+    for (id, open) in open_items(tx)? {
+        if let Some(position) = unmatched.iter().position(|item| **item == open) {
             unmatched.remove(position);
         } else {
             tx.execute("UPDATE needs_you SET resolved = 1 WHERE id = ?1", [id])?;
         }
     }
     for item in unmatched {
-        add_needs_you(tx, item)?;
+        tx.execute(
+            "INSERT INTO needs_you (issue, title, reason, kind, question, since)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                to_sql_u64(item.issue)?,
+                item.title,
+                item.reason,
+                kind_name(item.kind),
+                item.question,
+                to_sql_u64(item.since)?,
+            ],
+        )?;
     }
     Ok(())
-}
-
-fn same_row(a: &NeedsYouItem, b: &NeedsYouItem) -> bool {
-    a.issue.number == b.issue.number
-        && a.issue.title == b.issue.title
-        && a.issue.url == b.issue.url
-        && a.issue.milestone == b.issue.milestone
-        && a.question == b.question
-        && a.kind == b.kind
-        && a.reason == b.reason
 }
 
 const STEP_COLUMNS: &str = "SELECT id, issue, step, attempt, session_id, worktree, branch, \
@@ -780,7 +871,6 @@ fn run_state_name(state: RunState) -> &'static str {
         RunState::Running => "running",
         RunState::Pausing => "pausing",
         RunState::Paused => "paused",
-        RunState::Stopped => "stopped",
     }
 }
 
@@ -790,33 +880,34 @@ fn parse_run_state(text: &str) -> anyhow::Result<RunState> {
         "running" => RunState::Running,
         "pausing" => RunState::Pausing,
         "paused" => RunState::Paused,
-        "stopped" => RunState::Stopped,
         other => bail!("unknown run state {other:?} in the run log"),
     })
 }
 
-fn kind_name(kind: NeedsYouKind) -> &'static str {
+fn kind_name(kind: ItemKind) -> &'static str {
     match kind {
-        NeedsYouKind::Question => "question",
-        NeedsYouKind::Stopped => "stopped",
-        NeedsYouKind::Failed => "failed",
-        NeedsYouKind::Paused => "paused",
-        NeedsYouKind::Comment => "comment",
-        NeedsYouKind::MergeRefused => "merge_refused",
-        NeedsYouKind::WorktreeKept => "worktree_kept",
+        ItemKind::Question => "question",
+        ItemKind::Failed => "failed",
+        ItemKind::Look => "look",
+        ItemKind::Stopped => "stopped",
+        ItemKind::Paused => "paused",
+        ItemKind::WorktreeKept => "worktree_kept",
+        ItemKind::WorktreeSeen => "worktree_seen",
+        ItemKind::Astray => "astray",
     }
 }
 
-fn parse_kind(text: &str) -> anyhow::Result<NeedsYouKind> {
+fn parse_kind(text: &str) -> anyhow::Result<ItemKind> {
     Ok(match text {
-        "question" => NeedsYouKind::Question,
-        "stopped" => NeedsYouKind::Stopped,
-        "failed" => NeedsYouKind::Failed,
-        "paused" => NeedsYouKind::Paused,
-        "comment" => NeedsYouKind::Comment,
-        "merge_refused" => NeedsYouKind::MergeRefused,
-        "worktree_kept" => NeedsYouKind::WorktreeKept,
-        other => bail!("unknown needs-you kind {other:?} in the run log"),
+        "question" => ItemKind::Question,
+        "failed" => ItemKind::Failed,
+        "look" => ItemKind::Look,
+        "stopped" => ItemKind::Stopped,
+        "paused" => ItemKind::Paused,
+        "worktree_kept" => ItemKind::WorktreeKept,
+        "worktree_seen" => ItemKind::WorktreeSeen,
+        "astray" => ItemKind::Astray,
+        other => bail!("unknown kind of item {other:?} in the run log"),
     })
 }
 
@@ -825,6 +916,7 @@ fn step_name(step: Step) -> &'static str {
         Step::Implement => "implement",
         Step::Review => "review",
         Step::Ci => "ci",
+        Step::Finish => "finish",
     }
 }
 
@@ -833,6 +925,7 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "implement" => Step::Implement,
         "review" => Step::Review,
         "ci" => Step::Ci,
+        "finish" => Step::Finish,
         other => bail!("unknown step {other:?} in the run log"),
     })
 }
@@ -860,67 +953,88 @@ fn parse_outcome(text: &str) -> anyhow::Result<Outcome> {
 mod tests {
     use super::*;
 
-    fn issue(number: u64) -> IssueRef {
-        IssueRef::new(
-            number,
-            format!("Issue {number}"),
-            format!("https://github.com/o/r/issues/{number}"),
-        )
-    }
-
-    fn needs_you(number: u64, reason: &str) -> NeedsYouItem {
-        NeedsYouItem {
-            issue: issue(number),
-            kind: NeedsYouKind::Failed,
+    fn item(issue: u64, reason: &str) -> Item {
+        Item {
+            issue,
+            title: format!("Issue {issue}"),
+            kind: ItemKind::Failed,
             reason: reason.to_owned(),
             question: None,
+            since: 7,
         }
     }
 
-    fn queued(titles: &[&str]) -> Vec<MilestoneState> {
-        titles
-            .iter()
-            .map(|title| MilestoneState::new(*title))
-            .collect()
+    fn milestone(title: &str) -> Entry {
+        Entry::Milestone(title.to_owned())
+    }
+
+    /// The run log that version `version` of the schema left, after `sql`.
+    fn old_log(version: usize, sql: &str) -> Store {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..version] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version as u32)
+            .unwrap();
+        conn.execute_batch(sql).unwrap();
+        migrate(&mut conn).unwrap();
+        Store { conn }
     }
 
     #[test]
     fn version_1_items_get_their_kind_from_the_reason() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(MIGRATIONS[0]).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
-        for reason in [
-            "stopped by the owner",
-            "stopped with a question: answer it on the issue, then remove needs-design",
-            "two failures in a row: the pipeline paused",
-            "worktree kept after the merge: the worktree has uncommitted changes",
-            "cannot merge PR #9: 405",
-            "CI is still red after 3 fix-ci attempts",
-        ] {
-            conn.execute(
-                "INSERT INTO needs_you (issue, title, url, reason) VALUES (1, 't', 'u', ?1)",
-                [reason],
+        let kinds = [
+            ("stopped by the owner", ItemKind::Stopped),
+            (
+                "stopped with a question: answer it on the issue",
+                ItemKind::Question,
+            ),
+            (
+                "two failures in a row: the pipeline paused",
+                ItemKind::Paused,
+            ),
+            (
+                "worktree kept after the merge: it has uncommitted changes",
+                ItemKind::WorktreeKept,
+            ),
+            ("cannot merge PR #9: 405", ItemKind::Failed),
+            ("CI is still red", ItemKind::Failed),
+        ];
+        let insert = |(reason, _): &(&str, ItemKind)| {
+            format!(
+                "INSERT INTO needs_you (issue, title, url, reason) VALUES (1, 't', 'u', '{reason}');"
             )
-            .unwrap();
-        }
-        let store = Store::from_connection(conn).unwrap();
-        let kinds: Vec<NeedsYouKind> = store
-            .open_needs_you()
-            .unwrap()
-            .into_iter()
-            .map(|(_, item)| item.kind)
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                NeedsYouKind::Stopped,
-                NeedsYouKind::Question,
-                NeedsYouKind::Paused,
-                NeedsYouKind::WorktreeKept,
-                NeedsYouKind::MergeRefused,
-                NeedsYouKind::Failed,
-            ]
+        };
+        let sql: String = kinds.iter().map(insert).collect();
+        let items = old_log(1, &sql).load().unwrap().items;
+        let found: Vec<ItemKind> = items.iter().map(|item| item.kind).collect();
+        assert_eq!(found, kinds.map(|(_, kind)| kind));
+    }
+
+    #[test]
+    fn a_version_4_log_goes_on_without_its_queue() {
+        let store = old_log(
+            4,
+            "UPDATE run SET run_state = 'stopped', consecutive_failures = 1 WHERE id = 1;
+             INSERT INTO queue (position, milestone) VALUES (0, 'v0.1');
+             INSERT INTO running (issue, milestone) VALUES (4, 'v0.1');
+             INSERT INTO steps (issue, step, attempt, started_at, ended_at)
+                 VALUES (3, 'ci', 1, 10, 20);
+             INSERT INTO needs_you (issue, title, url, reason, kind, milestone)
+                 VALUES (3, 'Three', 'u', 'why', 'failed', 'v0.1'),
+                        (5, 'Five', 'u', 'x commented', 'comment', 'v0.1');",
         );
+        let kept = store.load().unwrap();
+        assert_eq!(
+            kept.run_state,
+            RunState::Paused,
+            "there is no Stop any more"
+        );
+        assert_eq!(kept.failures, 1);
+        assert_eq!(kept.entries, [], "a milestone needs its branch first");
+        assert_eq!(kept.items.len(), 1, "a comment no longer waits by itself");
+        assert_eq!((kept.items[0].issue, kept.items[0].since), (3, 20));
+        assert_eq!(store.running().unwrap(), [(4, milestone("v0.1"))]);
     }
 
     #[test]
@@ -960,6 +1074,31 @@ mod tests {
         assert_eq!(steps[&8].step, Step::Implement);
     }
 
+    #[test]
+    fn the_worktrees_of_a_project_that_moved_are_where_it_is_now() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (issue, branch) in [(1, Some("feat/x")), (2, Some("feat/y")), (3, None)] {
+            let old = |branch: &str| PathBuf::from("C:/old.worktrees").join(branch);
+            store
+                .start_step(&NewStep {
+                    issue,
+                    step: Step::Implement,
+                    attempt: 1,
+                    session_id: None,
+                    worktree: branch.map(old),
+                    branch: branch.map(str::to_owned),
+                    started_at: 1,
+                })
+                .unwrap();
+        }
+        let new = |branch: &str| PathBuf::from("C:/new.worktrees").join(branch);
+        store.set_worktrees(new).unwrap();
+        let steps = store.last_steps().unwrap();
+        assert_eq!(steps[&1].worktree, Some(new("feat/x")));
+        assert_eq!(steps[&2].worktree, Some(new("feat/y")));
+        assert_eq!(steps[&3].worktree, None);
+    }
+
     fn table_names(store: &Store) -> Vec<String> {
         let mut statement = store
             .conn
@@ -973,24 +1112,46 @@ mod tests {
     }
 
     #[test]
+    fn a_word_of_version_5_covers_nothing_that_is_open() {
+        let sql = "INSERT INTO approvals (pr, head) VALUES (9, 'abc');";
+        let word = Approval {
+            head: "abc".to_owned(),
+            said: Said::default(),
+        };
+        let approved = old_log(5, sql).load().unwrap().approved;
+        assert_eq!(approved, BTreeMap::from([(9, word)]));
+    }
+
+    #[test]
     fn migrates_an_empty_database_to_the_current_schema() {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(
-            table_names(&store),
-            ["messages", "needs_you", "queue", "run", "running", "steps"]
-        );
-        assert_eq!(store.load_run().unwrap(), RunRecord::default());
-        assert_eq!(store.load_state().unwrap(), DashboardState::default());
+        let tables = [
+            "approvals",
+            "entries",
+            "messages",
+            "milestones",
+            "needs_you",
+            "rounds",
+            "run",
+            "running",
+            "steps",
+        ];
+        assert_eq!(table_names(&store), tables);
+        assert_eq!(store.load().unwrap(), Kept::default());
     }
 
     #[test]
     fn migrating_twice_changes_nothing() {
         let mut store = Store::open_in_memory().unwrap();
-        store.add_needs_you(&needs_you(1, "why")).unwrap();
+        let kept = Kept {
+            items: vec![item(1, "why")],
+            ..Kept::default()
+        };
+        store.save(&kept, None, None).unwrap();
         migrate(&mut store.conn).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(store.open_needs_you().unwrap().len(), 1);
+        assert_eq!(store.load().unwrap(), kept);
     }
 
     #[test]
@@ -1001,36 +1162,200 @@ mod tests {
         assert!(migrate(&mut conn).is_err());
     }
 
-    #[test]
-    fn the_run_round_trips() {
-        let mut store = Store::open_in_memory().unwrap();
-        let run = RunRecord {
-            queue: vec!["v0.2".to_owned(), "v0.1".to_owned()],
-            run_state: RunState::Pausing,
-            parallel: 3,
-            consecutive_failures: 2,
+    /// Something in every field.
+    fn full() -> Kept {
+        let first = Round {
+            pr: Some(9),
+            finished_head: Some("f".to_owned()),
+            merged_at: Some(30),
+            tidied: true,
+            ..Round::new("M1", "milestone/m1", 10)
         };
-        store.save_run(&run).unwrap();
-        assert_eq!(store.load_run().unwrap(), run);
+        let second = Round {
+            pr: Some(12),
+            changes_asked: true,
+            updated: true,
+            ..Round::new("M1", "milestone/m1-2", 40)
+        };
+        let thrown_away = Round {
+            discarded_at: Some(50),
+            ..Round::new("M2", "milestone/m2", 45)
+        };
+        Kept {
+            run_state: RunState::Pausing,
+            failures: 1,
+            entries: vec![
+                Switch {
+                    entry: milestone("M2"),
+                    on: false,
+                },
+                Switch {
+                    entry: Entry::Issue(7),
+                    on: true,
+                },
+                Switch {
+                    entry: milestone("M1"),
+                    on: true,
+                },
+            ],
+            rounds: vec![first, second, thrown_away],
+            items: vec![
+                item(3, "Its checks are red"),
+                Item {
+                    kind: ItemKind::Question,
+                    question: Some("Which one?\n- a".to_owned()),
+                    ..item(4, "Its session has a question")
+                },
+            ],
+            approved: BTreeMap::from([(
+                12,
+                Approval {
+                    head: "abc".to_owned(),
+                    said: Said {
+                        others: 2,
+                        threads: 1,
+                    },
+                },
+            )]),
+            no_checks: NoChecks {
+                round: true,
+                default: false,
+            },
+            milestones: [(3, "M1"), (4, "M2")]
+                .map(|(number, title)| (number, title.to_owned()))
+                .into(),
+        }
     }
 
     #[test]
-    fn every_run_state_round_trips() {
+    fn everything_the_driver_keeps_round_trips() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut kept = full();
+        store.save(&kept, None, None).unwrap();
+        assert_eq!(store.load().unwrap(), kept);
+        store.save(&kept, None, None).unwrap();
+        assert_eq!(store.load().unwrap(), kept, "nothing doubles");
+
+        kept.entries.remove(0);
+        kept.items.remove(0);
+        kept.items.push(item(5, "later"));
+        kept.approved.clear();
+        kept.no_checks = NoChecks {
+            round: false,
+            default: true,
+        };
+        kept.rounds[1].pr = None;
+        kept.rounds[1].changes_asked = false;
+        store.save(&kept, None, None).unwrap();
+        assert_eq!(store.load().unwrap(), kept);
+    }
+
+    #[test]
+    fn every_run_state_and_kind_of_item_round_trips() {
         let mut store = Store::open_in_memory().unwrap();
         for run_state in [
             RunState::Idle,
             RunState::Running,
             RunState::Pausing,
             RunState::Paused,
-            RunState::Stopped,
         ] {
-            let run = RunRecord {
+            let kept = Kept {
                 run_state,
-                ..RunRecord::default()
+                ..Kept::default()
             };
-            store.save_run(&run).unwrap();
-            assert_eq!(store.load_run().unwrap(), run);
+            store.save(&kept, None, None).unwrap();
+            assert_eq!(store.load().unwrap(), kept);
         }
+        for kind in [
+            ItemKind::Question,
+            ItemKind::Failed,
+            ItemKind::Look,
+            ItemKind::Stopped,
+            ItemKind::Paused,
+            ItemKind::WorktreeKept,
+            ItemKind::WorktreeSeen,
+            ItemKind::Astray,
+        ] {
+            let kept = Kept {
+                items: vec![Item {
+                    kind,
+                    ..item(1, "why")
+                }],
+                ..Kept::default()
+            };
+            store.save(&kept, None, None).unwrap();
+            assert_eq!(store.load().unwrap(), kept);
+        }
+    }
+
+    #[test]
+    fn a_milestones_new_title_reaches_its_round_and_what_runs_for_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut kept = full();
+        let on = [milestone("M1"), milestone("M2"), Entry::Issue(9)];
+        for (issue, entry) in (1..).zip(&on) {
+            store.save(&kept, Some((issue, entry)), None).unwrap();
+        }
+        // The owner swaps two titles.
+        kept.milestones = [(3, "M2"), (4, "M1")]
+            .map(|(number, title)| (number, title.to_owned()))
+            .into();
+        for round in &mut kept.rounds {
+            let other = if round.milestone == "M1" { "M2" } else { "M1" };
+            round.milestone = other.to_owned();
+        }
+        store.save(&kept, None, None).unwrap();
+        assert_eq!(store.load().unwrap(), kept);
+        let now = [milestone("M2"), milestone("M1"), Entry::Issue(9)];
+        let now: Vec<_> = (1..).zip(now).collect();
+        assert_eq!(store.running().unwrap(), now);
+    }
+
+    #[test]
+    fn a_start_and_an_end_are_written_with_the_state() {
+        let mut store = Store::open_in_memory().unwrap();
+        let kept = Kept::default();
+        let one = milestone("M1");
+        store
+            .save(&kept, Some((9, &Entry::Issue(9))), None)
+            .unwrap();
+        store.save(&kept, Some((4, &one)), None).unwrap();
+        store.save(&kept, Some((4, &one)), None).unwrap();
+        let both = [(4, one), (9, Entry::Issue(9))];
+        assert_eq!(store.running().unwrap(), both);
+        store.save(&kept, None, Some(4)).unwrap();
+        store.save(&kept, None, Some(4)).unwrap();
+        assert_eq!(store.running().unwrap(), both[1..]);
+        store.set_ended(9).unwrap();
+        assert_eq!(store.running().unwrap(), []);
+    }
+
+    #[test]
+    fn a_closed_project_can_be_paused_unless_nothing_is_on() {
+        for (before, after) in [
+            (RunState::Running, RunState::Paused),
+            (RunState::Pausing, RunState::Paused),
+            (RunState::Paused, RunState::Paused),
+            (RunState::Idle, RunState::Idle),
+        ] {
+            let mut store = Store::open_in_memory().unwrap();
+            let kept = Kept {
+                run_state: before,
+                ..Kept::default()
+            };
+            store.save(&kept, None, None).unwrap();
+            store.pause().unwrap();
+            assert_eq!(store.load().unwrap().run_state, after);
+        }
+    }
+
+    #[test]
+    fn a_restart_finds_what_was_saved() {
+        let name = "store-restart";
+        let mut before = Store::open_shared_memory(name).unwrap();
+        before.save(&full(), None, None).unwrap();
+        let after = Store::open_shared_memory(name).unwrap();
+        assert_eq!(after.load().unwrap(), full());
     }
 
     #[test]
@@ -1062,18 +1387,9 @@ mod tests {
             })
             .unwrap();
 
-        let newest: Vec<(u64, i64)> = store
-            .recent_steps(None, 2)
-            .unwrap()
-            .iter()
-            .map(|step| (step.issue, step.id))
-            .collect();
-        assert_eq!(newest, [(8, second + 1), (7, second)]);
-        let of_seven = store.recent_steps(Some(7), 10).unwrap();
-        assert_eq!(
-            of_seven.iter().map(|step| step.id).collect::<Vec<_>>(),
-            [second, first]
-        );
+        let all = store.all_steps().unwrap();
+        let ids = |issue| -> Vec<i64> { all[&issue].iter().map(|step| step.id).collect() };
+        assert_eq!((ids(7), ids(8)), (vec![first, second], vec![second + 1]));
 
         let steps = store.steps_for_issue(7).unwrap();
         assert_eq!(
@@ -1110,25 +1426,6 @@ mod tests {
     }
 
     #[test]
-    fn the_unfinished_step_is_the_newest_open_one() {
-        let mut store = Store::open_in_memory().unwrap();
-        assert_eq!(store.unfinished_step().unwrap(), None);
-        let step = NewStep {
-            issue: 3,
-            step: Step::Ci,
-            attempt: 2,
-            session_id: Some("s".to_owned()),
-            worktree: None,
-            branch: None,
-            started_at: 10,
-        };
-        let id = store.start_step(&step).unwrap();
-        assert_eq!(store.unfinished_step().unwrap().unwrap().id, id);
-        store.end_step(id, 20, Outcome::Failed).unwrap();
-        assert_eq!(store.unfinished_step().unwrap(), None);
-    }
-
-    #[test]
     fn every_outcome_round_trips() {
         let mut store = Store::open_in_memory().unwrap();
         for outcome in [
@@ -1155,90 +1452,9 @@ mod tests {
     }
 
     #[test]
-    fn the_failure_count_is_saved() {
-        let mut store = Store::open_in_memory().unwrap();
-        store.save_failures(2).unwrap();
-        assert_eq!(store.load_run().unwrap().consecutive_failures, 2);
-    }
-
-    #[test]
     fn ending_an_unknown_step_is_an_error() {
         let mut store = Store::open_in_memory().unwrap();
         assert!(store.end_step(42, 1, Outcome::Stopped).is_err());
-    }
-
-    #[test]
-    fn needs_you_items_round_trip_until_resolved() {
-        let mut store = Store::open_in_memory().unwrap();
-        let first = store
-            .add_needs_you(&needs_you(1, "stopped by the owner"))
-            .unwrap();
-        let second = store.add_needs_you(&needs_you(2, "CI still red")).unwrap();
-        assert_eq!(
-            store.open_needs_you().unwrap(),
-            [
-                (first, needs_you(1, "stopped by the owner")),
-                (second, needs_you(2, "CI still red")),
-            ]
-        );
-        store.resolve_needs_you(first).unwrap();
-        assert_eq!(
-            store.open_needs_you().unwrap(),
-            [(second, needs_you(2, "CI still red"))]
-        );
-    }
-
-    #[test]
-    fn saving_the_state_adds_new_items_and_resolves_missing_ones() {
-        let mut store = Store::open_in_memory().unwrap();
-        let mut state = DashboardState {
-            milestones: queued(&["v0.2", "v0.1"]),
-            parallel: 2,
-            run_state: RunState::Stopped,
-            needs_you: vec![needs_you(1, "a"), needs_you(2, "b")],
-            ..DashboardState::default()
-        };
-        store.save_state(&state).unwrap();
-        store.save_state(&state).unwrap();
-        assert_eq!(store.open_needs_you().unwrap().len(), 2, "no duplicates");
-
-        state.needs_you.remove(0);
-        state.needs_you.push(needs_you(3, "c"));
-        store.save_state(&state).unwrap();
-        assert_eq!(store.load_state().unwrap(), state);
-    }
-
-    #[test]
-    fn an_items_pr_link_and_note_do_not_duplicate_it() {
-        let mut store = Store::open_in_memory().unwrap();
-        let mut item = needs_you(4, "stopped by the owner");
-        item.issue.note = Some("blocked by #3".to_owned());
-        let state = DashboardState {
-            needs_you: vec![item],
-            ..DashboardState::default()
-        };
-        store.save_state(&state).unwrap();
-        store.save_state(&state).unwrap();
-        assert_eq!(
-            store.open_needs_you().unwrap().len(),
-            1,
-            "the note is not kept, so it must not count as a new item"
-        );
-    }
-
-    #[test]
-    fn an_item_keeps_its_question_and_milestone() {
-        let mut store = Store::open_in_memory().unwrap();
-        let mut item = needs_you(4, "stopped with a question");
-        item.question = Some("Which one?\n- a".to_owned());
-        item.issue.milestone = Some("v0.1".to_owned());
-        let state = DashboardState {
-            needs_you: vec![item],
-            ..DashboardState::default()
-        };
-        store.save_state(&state).unwrap();
-        store.save_state(&state).unwrap();
-        assert_eq!(store.load_state().unwrap(), state);
     }
 
     fn step_of(issue: u64) -> NewStep {
@@ -1324,87 +1540,16 @@ mod tests {
     }
 
     #[test]
-    fn the_running_issues_round_trip() {
-        let mut store = Store::open_in_memory().unwrap();
-        store.set_running(9, "M2").unwrap();
-        store.set_running(4, "M1").unwrap();
-        store.set_running(4, "M1").unwrap();
-        let both = [(4, "M1".to_owned()), (9, "M2".to_owned())];
-        assert_eq!(store.running().unwrap(), both);
-        store.set_ended(4).unwrap();
-        store.set_ended(4).unwrap();
-        assert_eq!(store.running().unwrap(), both[1..]);
-    }
-
-    #[test]
-    fn a_version_2_log_keeps_its_milestone_and_the_issue_it_ran() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        for migration in &MIGRATIONS[..2] {
-            conn.execute_batch(migration).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 2).unwrap();
-        conn.execute_batch(
-            "UPDATE run SET milestone = 'v0.1', run_state = 'running' WHERE id = 1;
-             INSERT INTO steps (issue, step, attempt, started_at) VALUES (3, 'ci', 1, 1);
-             INSERT INTO steps (issue, step, attempt, started_at) VALUES (4, 'implement', 1, 2);",
-        )
-        .unwrap();
-        migrate(&mut conn).unwrap();
-        let store = Store { conn };
-        let run = store.load_run().unwrap();
-        assert_eq!((run.queue, run.parallel), (vec!["v0.1".to_owned()], 1));
-        assert_eq!(run.run_state, RunState::Running);
-        assert_eq!(store.running().unwrap(), [(4, "v0.1".to_owned())]);
-    }
-
-    #[test]
-    fn saving_the_state_keeps_the_failure_count() {
-        let mut store = Store::open_in_memory().unwrap();
-        store
-            .save_run(&RunRecord {
-                consecutive_failures: 1,
-                ..RunRecord::default()
-            })
-            .unwrap();
-        store.save_state(&DashboardState::default()).unwrap();
-        assert_eq!(store.load_run().unwrap().consecutive_failures, 1);
-    }
-
-    #[test]
-    fn a_restart_restores_the_run_state_and_the_needs_you_items() {
-        let name = "store-restart";
-        let mut before = Store::open_shared_memory(name).unwrap();
-        let state = DashboardState {
-            milestones: queued(&["v0.1"]),
-            run_state: RunState::Paused,
-            needs_you: vec![needs_you(5, "stopped by the owner")],
-            ..DashboardState::default()
-        };
-        before.save_state(&state).unwrap();
-
-        let after = Store::open_shared_memory(name).unwrap();
-        assert_eq!(after.load_state().unwrap(), state);
-    }
-
-    #[test]
     fn the_data_dir_gets_the_database_and_the_transcripts_folder() {
-        let dir =
-            std::env::temp_dir().join(format!("afterhours test data dir {}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a project");
         {
             let mut store = Store::open_data_dir(&dir).unwrap();
-            store
-                .save_run(&RunRecord {
-                    queue: vec!["M".to_owned()],
-                    ..RunRecord::default()
-                })
-                .unwrap();
+            store.save(&full(), None, None).unwrap();
         }
         assert!(dir.join(DB_FILE).is_file());
         assert!(dir.join(TRANSCRIPTS_DIR).is_dir());
         let reopened = Store::open_data_dir(&dir).unwrap();
-        assert_eq!(reopened.load_run().unwrap().queue, ["M"]);
-        drop(reopened);
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reopened.load().unwrap(), full());
     }
 }

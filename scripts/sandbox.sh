@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
-# The trial sandbox: a private throwaway repository whose milestone reaches the design's three
-# endings. Creating it writes to GitHub; running its milestone spends tokens.
+# The trial sandbox: a private throwaway repository with a milestone that reaches every ending.
+# Creating it writes to GitHub; running its milestones spends tokens.
 #
 #   scripts/sandbox.sh create [owner/name] [checkout]
-#       Creates the private repository (default <gh login>/afterhours-sandbox), pushes a tiny
-#       Python project with CI, creates the pipeline's labels, milestone "trial-1" with four
-#       issues and "trial-2" with two, and writes a config of its own to <checkout>.trial/config.toml, with its
-#       data directory next to it and port 7401, so the sandbox daemon can run next to the usual
-#       one. It is not in %LOCALAPPDATA%, because what a program from the Microsoft Store or the
-#       Claude app writes there, only that program sees.
+#       Creates the private repository (default <gh login>/afterhours-sandbox) and pushes a tiny
+#       Python project with CI, milestone "trial-1" with four issues and "trial-2" with two.
 #   scripts/sandbox.sh issues [owner/name]
 #       Creates the four issues again in an existing sandbox's milestone, for another trial.
 #       Close the earlier trial's PRs and issues, delete their branches and worktrees (the new
@@ -21,28 +17,27 @@
 #       without what the earlier trial merged. The README stays.
 #   scripts/sandbox.sh break-main [checkout]   (checkout default: C:/Workspace/repos/afterhours-sandbox)
 #       Pushes a commit to the sandbox's main that makes `tokens` return (word, offset) pairs.
-#       Run it while issue 1's PR is in review: the PR still merges cleanly, its CI turns red
-#       and the driver's fix-ci path runs.
+#       Run it once issue 1 is in the milestone: main still merges cleanly into the milestone's
+#       branch, but `top_words` goes wrong there. A later session has to find and fix it.
 #   scripts/sandbox.sh push-main [checkout]
-#       Pushes a harmless README commit to the sandbox's main. Run it while issue 1's PR is in
-#       review: the driver must update the branch and wait for CI again before it merges, although
-#       GitHub itself would allow the merge.
+#       Pushes a harmless README commit to the sandbox's main. afterhours must bring it into the
+#       milestone's branch before the next issue starts, or at the latest before the PR is ready.
 #
 # The first milestone's issues and the ending each one should reach:
-#   1  Add `top_words`        auto-merge         merged by the driver
-#   2  Publish version 0.2.0  hazardous run      stopped with a question (needs-design)
-#   3  Add a `--top` option   blocked by 1       waiting for the owner's merge
-#   4  Count the lines        after the others   waiting for the owner's merge; with
-#                                                `max_waiting_prs = 1` in the config it starts only
-#                                                once issue 3's PR is merged or closed
-# The second milestone, to queue behind the first or to run beside it:
-#   5  Add `longest_word`     auto-merge         merged by the driver
-#   6  Add `unique_words`     auto-merge         merged too; both add code at the same place, so
-#                                                run at once the later one conflicts, and a session
-#                                                resolves that before the merge
+#   1  Add `top_words`        lands in the milestone's branch by itself
+#   2  Publish version 0.2.0  hazardous: stops with a question
+#   3  Add a `--top` option   blocked by 1: starts once 1 has landed, then lands
+#   4  Count the lines        lands
+# Then one PR "trial-1" with 1, 3 and 4 is ready for the owner, and says that 2 is not in it.
+# Answer 2 and it lands too, in the same PR. The issues close when the owner merges.
+# The second milestone, to run beside the first:
+#   5  Add `longest_word`     lands
+#   6  Add `unique_words`     lands; both add code at the same place, so run at once the later one
+#                             conflicts, and a session resolves that
 #
-# Then: afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml serve
-#       afterhours --config C:/Workspace/repos/afterhours-sandbox.trial/config.toml start trial-1
+# Run it apart from your own projects, with a data folder of its own:
+#       AFTERHOURS_HOME=C:/Workspace/repos/afterhours-sandbox.trial \
+#         afterhours C:/Workspace/repos/afterhours-sandbox
 set -euo pipefail
 
 MILESTONE="trial-1"
@@ -50,7 +45,6 @@ MILESTONE_2="${MILESTONE_2:-trial-2}"
 
 default_repo() { echo "$(gh api user --jq .login)/afterhours-sandbox"; }
 default_checkout() { echo "C:/Workspace/repos/afterhours-sandbox"; }
-config_dir() { echo "${1:-$(default_checkout)}.trial"; }
 
 write_project() {
   mkdir -p textkit tests scripts .github/workflows .claude
@@ -325,16 +319,8 @@ create() {
     git push -qu origin main
   )
 
-  local dir; dir="$(config_dir "$checkout")"
-  mkdir -p "$dir"
-  (cd "$checkout" && afterhours --config "$dir/config.toml" init --force)
-  # Its own run log, transcripts and port, apart from the usual daemon's.
-  local data; data="$(cygpath -m "$dir" 2>/dev/null || echo "$dir")"
-  printf 'data_dir = "%s"\n\n%s\n\n[server]\nport = 7401\n' "$data" "$(cat "$dir/config.toml")" \
-    > "$dir/config.toml"
-
   gh api "repos/$repo/milestones" -f title="$MILESTONE" \
-    -f description="afterhours trial: one merge, one question, one PR waiting for the owner" >/dev/null
+    -f description="afterhours trial: three issues land, one asks a question" >/dev/null
   create_issues "$repo"
   create_second_issues "$repo"
 }
@@ -347,9 +333,9 @@ create_second_issues() {
       -f description="afterhours trial: two issues that run at once and conflict" >/dev/null
   body="$(mktemp)"
   issue_longest_word > "$body"
-  five=$(gh issue create -R "$repo" -m "$MILESTONE_2" -l auto-merge -t "Add \`longest_word\`" -F "$body")
+  five=$(gh issue create -R "$repo" -m "$MILESTONE_2" -t "Add \`longest_word\`" -F "$body")
   issue_unique_words > "$body"
-  six=$(gh issue create -R "$repo" -m "$MILESTONE_2" -l auto-merge -t "Add \`unique_words\`" -F "$body")
+  six=$(gh issue create -R "$repo" -m "$MILESTONE_2" -t "Add \`unique_words\`" -F "$body")
   rm -f "$body"
   echo "Created $five and $six in milestone $MILESTONE_2."
 }
@@ -360,7 +346,7 @@ create_issues() {
   # gh.exe cannot read bash's <(...) on Windows, so each body goes through a file.
   body="$(mktemp)"
   issue_top_words > "$body"
-  one=$(gh issue create -R "$repo" -m "$MILESTONE" -l auto-merge -t "Add \`top_words\`" -F "$body")
+  one=$(gh issue create -R "$repo" -m "$MILESTONE" -t "Add \`top_words\`" -F "$body")
   issue_publish > "$body"
   two=$(gh issue create -R "$repo" -m "$MILESTONE" -t "Publish version 0.2.0" -F "$body")
   issue_cli_top > "$body"
@@ -375,7 +361,6 @@ create_issues() {
 
   echo
   echo "Created $one, $two, $three (blocked by ${one##*/}) and $four in milestone $MILESTONE."
-  echo "Config: $(config_dir)/config.toml"
 }
 
 # Changes only `tokens` and its test, away from the ends of both files where issue 1 adds its

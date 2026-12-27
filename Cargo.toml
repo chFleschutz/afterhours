@@ -2,25 +2,31 @@
 name = "afterhours"
 version = "0.1.0"
 edition = "2024"
-description = "Runs autonomous agent loops over a GitHub milestone and serves a dashboard"
+description = "Takes the issues of GitHub milestones to one reviewed pull request per milestone"
 publish = false
 
 [[bin]]
 name = "afterhours"
 path = "src/main.rs"
 
+[features]
+# For release builds: the page comes from the build, never from a dev server.
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 anyhow = "1.0.105"
-axum = "0.8.9"
-clap = { version = "4.6.10", features = ["derive"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "json", "native-tls"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-rust-embed = { version = "8.14.0", features = ["mime-guess"] }
+rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "process", "time", "sync", "net", "fs", "io-util"] }
+tauri = { version = "2.13.1", features = ["tray-icon", "image-ico"] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-window-state = "2.5.1"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
-toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ts-rs = "12.0.1"
@@ -28,7 +34,9 @@ ts-rs = "12.0.1"
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
-tower = { version = "0.5.3", features = ["util"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+tauri-build = "2.8.1"

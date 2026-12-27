@@ -1,42 +1,64 @@
-import type { Ask } from './issues';
+import { keyOf, type Place } from './place';
 
 const KEY = 'afterhours.drafts';
+/** More than anyone leaves unsent; the oldest go first. */
+const MOST = 200;
 
 /**
- * What a text answers: an old answer must not come back in the box for the next question, or
- * for something else about the same issue.
+ * What a text answers. The question is part of it: an old answer must not come back in the box
+ * for the next question of the same issue.
  */
-export function draftKey(issue: number, ask: Ask | 'talk', question: string | null): string {
+export function draftKey(place: Place, question: string | null): string {
   let hash = 0;
   for (const char of question ?? '') hash = (Math.imul(hash, 31) + (char.codePointAt(0) ?? 0)) | 0;
-  return `${issue}:${ask}:${hash}`;
+  return `${keyOf(place)}:${hash}`;
 }
 
-/** What the owner has typed to a session and not sent, by `draftKey`. It survives a reload. */
-class Drafts {
-  #texts = $state<Record<string, string>>(stored());
+/** The key of what the owner typed into a project's settings and did not save. */
+export function settingsKey(project: string): string {
+  return `settings:${project}`;
+}
+
+/** Those settings; both fields are one text, or a field they emptied would be filled again. */
+export function typed(draft: string): { prepare: string; implement: string } | null {
+  try {
+    const { prepare, implement } = JSON.parse(draft);
+    return typeof prepare === 'string' && typeof implement === 'string' ? { prepare, implement } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What the owner has typed and not sent, by {@link draftKey} or {@link settingsKey}. It survives a reload and a restart. */
+export class Drafts {
+  #texts = $state<Record<string, string>>({});
+  #store: Storage | null;
+
+  constructor(store: Storage | null) {
+    this.#store = store;
+    try {
+      const stored: unknown = JSON.parse(store?.getItem(KEY) ?? '{}');
+      if (typeof stored === 'object' && stored !== null) {
+        this.#texts = Object.fromEntries(Object.entries(stored).filter(([, text]) => typeof text === 'string'));
+      }
+    } catch {
+      // Nothing that can be read: begin with no drafts.
+    }
+  }
 
   get(key: string): string {
     return this.#texts[key] ?? '';
   }
 
   set(key: string, text: string) {
-    if (text === '') delete this.#texts[key];
-    else this.#texts[key] = text;
+    // Deleted first: what was written last stands last.
+    delete this.#texts[key];
+    if (text !== '') this.#texts[key] = text;
+    const all = Object.entries(this.#texts);
     try {
-      sessionStorage.setItem(KEY, JSON.stringify(this.#texts));
+      this.#store?.setItem(KEY, JSON.stringify(Object.fromEntries(all.slice(-MOST))));
     } catch {
       // Without storage a draft lives as long as the page.
     }
   }
 }
-
-function stored(): Record<string, string> {
-  try {
-    return JSON.parse(sessionStorage.getItem(KEY) ?? '{}') as Record<string, string>;
-  } catch {
-    return {};
-  }
-}
-
-export const drafts = new Drafts();

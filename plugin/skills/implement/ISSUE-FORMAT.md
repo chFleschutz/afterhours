@@ -29,8 +29,8 @@ Branch `<kind>/<slug>` · size <S|M|L>
 **Verification:** <the checks beyond the project's default ones, or "defaults">
 ```
 
-- **Branch** names the branch the work goes on. The afterhours driver creates the worktree and
-  names the branch from this line (else `issue/<n>-<slug>`); the skills never rename it. `<kind>`
+- **Branch** names the branch the work goes on. afterhours creates the worktree and names
+  the branch from this line (else `issue/<n>-<slug>`); the skills never rename it. `<kind>`
   follows the project's own branch kinds (`feat`, `fix`, `refactor`, `docs`, …).
 - **Problem** for a bug: what happens, what should happen instead, and the smallest reproduction.
   For a feature: the gap it fills, as a fact about today's code. A set of call sites is named by
@@ -63,14 +63,13 @@ The full body is written before work on it starts.
 
 | Label | Means |
 |---|---|
-| `needs-design` | An open decision only the owner can make. The driver skips the issue until the owner answers, in **Decisions** or a comment, and removes the label. Every unattended stop adds it. |
+| `needs-design` | An open decision only the owner can make. afterhours skips the issue until the owner answers, in the app or on GitHub, which removes the label. Every unattended stop adds it. |
 | `idea` | An unplanned nice-to-have; never picked. |
-| `auto-merge` | The owner approves merging the PR without them once CI is green and no review thread is open. Only the driver's own code merges, never an agent. |
+| `area/<name>` | Optional: the part of the project the issue changes. afterhours never works on two issues with the same area at once, since they would change the same files. |
 
-Projects may add their own (kind, size, area) and name labels that never auto-merge in the
-afterhours config.
+Projects may add their own (kind, size).
 
 ## Relations
 
-Blockers are GitHub's native "Blocked by" relations, not text in the body. The driver picks an issue
-only when no open issue blocks it, or stacks it on a blocker's open PR.
+Blockers are GitHub's native "Blocked by" relations, not text in the body. afterhours picks an issue
+only when each blocker is closed or its work is in the same milestone's branch.
