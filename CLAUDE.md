@@ -35,6 +35,8 @@ The behaviour is specified in the design doc: https://claude.ai/artifact/M4x4c6q
 - **Merge:** a PR goes into the default branch. Only the owner's click does that.
 - **Own work:** the driver's work on the round's PR (last tests, conflicts, changes the owner asked
   for). It goes by the PR's number wherever an issue goes by its own.
+- **Gate:** the command a project may set that has to pass on a round's PR before it is ready.
+  (`land_gate` and `owner_gate` are other things: the rules for a landing and a merge.)
 - **Turn:** something that waits for the owner.
 
 ## Layout
@@ -69,7 +71,7 @@ The driver of one project:
 | `src/machine.rs` | What all projects share: places for sessions, the usage limit, the Claude sign-in |
 | `src/github.rs`, `src/github/` | One read per repository and the driver's writes behind the `Github` trait; which PR belongs to which issue; what a PR's checks and remarks say; the fake |
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait: transcripts, Job Objects, resume, the rules they may not break; recorded streams in `tests/fixtures/stream-json/` |
-| `src/worktree.rs` | Branch names, `<checkout>.worktrees/`, the owner's prepare command, what a session left on its branch and the push of it, removal after the merge, behind the `Workspace` trait |
+| `src/worktree.rs` | Branch names, `<checkout>.worktrees/`, the owner's prepare and gate commands, what a session left on its branch and the push of it, removal after the merge, behind the `Workspace` trait |
 | `src/store.rs` | The run log in SQLite, one per repository. Migrations are never edited, only added |
 | `src/transcript.rs` | A session's stream-json file as entries for the page |
 | `src/model.rs` | Types shared with the page, exported to TypeScript by ts-rs |

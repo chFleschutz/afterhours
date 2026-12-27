@@ -76,8 +76,10 @@ same session in a terminal.
   repository. A session you open in a terminal has them, and MCP servers a project sets up stay.
 - **In your checkout** it changes one setting: it switches on Git's `core.longpaths` when that is not
   set, so that files with long paths fit into the worktrees too.
-- **Per project** you can set a command that prepares each new worktree and an implement prompt of
-  your own. Most projects need neither: Claude reads the project's `CLAUDE.md` or `AGENTS.md`.
+- **Per project** you can set a command that prepares each new worktree, an implement prompt of your
+  own, and a command that tests a milestone. That one runs on the milestone's branch before its pull
+  request becomes ready, only its exit code 0 lets it, and the pull request says how it went. Most
+  projects need none of them: Claude reads the project's `CLAUDE.md` or `AGENTS.md`.
 - Its data is in `%USERPROFILE%\.afterhours`.
 
 ## Install

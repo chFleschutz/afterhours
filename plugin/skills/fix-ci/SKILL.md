@@ -1,6 +1,6 @@
 ---
 name: fix-ci
-description: Read the failing checks of a PR's head commit, or its conflicts with the base branch, fix them in a new commit and push. Use with a PR number in the PR's worktree.
+description: Read the failing checks of a PR's head commit, its conflicts with the base branch or what the project's gate command found, fix them in a new commit and push. Use with a PR number in the PR's worktree.
 argument-hint: <pr-number>
 disable-model-invocation: true
 allowed-tools: Bash(gh pr view *), Bash(gh pr checks *), Bash(gh pr comment *), Bash(gh run view *), Bash(gh issue view *), Bash(git status*), Bash(git diff*), Bash(git log*), Bash(git show*), Bash(git fetch*), Bash(git add *), Bash(git commit *), Bash(git push*), Bash(git merge *), Bash(git branch --show-current), Bash(git rev-parse *), Read, Edit, Write, Grep, Glob, Agent
@@ -8,7 +8,8 @@ allowed-tools: Bash(gh pr view *), Bash(gh pr checks *), Bash(gh pr comment *), 
 
 Fix the failing CI checks of the PR that `$ARGUMENTS` names first (a number or URL) with a new
 commit, and push it. If no PR is given, ask which one. When the prompt says that the PR conflicts
-with its base branch, do section 3 instead of 1 and 2.
+with its base branch, do section 3 instead of 1 and 2. When it says that the project's gate command
+failed, do section 4 instead.
 
 How to build, test and commit comes from the project: read its `CLAUDE.md` and `AGENTS.md` before
 the first edit and follow them.
@@ -80,7 +81,26 @@ the first edit and follow them.
 - When the two sides want things that cannot both be true, `git merge --abort`, comment on the PR
   with the contradiction, the options and your recommendation, and push nothing.
 
-## 4. Push and finish
+## 4. The gate command
 
-`git push origin HEAD`. Do not wait for the new CI run: afterhours does, and counts the attempts. Your last
-message names the checks that failed, the cause, and the commit pushed, or why nothing was.
+The project's own command, which afterhours runs in this worktree before a milestone's PR becomes
+ready. The prompt has it, how it ended, the end of its output and the file with all of it.
+
+- Bring the local branch to `headRefOid` and read the PR's comments as in section 1.
+- Read in the output what failed, and find the issue it belongs to: the PR closes many.
+- Run the command as it is, in the foreground with a `timeout` long enough for it, and see the
+  failure yourself. While you look for the cause, the one test that fails is enough.
+- Fix the cause and commit, with a message naming what the gate found. Then run the whole command
+  again: push only once it ends with exit code 0. The command itself, and what it expects (a
+  recorded result, a list of known failures), change only when an issue of the milestone asks for it.
+- A failure the milestone did not cause (it fails on the base branch too, a flaky test, something
+  missing on this PC) or one you cannot fix: comment on the PR with what fails, the evidence, what
+  you tried and your recommendation, and push nothing.
+- Say it in your own words: copy no line of the output into a comment or a commit message, and no
+  path of this PC. The repository may be public.
+
+## 5. Push and finish
+
+`git push origin HEAD`. Do not wait for the new CI run, nor for the next run of the gate: afterhours
+does both, and counts the attempts. Your last message names what failed, the cause, and the commit
+pushed, or why nothing was.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::github::{CiStatus, Issue, Known, PrState, PullRequest, Snapshot, link_prs};
 use crate::model::{ActError, ActErrorKind, Step};
 use crate::picker::{IDEA, LastSteps, NEEDS_DESIGN};
-use crate::store::StepRecord;
+use crate::store::{StepRecord, gate_passed};
 use crate::{transcript, worktree};
 
 /// Failures in a row that pause the project.
@@ -137,13 +137,14 @@ impl Round {
     }
 
     /// Whether its PR waits for the owner's merge: the own work is through with this head, or
-    /// CI passed on one the driver only brought up to date.
-    pub fn is_ready(&self, snapshot: &Snapshot) -> bool {
+    /// CI passed on one the driver only brought up to date. `past_gate`: so did the project's gate,
+    /// when it has one. See [`DriverState::is_ready`].
+    fn is_ready(&self, snapshot: &Snapshot, past_gate: bool) -> bool {
         let Some(pr) = self.pr_in(snapshot) else {
             return false;
         };
         let finished = self.finished_head.as_ref() == Some(&pr.head_commit);
-        let updated = self.updated && pr.ci == CiStatus::Success;
+        let updated = self.updated && pr.ci == CiStatus::Success && past_gate;
         self.is_open()
             && !self.changes_asked
             && !pr.draft
@@ -364,6 +365,12 @@ impl Running {
     pub fn waits_for_ci(&self) -> bool {
         self.step == Step::Ci && self.transcript.is_none()
     }
+
+    /// The project's gate command runs or is about to, not a session that fixes what it found.
+    pub fn runs_gate(&self) -> bool {
+        let log = self.transcript.as_deref().is_some_and(transcript::is_log);
+        self.step == Step::Gate && log
+    }
 }
 
 /// A session that answers the owner without going on, or that is open in a terminal.
@@ -411,9 +418,26 @@ pub struct DriverState {
     /// Why GitHub does not take what a milestone needs to go on, by its title.
     pub stuck: BTreeMap<String, String>,
     pub steps: Arc<Steps>,
+    /// The project has a gate command.
+    pub gated: bool,
 }
 
 impl DriverState {
+    /// Whether the PR of `round` waits for the owner's merge, as far as the last read says.
+    pub fn is_ready(&self, round: &Round) -> bool {
+        self.snapshot.as_ref().is_some_and(|read| {
+            let past = |pr: &PullRequest| self.is_past_gate(pr.number, &pr.head_commit);
+            round.is_ready(read, round.pr_in(read).is_some_and(past))
+        })
+    }
+
+    /// Whether nothing is left for the gate on commit `head` of the round's PR `pr`: it passed
+    /// there, or the project has none.
+    pub fn is_past_gate(&self, pr: u64, head: &str) -> bool {
+        let steps = self.steps.get(&pr).map_or(&[][..], Vec::as_slice);
+        !self.gated || gate_passed(steps, head) == Some(true)
+    }
+
     pub fn runs(&self, issue: u64) -> bool {
         self.running.iter().any(|running| running.issue == issue)
     }
@@ -669,8 +693,14 @@ pub fn apply(state: &mut DriverState, order: Order, now: u64) -> Result<(), ActE
             Ok(())
         }
         Order::Updated { branch } => {
+            let mut entry = None;
             if let Some(round) = state.kept.round_mut(&branch) {
                 round.updated = true;
+                entry = Some(Entry::Milestone(round.milestone.clone()));
+            }
+            // Its own work has to run the gate there, before the owner can merge it.
+            if let Some(entry) = entry.filter(|_| state.gated) {
+                go_on(&mut state.kept, entry);
             }
             Ok(())
         }
@@ -2091,7 +2121,7 @@ mod tests {
         state.kept.rounds[0].pr = Some(50);
         state.kept.rounds[0].finished_head = Some("r0".to_owned());
         sees(&mut state, read(Vec::new(), vec![round_pr(|_| {})]));
-        assert!(state.kept.rounds[0].is_ready(state.snapshot.as_ref().unwrap()));
+        assert!(state.is_ready(&state.kept.rounds[0]));
         sees(&mut state, read(Vec::new(), Vec::new()));
         let round = &state.kept.rounds[0];
         assert!(round.is_open());
@@ -2165,15 +2195,17 @@ mod tests {
 
     #[test]
     fn a_round_is_ready_only_with_the_head_that_passed() {
-        let ready = |round: &dyn Fn(&mut Round), pr: &dyn Fn(&mut PullRequest)| {
+        let is_ready = |round: &dyn Fn(&mut Round), pr: &dyn Fn(&mut PullRequest), past_gate| {
             let mut on = Round {
                 pr: Some(50),
                 finished_head: Some("r0".to_owned()),
                 ..Round::new("M1", ROUND, 10)
             };
             round(&mut on);
-            on.is_ready(&read(Vec::new(), vec![round_pr(|on| pr(on))]))
+            on.is_ready(&read(Vec::new(), vec![round_pr(|on| pr(on))]), past_gate)
         };
+        let ready =
+            |round: &dyn Fn(&mut Round), pr: &dyn Fn(&mut PullRequest)| is_ready(round, pr, true);
         assert!(ready(&|_| {}, &|_| {}));
         assert!(!ready(&|_| {}, &|pr| pr.head_commit = "r1".to_owned()));
         assert!(!ready(&|_| {}, &|pr| pr.draft = true));
@@ -2185,6 +2217,9 @@ mod tests {
         };
         assert!(ready(&updated, &|_| {}));
         assert!(!ready(&updated, &|pr| pr.ci = CiStatus::Pending));
+        // Nor before the gate passed there. On the head that is through it did.
+        assert!(!is_ready(&updated, &|_| {}, false));
+        assert!(is_ready(&|_| {}, &|_| {}, false));
     }
 
     #[test]
@@ -2212,7 +2247,7 @@ mod tests {
         assert!(round.accepted && round.updated);
         // Where GitHub has no drafts, the PR would look ready before its checks are through.
         let pending = round_pr(|pr| pr.ci = CiStatus::Pending);
-        assert!(!round.is_ready(&read(Vec::new(), vec![pending])));
+        assert!(!round.is_ready(&read(Vec::new(), vec![pending]), true));
         // It holds when more lands.
         let landed = Event::Landed {
             branch: ROUND.to_owned(),

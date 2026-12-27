@@ -779,8 +779,12 @@ impl Handle {
                 self.send(Order::Updated { branch }).await?;
             }
             self.shared.outdated();
+            let what = match state.gated && round.is_some() {
+                true => "the gate and its checks",
+                false => "its checks",
+            };
             return rejected(format!(
-                "It was behind {default} and is updated now. Merge it once its checks pass."
+                "It was behind {default} and is updated now. Merge it once {what} pass."
             ));
         }
         let mut known = match gate {
@@ -1085,6 +1089,9 @@ fn in_the_way(running: &Running, pr: &crate::github::PullRequest) -> bool {
 /// Why the owner's words cannot go to a running issue now.
 fn no_listener(running: &Running) -> String {
     let issue = running.issue;
+    if running.runs_gate() {
+        return format!("The gate of #{issue} runs: no session of it does now.");
+    }
     match running.waits_for_ci() {
         true => format!("#{issue} waits for its checks: no session of it runs now."),
         false => format!("The session of #{issue} takes no message now: try again in a moment."),

@@ -3,6 +3,7 @@
 use super::*;
 use crate::github::{MergeMethod, MergeState, NewPr, closing_numbers};
 use crate::state::STOPPED_WITH_QUESTION;
+use crate::worktree::{Gate, GateEnd};
 
 /// The round's PR when the driver opened it after #1 landed, with the number the fake gives it.
 /// An issue that gets its own PR later must not be #2, whose PR has the same one.
@@ -485,6 +486,9 @@ async fn the_milestones_pr_opens_as_a_draft_and_is_ready_after_its_own_work() {
     assert_eq!(world.round().finished_head, Some(world.branch_head()));
     let pr = world.github.pr(PR);
     assert_eq!((pr.draft, pr.state), (false, PrState::Open));
+    // Without a gate command nothing of it shows.
+    assert_eq!(world.workspace.gates(), []);
+    assert!(!pr.body.contains("**Gate**"), "{}", pr.body);
     // It waits for the owner, and nothing more happens.
     world.nothing_more().await;
     assert_eq!(world.count(PR, "finish"), 1);
@@ -604,9 +608,8 @@ async fn a_renamed_milestone_keeps_its_branch_and_its_pr() {
     world.act(run).await;
     world
         .until("the round to be ready", |state| {
-            let read = state.snapshot.as_ref();
-            let round = state.kept.round("M1 better").zip(read);
-            round.is_some_and(|(round, read)| round.is_ready(read)) && state.running.is_empty()
+            let round = state.kept.round("M1 better");
+            round.is_some_and(|round| state.is_ready(round)) && state.running.is_empty()
         })
         .await;
     let rounds = world.state().kept.rounds;
@@ -1093,6 +1096,263 @@ async fn a_pr_whose_answer_got_lost_is_found_and_not_opened_again() {
         world.state().stuck.is_empty(),
         "no fault of the milestone's"
     );
+}
+
+// The gate.
+
+/// The exit codes in the run log of every run of the gate on PR `pr`.
+fn exit_codes(world: &World, pr: u64) -> Vec<Option<i32>> {
+    let steps = world.log().steps_for_issue(pr).unwrap().into_iter();
+    let runs = steps.filter_map(|step| step.gate);
+    runs.map(|run| run.exit_code).collect()
+}
+
+#[tokio::test]
+async fn a_gate_that_passes_makes_the_milestones_pr_ready() {
+    let mut world = World::new("gate-passes", vec![issue(1)]).gated();
+    world.workspace.gate_never_ends();
+    world.does(PR, "finish", |github| github.push(ROUND, "finished"));
+    world.run().await;
+    world.until_gates(1).await;
+    world
+        .until("the gate to show", |state| {
+            let running = state.running.first();
+            running.is_some_and(|on| on.transcript.as_deref() == Some("gate-1.log"))
+        })
+        .await;
+    assert!(world.github.pr(PR).draft, "not before it passed");
+    // The owner's Stop ends the command, and Continue runs it again.
+    world.act(Act::Stop { issue: PR }).await;
+    world.until_ended(PR, Outcome::Killed).await;
+    assert!(world.github.pr(PR).draft);
+    world.act(go_on(PR)).await;
+    world.until_ready().await;
+    let gate = Gate {
+        pr: PR,
+        attempt: 2,
+        branch: ROUND.to_owned(),
+        head: "finished".to_owned(),
+        command: "ctest".to_owned(),
+    };
+    assert_eq!(world.workspace.gates().last(), Some(&gate));
+    let pr = world.github.pr(PR);
+    assert!(!pr.draft);
+    let line = "\n**Gate**\n- `ctest` passed on finishe after 0 s\n";
+    assert!(pr.body.contains(line), "{}", pr.body);
+    let last = &world.steps(PR)[3..];
+    assert_eq!(last, [(Step::Gate, 2, DONE), (Step::Ci, 1, DONE)]);
+    let told = &world.calls_of(PR, "finish")[0].prompt;
+    assert!(
+        told.contains("writes its result into the PR itself"),
+        "{told}"
+    );
+    world.nothing_more().await;
+    assert_eq!(world.gate_heads().len(), 2);
+}
+
+#[tokio::test]
+async fn a_gate_that_fails_gets_a_session_and_runs_again() {
+    let mut world = World::new("gate-fixed", vec![issue(1)]).gated();
+    world.workspace.gate_ends(Ok(GateEnd::Exited(3)));
+    let (seen, looks) = std::sync::mpsc::channel();
+    world.does(PR, "gate", move |github| {
+        seen.send(github.pr(PR)).unwrap();
+        fix(github, PR);
+    });
+    world.run().await;
+    world.until_ready().await;
+    let during = looks.recv().unwrap();
+    assert!(during.draft);
+    let failed = "- `ctest` **failed** (exit code 3) on ";
+    assert!(during.body.contains(failed), "{}", during.body);
+    let call = &world.calls_of(PR, "gate")[0];
+    let begin = format!("/afterhours:fix-ci {PR}\n");
+    assert!(call.prompt.starts_with(&begin), "{}", call.prompt);
+    assert!(call.prompt.contains("exit code 3"), "{}", call.prompt);
+    let steps = [
+        (Step::Finish, 1, DONE),
+        (Step::Gate, 1, DONE),
+        (Step::Gate, 2, DONE),
+        (Step::Ci, 1, DONE),
+    ];
+    assert_eq!(world.steps(PR), steps);
+    assert_eq!(exit_codes(&world, PR), [Some(3), Some(0)]);
+    assert_eq!(world.gate_heads()[1], world.branch_head());
+    let body = world.github.pr(PR).body;
+    assert!(body.contains("- `ctest` passed on "), "{body}");
+}
+
+#[tokio::test]
+async fn a_gate_that_keeps_failing_is_the_owners_turn() {
+    let mut world = World::new("gate-fails", vec![issue(1)]).gated();
+    for _ in 0..3 {
+        world.workspace.gate_ends(Ok(GateEnd::Exited(1)));
+    }
+    world.workspace.gate_ends(Ok(GateEnd::TimedOut));
+    world.run().await;
+    world.until_ended(PR, Outcome::Failed).await;
+    assert_eq!(world.count(PR, "gate"), 3);
+    assert_eq!(world.reasons(), ["The gate failed (it ran out of time)"]);
+    let pr = world.github.pr(PR);
+    assert!(pr.draft);
+    let last = "- `ctest` **failed** (it ran out of time) on ";
+    assert!(pr.body.contains(last), "{}", pr.body);
+    let turns = world.turns();
+    assert!(!turns.is_empty());
+    assert!(
+        turns.iter().all(|(_, kind)| *kind == TurnKind::Failed),
+        "{turns:?}"
+    );
+    world.nothing_more().await;
+    assert_eq!(world.gate_heads().len(), 4);
+}
+
+#[tokio::test]
+async fn a_session_that_finds_no_fix_for_the_gate_is_the_owners_turn() {
+    let mut world = World::new("gate-no-fix", vec![issue(1)]).gated();
+    world.workspace.gate_ends(Ok(GateEnd::Exited(1)));
+    world.does(PR, "gate", |_| {});
+    world.run().await;
+    world.until_ended(PR, Outcome::Failed).await;
+    let reason =
+        "The gate failed (exit code 1), and the session found no fix: see the PR's comments";
+    assert_eq!(world.reasons(), [reason]);
+    assert!(world.github.pr(PR).draft);
+}
+
+#[tokio::test]
+async fn a_head_that_a_session_pushed_after_the_gate_goes_through_it_again() {
+    let mut world = World::new("gate-again", vec![issue(1)]).gated();
+    world.does(PR, "finish", |github| {
+        github.run_checks(Some(CiStatus::Failure));
+        github.push(ROUND, "finished");
+    });
+    world.does(PR, "ci", |github| {
+        github.run_checks(Some(CiStatus::Success));
+        fix(github, PR);
+    });
+    world.run().await;
+    world.until_ready().await;
+    assert_eq!(world.gate_heads(), ["finished", "finished+fix"]);
+    let steps = [
+        (Step::Finish, 1, DONE),
+        (Step::Gate, 1, DONE),
+        (Step::Ci, 1, DONE),
+        (Step::Gate, 2, DONE),
+        (Step::Ci, 2, DONE),
+    ];
+    assert_eq!(world.steps(PR), steps);
+    // Checks that turn red there need no second run on the same head.
+    world.until_killed_at(PR, "ci");
+    world.github.edit_pr(PR, |pr| pr.ci = CiStatus::Failure);
+    world.until_sessions(PR, "ci", 2).await;
+    assert_eq!(world.gate_heads().len(), 2);
+}
+
+#[tokio::test]
+async fn a_conflict_is_resolved_before_the_gate_runs_again() {
+    let mut world = World::new("gate-conflict", vec![issue(1)]).gated();
+    world.does(PR, "finish", |github| {
+        github.push(ROUND, "finished");
+        github.edit_pr(PR, |pr| pr.merge_state = MergeState::Dirty);
+    });
+    world.run().await;
+    world.until_ready().await;
+    assert_eq!(world.count(PR, "ci"), 1);
+    assert_eq!(world.gate_heads(), ["finished", "finished+fix"]);
+}
+
+#[tokio::test]
+async fn a_branch_that_was_only_brought_up_to_date_has_to_pass_the_gate() {
+    let mut world = World::new("gate-updated", vec![landed(1)]).gated();
+    world.round_is_ready();
+    world.keep(|kept| {
+        kept.rounds[0].pr = Some(50);
+        kept.rounds[0].finished_head = Some("before".to_owned());
+        kept.rounds[0].updated = true;
+    });
+    for _ in 0..4 {
+        world.workspace.gate_ends(Ok(GateEnd::Exited(1)));
+    }
+    world.start().await;
+    world.until_ended(50, Outcome::Failed).await;
+    // It was ready before, and stays so on GitHub.
+    assert!(!world.github.pr(50).draft);
+    let turns = world.turns();
+    assert!(!turns.is_empty());
+    assert!(
+        turns.iter().all(|(_, kind)| *kind == TurnKind::Failed),
+        "{turns:?}"
+    );
+    assert_eq!(world.count(50, "finish"), 0, "the gate comes first");
+    world.act(go_on(50)).await;
+    world.until_ready().await;
+    assert_eq!(world.gate_heads().len(), 5);
+}
+
+#[tokio::test]
+async fn the_gate_runs_before_the_owner_looks_at_a_partial_milestone() {
+    let mut world = World::new("gate-partial", vec![issue(1), issue(3)]).gated();
+    world.asks(3);
+    world.run().await;
+    world.until_partial().await;
+    let pr = world.github.pr(PR);
+    assert!(
+        pr.draft && pr.body.contains("- `ctest` passed on "),
+        "{}",
+        pr.body
+    );
+    assert_eq!(world.gate_heads().len(), 1);
+    world.act(Act::LandAnyway { issue: PR }).await;
+    world.until_ready().await;
+    assert!(!world.github.pr(PR).draft);
+    assert_eq!(world.gate_heads().len(), 1, "it passed on this head");
+}
+
+#[tokio::test]
+async fn a_worktree_with_something_of_its_own_keeps_the_gate_from_running() {
+    let mut world = World::new("gate-refused", vec![issue(1)]).gated();
+    let why = "Its worktree has changes that are not committed";
+    let end = GateEnd::Refused(why.to_owned());
+    world.workspace.gate_ends(Ok(end));
+    world.run().await;
+    world.until_ended(PR, Outcome::Failed).await;
+    let reason = "Its worktree has changes that are not committed, so the gate did not run";
+    assert_eq!(world.reasons(), [reason]);
+    assert!(world.github.pr(PR).draft);
+    assert_eq!(world.count(PR, "gate"), 0);
+}
+
+#[tokio::test]
+async fn a_gate_that_cannot_fetch_tries_again() {
+    let mut world = World::new("gate-fetch", vec![issue(1)]).gated();
+    let error = anyhow::anyhow!("`git fetch origin` failed: no network");
+    world.workspace.gate_ends(Err(error));
+    world.run().await;
+    world.until_ready().await;
+    assert_eq!(world.gate_heads().len(), 2);
+    let gates = world.steps(PR).into_iter();
+    let gates = gates.filter(|(step, ..)| *step == Step::Gate);
+    assert_eq!(gates.collect::<Vec<_>>(), [(Step::Gate, 1, DONE)]);
+}
+
+#[tokio::test]
+async fn a_gate_that_is_set_later_holds_for_the_next_head() {
+    let mut world = World::new("gate-later", vec![landed(1)]);
+    let (settings, seen) = watch::channel(ProjectSettings::default());
+    world.config.settings = seen;
+    world.round_is_ready();
+    world.start().await;
+    world.until_ready().await;
+    settings.send_modify(|now| now.gate = Some("ctest".to_owned()));
+    world.until("the gate", |state| state.gated).await;
+    world.nothing_more().await;
+    // What is ready stays so.
+    world.until_ready().await;
+    assert_eq!(world.workspace.gates(), []);
+    world.act(go_on_with(50, "Rename it")).await;
+    world.until_gates(1).await;
+    world.until_ready().await;
 }
 
 // After the owner's merge.

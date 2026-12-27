@@ -13,7 +13,8 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use super::job::{
-    Job, Stage, continue_job, follows, land_job, own_job, resume_job, same_folder, start_job,
+    Job, Stage, continue_job, follows, land_job, own_begin, own_job, resume_job, same_folder,
+    start_job,
 };
 use super::prompts::session_id_of;
 use super::run::Run;
@@ -35,7 +36,7 @@ use crate::state::{
     Approval, DriverState, Ending, Entry, Event, ItemKind, Kept, Round, RunState, Running, Switch,
     is_forgotten, last_steps,
 };
-use crate::store::{Outcome, StepRecord};
+use crate::store::{Outcome, StepRecord, last_gate};
 use crate::transcript;
 use crate::worktree::{Removal, Workspace};
 
@@ -686,9 +687,12 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 continue;
             };
             let talks = busy.iter().any(|on| on.number == work.number);
-            let place = match due {
-                picker::Due::Finish => room,
-                picker::Due::Ci => under_way,
+            let head = &scene.snapshot.branches[&round.branch].head;
+            let past_gate = state.is_past_gate(work.number, head);
+            let begin = own_begin(due, past_gate);
+            let place = match begin {
+                Stage::Ci => under_way,
+                _ => room,
             };
             if place && !talks {
                 let pr = open_pr(&work).cloned();
@@ -698,7 +702,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         &work,
                         entry.clone(),
                         &pr,
-                        due,
+                        begin,
                         steps.map_or(&[], Vec::as_slice),
                         round.changes_asked,
                         |step| self.session_of(step),
@@ -1348,9 +1352,12 @@ pub(super) fn round_text(
     let why = |issue| (issue, picker::left_out(issue, &scene));
     let open: Vec<_> = contents.open.iter().copied().map(why).collect();
     let no_checks = state.kept.no_checks.round;
+    let pr = round.pr_in(scene.snapshot);
+    let steps = pr.and_then(|pr| state.steps.get(&pr.number));
+    let gate = steps.and_then(|steps| last_gate(steps));
     Some(RoundText {
         title: landing::round_title(&round.milestone, partial),
-        body: landing::round_body(existing, &contents.landed, &open, no_checks, partial),
+        body: landing::round_body(existing, &contents.landed, &open, no_checks, partial, gate),
         // One that was only brought up to date for the owner's merge was ready before.
         waits: partial.filter(|_| !round.accepted && !round.updated),
         goes_on: state.kept.is_on(&entry) && !picker::can_run(&scene, &entry).is_empty(),

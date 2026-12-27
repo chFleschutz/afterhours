@@ -706,7 +706,7 @@ impl<'a> Eye<'a> {
         // One that was no draft when its own work ended would look ready.
         let asks = round.pr_in(self.snapshot);
         let asks = asks.and_then(|pr| self.item(pr.number, &[ItemKind::Look]));
-        round.is_ready(self.snapshot) && !self.own_runs(&entry) && !begins && asks.is_none()
+        self.state.is_ready(round) && !self.own_runs(&entry) && !begins && asks.is_none()
     }
 
     /// The project is not paused: what can start does.
@@ -832,7 +832,7 @@ impl<'a> Eye<'a> {
             (Some(_), _) => vec![Action::Ask, Action::Stop],
             (None, Some(running)) => {
                 let session = running.transcript.as_deref();
-                match session.is_some_and(|name| name != transcript::SETUP) {
+                match session.is_some_and(|name| !transcript::is_log(name)) {
                     true => vec![Action::Tell, Action::Stop],
                     false => vec![Action::Stop],
                 }
@@ -1416,6 +1416,12 @@ fn step_views(
             (None, Some(_), _) => Some(name()),
             // Without a session a CI step only waited.
             (None, None, _) if step.step == Step::Ci => None,
+            // It ran, if only for a while, unless it could not begin.
+            (None, None, outcome) if step.step == Step::Gate => step
+                .gate
+                .as_ref()
+                .filter(|gate| gate.took.is_some() || outcome != Some(Outcome::Failed))
+                .map(|_| transcript::gate_log(step.attempt)),
             // A restart cut it off before its session's id was known.
             (None, None, None) => Some(name()),
             // It failed before its session: what the worktree's preparation wrote may say why.
@@ -1465,6 +1471,8 @@ fn without_session(step: &StepRecord, last: bool, pr: Option<&PullRequest>) -> S
             "No session was needed here. The work went on in the next step."
         }
         (Step::Ci, Some(Outcome::Done), _) => "No session was needed.",
+        (Step::Gate, None | Some(Outcome::Killed), _) => "It ended before the gate ran.",
+        (Step::Gate, _, _) => "The gate did not run.",
         _ => "No session ran in this step.",
     };
     text.to_owned()
@@ -1482,6 +1490,7 @@ mod tests {
     use crate::state::{
         Found, Kept, Read, ReadError, STOPPED_WITH_QUESTION, Said, Steps, Switch, Talk, apply_read,
     };
+    use crate::store::GateRun;
 
     const OWNER: &str = "owner";
     const TITLE: &str = "M1: Physics";
@@ -1967,7 +1976,11 @@ mod tests {
         assert_eq!((row.step, row.since), (Some(Step::Implement), Some(8_000)));
         let tell = [Action::Tell, Action::Stop, Action::OpenWorktree];
         assert_eq!(row.actions, tell);
-        for (step, transcript) in [(Step::Ci, None), (Step::Implement, Some(transcript::SETUP))] {
+        for (step, transcript) in [
+            (Step::Ci, None),
+            (Step::Implement, Some(transcript::SETUP)),
+            (Step::Gate, Some("gate-1.log")),
+        ] {
             let stop = [Action::Stop, Action::OpenWorktree];
             assert_eq!(world(step, transcript).actions(1), stop, "{step:?}");
         }
@@ -2877,6 +2890,43 @@ mod tests {
         let step = &fixes.row(1).steps[1];
         assert_eq!((step.attempt, step.started_at), (2, 220));
         assert_eq!(step.outcome, Some(StepOutcome::Done));
+    }
+
+    #[test]
+    fn a_step_of_the_gate_shows_its_output_until_a_session_fixes_it() {
+        let ran = |took, exit_code| GateRun {
+            command: "ctest".to_owned(),
+            head: "r0".to_owned(),
+            took,
+            exit_code,
+        };
+        let shows = |outcome, gate: Option<GateRun>, session: Option<&str>| {
+            let world = world(vec![mine(1)]).step(1, Step::Gate, outcome, |step| {
+                step.gate = gate;
+                step.session_id = session.map(str::to_owned);
+            });
+            let step = world.row(1).steps.remove(0);
+            (step.transcript, step.note)
+        };
+        let file = |name: &str| (Some(name.to_owned()), None);
+        let note = |text: &str| (None, Some(text.to_owned()));
+        let done = Some(Outcome::Done);
+        let failed = Some(Outcome::Failed);
+        let killed = Some(Outcome::Killed);
+        let passed = Some(ran(Some(9), Some(0)));
+        let red = Some(ran(Some(9), Some(1)));
+        let cut = Some(ran(None, None));
+        assert_eq!(shows(done, passed, None), file("gate-1.log"));
+        assert_eq!(shows(failed, red.clone(), None), file("gate-1.log"));
+        assert_eq!(shows(done, red, Some("s")), file("gate-1.jsonl"));
+        for outcome in [None, killed] {
+            assert_eq!(shows(outcome, cut.clone(), None), file("gate-1.log"));
+            let before = note("It ended before the gate ran.");
+            assert_eq!(shows(outcome, None, None), before);
+        }
+        // The worktree was not as it is on GitHub.
+        assert_eq!(shows(failed, cut, None), note("The gate did not run."));
+        assert_eq!(shows(failed, None, None), note("The gate did not run."));
     }
 
     #[test]

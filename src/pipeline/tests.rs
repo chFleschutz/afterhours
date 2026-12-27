@@ -163,7 +163,9 @@ impl Sessions {
                 let work = move || implement(&github, number, &prompt);
                 Script::Then(completed(&session), Box::new(work))
             }
-            "ci" => Script::Then(completed(&session), Box::new(move || fix(&github, number))),
+            "ci" | "gate" => {
+                Script::Then(completed(&session), Box::new(move || fix(&github, number)))
+            }
             _ => Script::Outcome(completed(&session)),
         }
     }
@@ -282,6 +284,30 @@ impl World {
     fn at_once(self, sessions: u32) -> Self {
         self.machine.set_at_once(sessions);
         self
+    }
+
+    /// The project has a gate command.
+    fn gated(mut self) -> Self {
+        let settings = ProjectSettings {
+            gate: Some("ctest".to_owned()),
+            ..ProjectSettings::default()
+        };
+        self.config.settings = watch::channel(settings).1;
+        self
+    }
+
+    /// The commits the gate ran on.
+    fn gate_heads(&self) -> Vec<String> {
+        let gates = self.workspace.gates().into_iter();
+        gates.map(|gate| gate.head).collect()
+    }
+
+    /// Waits until the gate has begun so often.
+    async fn until_gates(&self, count: usize) {
+        self.eventually(&format!("run {count} of the gate"), || {
+            self.workspace.gates().len() >= count
+        })
+        .await;
     }
 
     /// The next session of the issue's step does this.
@@ -513,12 +539,8 @@ impl World {
     /// Waits until the M1's PR waits for the owner's merge.
     async fn until_ready(&self) {
         self.until("the round to be ready", |state| {
-            let read = state.snapshot.as_ref();
             let round = state.kept.round("M1");
-            round
-                .zip(read)
-                .is_some_and(|(round, read)| round.is_ready(read))
-                && state.running.is_empty()
+            round.is_some_and(|round| state.is_ready(round)) && state.running.is_empty()
         })
         .await;
     }

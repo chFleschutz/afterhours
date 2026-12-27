@@ -531,6 +531,8 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
 ) -> anyhow::Result<Handle> {
     let mut store = store;
     let place = Arc::clone(&workspace);
+    let mut settings = config.settings.clone();
+    let gated = settings.borrow_and_update().gate.is_some();
     let loaded = task::spawn_blocking(move || {
         // The project's folder may be another one than the last time.
         store.set_worktrees(|branch| place.path(branch))?;
@@ -540,6 +542,7 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
             kept,
             to_resume: resume.iter().map(|on| on.step.issue).collect(),
             steps: Arc::new(store.all_steps()?),
+            gated,
             ..DriverState::default()
         };
         // The issues a pause waited for may have ended.
@@ -573,6 +576,7 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
         readings,
         events,
         nows,
+        settings,
     };
     let worker = Arc::new(Worker {
         github,
@@ -634,6 +638,7 @@ struct Driver {
     readings: mpsc::Receiver<Reading>,
     events: mpsc::Receiver<Report>,
     nows: mpsc::UnboundedReceiver<Nowadays>,
+    settings: watch::Receiver<ProjectSettings>,
     /// See [`Alarm`].
     broken: Arc<Notify>,
 }
@@ -649,6 +654,12 @@ impl Driver {
                 }
                 // What a session did comes before the event that says it is over.
                 Some((issue, now)) = self.nows.recv() => self.show(issue, now),
+                Ok(()) = self.settings.changed() => {
+                    let gated = self.settings.borrow_and_update().gate.is_some();
+                    self.state.send_if_modified(|state| {
+                        std::mem::replace(&mut state.gated, gated) != gated
+                    });
+                }
                 order = self.orders.recv() => {
                     let Some((order, reply)) = order else { return };
                     let result = self.order(order).await;
