@@ -341,6 +341,18 @@ const UNCHECKED_IS_NO_ERROR: (&str, &str) = ("CLAUDE_CODE_DISABLE_UNCHECKED_ACTI
 /// keeps its connectors, since the owner sits in front of it.
 const NO_CONNECTORS: (&str, &str) = ("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
 
+/// Keeps a session from running a command in the background. `claude -p` waits for such a command
+/// after the session's last turn, up to 2 hours, so one that never ends costs the whole step, and no
+/// setting shortens that wait. With this one, a command that reaches its timeout is stopped instead
+/// of moved to the background. A session in a terminal keeps the background, since the owner sits in
+/// front of it.
+const NO_BACKGROUND: (&str, &str) = ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+
+/// The longest `timeout` a session can give one command, in milliseconds: 45 minutes, where Claude
+/// Code allows 10. A full build and its tests, one after the other, need about 30. A command that
+/// hangs for all of it still leaves the session more than half of its step. The skills name it.
+pub(crate) const LONGEST_COMMAND: (&str, &str) = ("BASH_MAX_TIMEOUT_MS", "2700000");
+
 impl ClaudeRunner {
     /// Without it the error is the one of a program that is not there.
     fn program(&self) -> anyhow::Result<PathBuf> {
@@ -466,7 +478,12 @@ fn claude_command(program: &Path, spec: &RunSpec, resume: Option<&str>) -> Comma
     command
         .args(claude_args(spec, resume))
         .current_dir(&spec.cwd)
-        .envs([UNCHECKED_IS_NO_ERROR, NO_CONNECTORS]);
+        .envs([
+            UNCHECKED_IS_NO_ERROR,
+            NO_CONNECTORS,
+            NO_BACKGROUND,
+            LONGEST_COMMAND,
+        ]);
     command
 }
 
@@ -1752,13 +1769,20 @@ mod tests {
     #[test]
     fn a_session_gets_no_connectors_and_does_not_fail_over_an_unchecked_action() {
         let spec = spec(PathBuf::from("t.jsonl"), KillSignal::never());
-        let command = claude_command("claude.exe".as_ref(), &spec, None);
-        let set = command.as_std().get_envs();
-        let set = set.filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)));
-        assert_eq!(
-            set.collect::<Vec<_>>(),
-            [UNCHECKED_IS_NO_ERROR, NO_CONNECTORS]
-        );
+        let mut rules = [
+            UNCHECKED_IS_NO_ERROR,
+            NO_CONNECTORS,
+            NO_BACKGROUND,
+            LONGEST_COMMAND,
+        ];
+        rules.sort_unstable();
+        for resume in [None, Some("a-session")] {
+            let command = claude_command("claude.exe".as_ref(), &spec, resume);
+            let set = command.as_std().get_envs();
+            let set = set.filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)));
+            // `get_envs` sorts by name.
+            assert_eq!(set.collect::<Vec<_>>(), rules, "{resume:?}");
+        }
     }
 
     /// As the documentation of Claude Code has it. Not recorded.

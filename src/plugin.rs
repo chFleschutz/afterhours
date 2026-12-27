@@ -178,6 +178,23 @@ mod tests {
         }
     }
 
+    /// A command left in the background holds its session until the step's time is up.
+    #[test]
+    fn every_skill_has_its_session_run_commands_in_the_foreground() {
+        let (_, longest) = crate::runner::LONGEST_COMMAND;
+        for name in ["implement", "review", "fix-ci", "finish"] {
+            let text = skill(name);
+            for rule in [
+                "Run every command in the foreground",
+                &format!("up to 45 minutes (`{longest}`)"),
+                "Never loop until a line shows up in a log",
+            ] {
+                assert!(text.contains(rule), "{name}: {rule}");
+            }
+            assert!(!text.contains("in the background"), "{name}");
+        }
+    }
+
     #[test]
     fn each_skill_is_named_after_its_folder() {
         for skill in ["implement", "review", "fix-ci", "finish"] {

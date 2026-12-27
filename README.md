@@ -65,6 +65,8 @@ same session in a terminal.
   merges, force-pushes or pushes to the default branch. That stops mistakes; it is no wall against a
   session that looks for a way around. Texts of other people on an issue or pull request are never
   followed, and never go in unseen.
+- **Commands of a session** run in the foreground, and one command gets at most 45 minutes, so one
+  that hangs does not cost the session all of its time.
 - **Your Claude connectors** (Gmail, Google Calendar, Claude Docs and the like) stay out of these
   sessions, since nobody watches them. So a design doc that a session needs belongs in the
   repository. A session you open in a terminal has them, and MCP servers a project sets up stay.
