@@ -160,7 +160,9 @@ pub struct Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
     /// Exit code 0 and a successful result; `result` has the last message of each of its turns.
-    Completed { result: String },
+    /// `cut` says that it did not exit by itself: something that it had started, such as a server
+    /// or a command it waited for, still ran when the timeout passed.
+    Completed { result: String, cut: bool },
     /// A non-zero exit, an error result or no result at all (a blocked permission in auto
     /// mode ends here too).
     Failed {
@@ -333,6 +335,12 @@ impl Default for ClaudeRunner {
 /// that action and says itself what it could not do.
 const UNCHECKED_IS_NO_ERROR: (&str, &str) = ("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR", "1");
 
+/// Keeps the connectors of the owner's Claude account, such as Gmail and Google Calendar, out of
+/// sessions that nobody watches: those read issues and comments that strangers may have written.
+/// MCP servers that a project or the owner set up for Claude Code stay. A session in a terminal
+/// keeps its connectors, since the owner sits in front of it.
+const NO_CONNECTORS: (&str, &str) = ("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+
 impl ClaudeRunner {
     /// Without it the error is the one of a program that is not there.
     fn program(&self) -> anyhow::Result<PathBuf> {
@@ -454,12 +462,11 @@ fn terminal_line(program: &Path, terminal: &Terminal) -> anyhow::Result<String> 
 }
 
 fn claude_command(program: &Path, spec: &RunSpec, resume: Option<&str>) -> Command {
-    let (name, value) = UNCHECKED_IS_NO_ERROR;
     let mut command = quiet::command(program);
     command
         .args(claude_args(spec, resume))
         .current_dir(&spec.cwd)
-        .env(name, value);
+        .envs([UNCHECKED_IS_NO_ERROR, NO_CONNECTORS]);
     command
 }
 
@@ -1054,18 +1061,25 @@ fn news(event: &Value) -> Vec<News> {
     }
 }
 
-/// A tool call in a few words: `Edit forces.cppm`, `Bash cargo test`.
+/// A tool call in a few words: `Edit forces.cppm`, `Bash cargo test`. A command goes by what the
+/// session says it does, since it often begins with a `cd` and a long path.
 fn tool_call(block: &Value) -> Option<String> {
     if block["type"] != "tool_use" {
         return None;
     }
     let name = block["name"].as_str()?;
     let input = &block["input"];
-    let argument = match input["file_path"].as_str().or(input["path"].as_str()) {
-        Some(path) => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
-        None => transcript::tool_argument(input),
+    let does = input["description"].as_str().map(str::trim);
+    let text = match input["file_path"].as_str().or(input["path"].as_str()) {
+        Some(path) => {
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            format!("{name} {file}")
+        }
+        None => match does.filter(|does| input["command"].is_string() && !does.is_empty()) {
+            Some(does) => does.to_owned(),
+            None => format!("{name} {}", transcript::tool_argument(input)),
+        },
     };
-    let text = format!("{name} {argument}");
     Some(match text.char_indices().nth(LONG_NOW) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
@@ -1103,6 +1117,7 @@ fn classify(end: ProcessEnd, stream: &StreamParser, stderr: &str) -> End {
     {
         return End::Completed {
             result: stream.answers.join("\n\n"),
+            cut: end == ProcessEnd::TimedOut,
         };
     }
     let ProcessEnd::Exited(exit_code) = end else {
@@ -1474,7 +1489,8 @@ mod tests {
         assert_eq!(
             classify(ProcessEnd::Exited(Some(0)), &stream, ""),
             End::Completed {
-                result: "ok".to_owned()
+                result: "ok".to_owned(),
+                cut: false,
             }
         );
     }
@@ -1611,6 +1627,12 @@ mod tests {
         }
         let test = call("Bash", json!({"command": "cargo test\n--lib"}));
         assert_eq!(shown(&test), "Bash cargo test --lib");
+        let told = json!({"command": "cd C:/repo && cargo test", "description": "Run the tests"});
+        assert_eq!(shown(&call("Bash", told)), "Run the tests");
+        let untold = json!({"command": "cargo test", "description": " "});
+        assert_eq!(shown(&call("Bash", untold)), "Bash cargo test");
+        let agent = json!({"description": "Spec check", "prompt": "Read the diff"});
+        assert!(shown(&call("Agent", agent)).starts_with("Agent "));
         let long = call("Bash", json!({"command": "ü".repeat(200)}));
         assert_eq!(shown(&long).chars().count(), 61);
     }
@@ -1721,18 +1743,22 @@ mod tests {
             classify(ProcessEnd::Exited(Some(0)), &parse(&lines.join("\n")), ""),
             End::Completed {
                 result: "Review not done: the skill was refused.\n\nThe test run ended, too."
-                    .to_owned()
+                    .to_owned(),
+                cut: false,
             }
         );
     }
 
     #[test]
-    fn an_action_that_nobody_could_check_makes_no_session_fail() {
+    fn a_session_gets_no_connectors_and_does_not_fail_over_an_unchecked_action() {
         let spec = spec(PathBuf::from("t.jsonl"), KillSignal::never());
         let command = claude_command("claude.exe".as_ref(), &spec, None);
         let set = command.as_std().get_envs();
         let set = set.filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)));
-        assert_eq!(set.collect::<Vec<_>>(), [UNCHECKED_IS_NO_ERROR]);
+        assert_eq!(
+            set.collect::<Vec<_>>(),
+            [UNCHECKED_IS_NO_ERROR, NO_CONNECTORS]
+        );
     }
 
     /// As the documentation of Claude Code has it. Not recorded.
@@ -1760,7 +1786,7 @@ mod tests {
         assert_eq!(end(ProcessEnd::Killed, SUCCESS), End::Killed);
         assert!(matches!(
             end(ProcessEnd::TimedOut, SUCCESS),
-            End::Completed { .. }
+            End::Completed { cut: true, .. }
         ));
         for fixture in ["", ERROR_RESULT, USAGE_LIMIT, API_ERROR] {
             assert_eq!(end(ProcessEnd::TimedOut, fixture), End::TimedOut);
@@ -1775,20 +1801,21 @@ mod tests {
         let next = r#"{"type":"assistant","message":{"model":"claude","content":[]}}"#;
         let error = API_ERROR.lines().nth(3).unwrap();
         let last = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
-        let done = |result: &str| End::Completed {
+        let done = |result: &str, cut| End::Completed {
             result: result.to_owned(),
+            cut,
         };
         let end = |end, lines: &[&str]| classify(end, &parse(&lines.join("\n")), "");
         for on in [agent, next, error] {
             assert_eq!(end(ProcessEnd::TimedOut, &[first, on]), End::TimedOut);
             assert_eq!(
                 end(ProcessEnd::TimedOut, &[first, on, last]),
-                done("built\n\ndone")
+                done("built\n\ndone", true)
             );
         }
         // `claude` waits for agents, but not for ever. Then it exits with what it has.
         let exit = ProcessEnd::Exited(Some(0));
-        assert_eq!(end(exit, &[first, agent]), done("built"));
+        assert_eq!(end(exit, &[first, agent]), done("built", false));
         assert!(matches!(end(exit, &[first, next]), End::Failed { .. }));
     }
 
@@ -2004,6 +2031,7 @@ mod tests {
             session_id: Some("s1".to_owned()),
             end: End::Completed {
                 result: "done".to_owned(),
+                cut: false,
             },
         };
         let limit = Outcome {
@@ -2131,7 +2159,8 @@ mod tests {
         assert_eq!(
             session.outcome().end,
             End::Completed {
-                result: "the prompt|The owner: use \"tabs\"\nplease".to_owned()
+                result: "the prompt|The owner: use \"tabs\"\nplease".to_owned(),
+                cut: false,
             }
         );
         assert!(!inbox.send(said("too late")));
@@ -2166,7 +2195,7 @@ mod tests {
             }
             assert_eq!(session.end, ProcessEnd::TimedOut);
             let result = "PR #7 is open".to_owned();
-            assert_eq!(session.outcome().end, End::Completed { result });
+            assert_eq!(session.outcome().end, End::Completed { result, cut: true });
             return;
         }
         panic!("the stand-in never got going");

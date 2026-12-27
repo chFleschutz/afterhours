@@ -363,7 +363,7 @@ fn to_do_first(before: &[Before]) -> Option<String> {
     let mut named: Vec<String> = Vec::new();
     for one in before.iter().take(MOST_BEFORE) {
         let lines = one.text.lines().filter(|line| !is_fence(line));
-        let text = clip(&lines.collect::<Vec<_>>().join(" "), SHORT_BEFORE);
+        let text = shortened(&lines.collect::<Vec<_>>().join(" "), SHORT_BEFORE);
         let text = text.trim_end_matches('.');
         named.push(match one.issue {
             Some(issue) => format!("{text} (#{issue})"),
@@ -556,6 +556,22 @@ fn clip(text: &str, longest: usize) -> String {
     }
 }
 
+/// Like [`clip`], for a sentence the owner reads as a whole: ends after a word, and never inside
+/// `code`, which would lose its end and turn what follows into code.
+fn shortened(text: &str, longest: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(longest) else {
+        return text.to_owned();
+    };
+    let mut kept = &text[..end];
+    if let Some(space) = kept.rfind(' ') {
+        kept = &kept[..space];
+    }
+    if kept.matches('`').count() % 2 == 1 {
+        kept = &kept[..kept.rfind('`').unwrap_or(0)];
+    }
+    format!("{}…", kept.trim_end_matches([' ', ',', ';', ':', '.', '(']))
+}
+
 /// What the owner reads of a PR's text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Facts {
@@ -593,7 +609,7 @@ pub fn pr_facts(body: &str) -> Facts {
                 section = rest;
                 section.push('\n');
             }
-            _ if !fenced && closes_only(line) => {}
+            _ if !fenced && (closes_only(line) || is_signature(line)) => {}
             _ => {
                 section.push_str(line);
                 section.push('\n');
@@ -700,6 +716,11 @@ fn closes_only(line: &str) -> bool {
             let word = word.trim_end_matches([',', '.']);
             word.starts_with('#') || word.eq_ignore_ascii_case("and") || is_closing_word(word)
         })
+}
+
+/// Whether a line only says that Claude Code wrote the PR, which a session puts at its end.
+fn is_signature(line: &str) -> bool {
+    line.trim_start().starts_with("\u{1f916} Generated with")
 }
 
 /// The entries of a list of decisions, each on one line.
@@ -1381,6 +1402,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_step_before_the_merge_ends_after_a_word_and_outside_of_code() {
+        assert_eq!(shortened("Add the secret", 20), "Add the secret");
+        assert_eq!(
+            shortened("Add the secret key, then push", 21),
+            "Add the secret key…"
+        );
+        assert_eq!(shortened("Add the key, then push it", 13), "Add the key…");
+        assert_eq!(
+            shortened("Upload it with `bash publish.sh --now` first", 30),
+            "Upload it with…"
+        );
+        assert_eq!(
+            shortened("Push `a` and `b` to samples", 20),
+            "Push `a` and `b` to…"
+        );
+        assert_eq!(shortened(&"ü".repeat(9), 5), "üüüüü…");
+    }
+
     const PR_BODY: &str = "Adds the picker. It takes issues in order.\n\
         \n\
         **Changes**\n\
@@ -1426,6 +1466,18 @@ mod tests {
             facts.try_it.as_deref(),
             Some("```\n# not a heading\ncargo run\n```")
         );
+    }
+
+    #[test]
+    fn who_wrote_a_pr_is_no_part_of_its_last_section() {
+        let signature = "\u{1f916} Generated with [Claude Code](https://claude.com/claude-code)";
+        let facts = pr_facts(&format!("**Try it**\n- Run it\n\n{signature}\n"));
+        assert_eq!(facts.try_it.as_deref(), Some("- Run it"));
+        let facts = pr_facts(&format!(
+            "**Decided for you**\n- A. To undo: b\n\n{signature}\n"
+        ));
+        assert_eq!(facts.decided[0].undo.as_deref(), Some("b"));
+        assert_eq!(pr_facts(signature), Facts::default());
     }
 
     #[test]

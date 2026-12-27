@@ -25,7 +25,7 @@
       {#if pr.open_threads > 0}
         <b class="you">{plural(pr.open_threads, 'finding')} open</b><span>{plural(pr.resolved_threads, 'other')} fixed</span>
       {:else}
-        <b>Reviewed</b><span>{threads > 0 ? `${plural(threads, 'finding')} fixed, none open` : 'No findings'}</span>
+        <b>Reviewed</b><span>{threads > 0 ? `${plural(threads, 'finding')} fixed, none open` : 'Nothing blocking'}</span>
       {/if}
     </p>
   {/if}

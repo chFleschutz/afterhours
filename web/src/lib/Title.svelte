@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A title with `code` shown as code, as GitHub does.
+  // A title, or another line of text, with `code` shown as code, as GitHub does.
   let { text }: { text: string } = $props();
 
   const parts = $derived(text.split(/`([^`]+)`/));

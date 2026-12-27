@@ -161,7 +161,7 @@ pub fn with_intro(messages: &[String]) -> String {
 /// Why there was no review, when a review session ended well without one. Nobody has looked at
 /// the PR then, so it may not go on.
 pub fn not_reviewed(end: &End) -> Option<String> {
-    let End::Completed { result } = end else {
+    let End::Completed { result, .. } = end else {
         return None;
     };
     result.lines().find_map(|line| {
@@ -349,6 +349,7 @@ mod tests {
         let why = |result: &str| {
             not_reviewed(&End::Completed {
                 result: result.to_owned(),
+                cut: false,
             })
         };
         for (result, expected) in [
@@ -393,6 +394,7 @@ mod tests {
     fn a_talk_that_does_not_end_by_itself_says_why() {
         let done = End::Completed {
             result: String::new(),
+            cut: false,
         };
         assert_eq!(talk_note(&done, 0), None);
         let failed = |error: &str| End::Failed {

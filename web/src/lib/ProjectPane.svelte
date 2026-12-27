@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from './app.svelte';
-  import { plural, sentence, when } from './format';
+  import { every, plural, sentence, when } from './format';
   import Head from './Head.svelte';
   import IssueList from './IssueList.svelte';
   import Menu, { type Entry } from './Menu.svelte';
@@ -51,7 +51,7 @@
         // The line below says why nothing of it can run.
         if (milestone.refused) return plural(total, 'issue');
         const left = total - landed;
-        const able = milestone.can_run >= left ? (left === 1 ? '1 can run' : `All ${left} can run`) : `${milestone.can_run} of ${left} can run`;
+        const able = milestone.can_run >= left ? (left === 1 ? '1 can run' : `${every(left)} can run`) : `${milestone.can_run} of ${left} can run`;
         return landed > 0 ? `${inside}, ${able.charAt(0).toLowerCase()}${able.slice(1)}` : able;
       }
     }

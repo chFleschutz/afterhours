@@ -52,6 +52,9 @@ const MAX_SILENT: u32 = 3;
 /// How often a session may find that Claude does not work although others got through to their
 /// end meanwhile. Then it is not Claude.
 const MAX_ALONE: u32 = 3;
+/// Why an implement step failed whose session was only waiting when its time was up.
+pub(super) const HUNG: &str = "Its session waited until its time was up for something it had \
+     started, and left no PR and no question";
 /// The longest time between two looks for a commit that GitHub is about to make.
 const UPDATE_LOOK: Duration = Duration::from_secs(3);
 
@@ -311,6 +314,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             self.end_row(row, Outcome::Done).await;
             return Err(closed_meanwhile(run));
         };
+        let cut = matches!(outcome.end, End::Completed { cut: true, .. });
         let outcome = implement_outcome(comments_before, &after);
         let new = after.comment_count.saturating_sub(comments_before);
         self.end_row(row, outcome).await;
@@ -337,6 +341,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             }
             Outcome::Failed | Outcome::Killed => Err(Ending::Failed(match error {
                 Some(error) => format!("Its session failed: {error}"),
+                None if cut => HUNG.to_owned(),
                 None => "Its session ended without a PR or a question".to_owned(),
             })),
         }
@@ -686,6 +691,8 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         let mut refusals = 0;
         let mut resolved = false;
         loop {
+            // It does not wait for its checks any more.
+            self.show(run.number, None);
             most = MAX_ROUNDS.saturating_mul(self.running()).max(most);
             let mut updated = false;
             // Until this round's merge or update is through, nothing else merges.
@@ -727,26 +734,29 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             // Its checks were waited for, whatever the driver saw on other PRs since.
             state.kept.no_checks.round |= waited.as_ref() == Some(&found.head_commit);
             let round = match self.gate(&state, &issue, &found) {
-                Landing::Land => match self.merge(run.number, &found).await {
-                    Ok(true) => return Ok(Ending::Done),
-                    Ok(false) => {
-                        drop(turn);
-                        self.pause(run, "Waits for GitHub").await?;
-                        continue;
+                Landing::Land => {
+                    self.show(run.number, Some("Goes into its milestone".to_owned()));
+                    match self.merge(run.number, &found).await {
+                        Ok(true) => return Ok(Ending::Done),
+                        Ok(false) => {
+                            drop(turn);
+                            self.pause(run, "Waits for GitHub").await?;
+                            continue;
+                        }
+                        Err(error) if is_away(&error) => {
+                            // It may have got through: look again.
+                            drop(turn);
+                            self.pause(run, "Waits for GitHub").await?;
+                            continue;
+                        }
+                        Err(error) => {
+                            self.failed_step(run).await;
+                            return Err(Ending::Failed(format!(
+                                "GitHub refused the merge: {error:#}"
+                            )));
+                        }
                     }
-                    Err(error) if is_away(&error) => {
-                        // It may have got through: look again.
-                        drop(turn);
-                        self.pause(run, "Waits for GitHub").await?;
-                        continue;
-                    }
-                    Err(error) => {
-                        self.failed_step(run).await;
-                        return Err(Ending::Failed(format!(
-                            "GitHub refused the merge: {error:#}"
-                        )));
-                    }
-                },
+                }
                 Landing::Look(reason) => return Ok(Ending::Look(reason)),
                 Landing::Wait(reason) => {
                     tracing::info!(issue = run.number, pr, reason, "does not land");

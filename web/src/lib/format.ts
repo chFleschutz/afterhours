@@ -53,6 +53,11 @@ export function count(value: number): string {
   return NUMBERS.format(value);
 }
 
+/** `Both`, `All 3`: every one of `value` things, for two or more. */
+export function every(value: number): string {
+  return value === 2 ? 'Both' : `All ${count(value)}`;
+}
+
 export function plural(value: number, one: string, many = `${one}s`): string {
   return `${count(value)} ${value === 1 ? one : many}`;
 }
@@ -90,10 +95,10 @@ export function stepName(step: Step): string {
   return STEPS[step] ?? capital(String(step));
 }
 
-/** `Review: Edit forces.cppm`; what it waits for says it alone. */
+/** `Review: Edit forces.cppm`; what the driver does itself, or waits for, says it alone. */
 export function doing(step: Step, now: string | null): string {
   if (!now) return stepName(step);
-  return /^(Waits|Prepares)\b/.test(now) ? now : `${stepName(step)}: ${now}`;
+  return /^(Waits|Prepares|Goes)\b/.test(now) ? now : `${stepName(step)}: ${now}`;
 }
 
 /** Whether the app opens this link; it opens nothing but GitHub and Claude. */

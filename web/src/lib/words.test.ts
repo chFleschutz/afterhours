@@ -35,6 +35,9 @@ test('a milestone that is not on says what can run', () => {
   expect(text(phaseLine(milestone('M1: A', issues, { total: 3, can_run: 3 }), 'off'))).toBe(
     'All 3 can run. They become one pull request that you merge.',
   );
+  expect(text(phaseLine(milestone('M1: A', [is(1, 'idle'), is(2, 'idle')], { total: 2, can_run: 2 }), 'off'))).toBe(
+    'Both can run. They become one pull request that you merge.',
+  );
   expect(text(phaseLine(milestone('M1: A', issues, { total: 3, can_run: 1, need_decision: 2 }), 'off'))).toBe(
     '1 of 3 can run. 2 need a decision from you first.',
   );
@@ -61,7 +64,7 @@ test('a milestone that is off names what waits for the owner in it', () => {
 
 test('a milestone that is off with all issues in still has its last tests to run', () => {
   const all = milestone('M1: A', [is(1, 'landed'), is(2, 'landed')], { total: 2, landed: 2, actions: ['run', 'discard'] });
-  expect(text(phaseLine(all, 'off'))).toBe('All 2 issues are done. Only the last tests are left. You get one pull request after them.');
+  expect(text(phaseLine(all, 'off'))).toBe('Both issues are done. Only the last tests are left. You get one pull request after them.');
 });
 
 test('a merged milestone promises nothing about its folders, one may be kept', () => {
@@ -76,8 +79,26 @@ test('a milestone that cannot run says why and nothing else', () => {
 test('a milestone at work names in amber only what waits for the owner', () => {
   const issues = [is(1, 'landed'), is(2, 'question'), is(3, 'working'), is(4, 'failed'), is(5, 'decision')];
   const line = phaseLine(milestone('M1: A', issues, { phase: 'working', total: 5, landed: 1 }), 'working');
-  expect(text(line)).toBe('1 working, 1 of 5 done, 1 asks you, 1 failed, 1 needs a decision. You get one pull request when all are done.');
+  expect(text(line)).toBe('1 working, 1 of 5 done, 1 asks you, 1 failed, 1 needs a decision. The rest goes on, and you get one pull request.');
   expect(amber(line)).toEqual(['1 asks you']);
+});
+
+test('a milestone in which only the owner can go on does not say that the rest goes on', () => {
+  const line = (issues: IssueRow[], can_run = 0) => text(phaseLine(milestone('M1: A', issues, { phase: 'working', total: issues.length, can_run }), 'working'));
+  expect(line([is(1, 'question')])).toBe('Nothing runs right now, 0 of 1 done, 1 asks you. You get one pull request when all are done.');
+  expect(line([is(1, 'failed'), is(2, 'waiting')])).toBe('Nothing runs right now, 0 of 2 done, 1 failed. You get one pull request when all are done.');
+  // The other one waits for a place.
+  expect(line([is(1, 'question'), is(2, 'next')], 1)).toBe('Nothing runs right now, 0 of 2 done, 1 asks you. The rest goes on, and you get one pull request.');
+});
+
+test('a milestone that was ready says why it works again', () => {
+  const one = milestone('M1: A', [is(1, 'landed')], { phase: 'finishing', total: 1, landed: 1, pr: pr(9, { conflicts: true }) });
+  for (const status of ['next', 'working'] as const) {
+    expect(text(phaseLine({ ...one, own: is(9, status) }, 'working'))).toBe(
+      'Its one issue is done. Its pull request conflicts with main now. A session solves that and tests it again.',
+    );
+  }
+  expect(text(phaseLine({ ...one, own: is(9, 'question') }, 'working'))).toBe('Its one issue is done. Its pull request asks you something.');
 });
 
 test('a pause is said before anything else', () => {
@@ -108,6 +129,16 @@ test('a milestone that is ready says what the owner should know before the merge
   expect(text(phaseLine(ready, 'off'))).toBe('All 10 issues are done. Checks passed. 85 files, +9,715 −460.');
   const worse = phaseLine({ ...ready, landed: 8, pr: pr(9, { conflicts: true, checks: 'none', open_threads: 1 }) }, 'off');
   expect(text(worse)).toBe('8 of 10 issues are done. Conflicts with main. No checks. 1 review comment is open. 7 files, +214 −38.');
+});
+
+test('a milestone that is ready says why some of its issues are not in it', () => {
+  const blocked = { reason: 'Waits for #20, which is not switched on' };
+  const issues = [is(1, 'landed'), is(2, 'failed'), is(3, 'waiting', blocked), is(4, 'idle', blocked), is(5, 'decision')];
+  const line = (rows: IssueRow[]) => text(phaseLine(milestone('M1: A', rows, { phase: 'ready', total: rows.length, landed: 1, pr: pr(9) }), 'working'));
+  expect(line(issues)).toBe(
+    '1 of 5 issues is done. Not in it: 1 failed, 1 needs a decision, 2 wait for something else. Checks passed. 7 files, +214 −38.',
+  );
+  expect(line(issues.slice(0, 2))).toBe('1 of 2 issues is done. Not in it: 1 failed. Checks passed. 7 files, +214 −38.');
 });
 
 test('the strip fills from the left', () => {

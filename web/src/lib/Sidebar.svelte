@@ -53,8 +53,8 @@
         keyOf(milestonePlace(project, milestone)),
         ...first(next(project, milestone)).map((issue) => keyOf(issuePlace(project, issue))),
       ]),
-      ...listed(project).map((issue) => keyOf(issuePlace(project, issue))),
       keyOf({ project: project.id, kind: 'loose' }),
+      ...listed(project).map((issue) => keyOf(issuePlace(project, issue))),
     ]),
   ]);
   /** The Tab key stops at one row, the arrows go through all of them. */
@@ -201,16 +201,17 @@
           <button class="rest" onclick={() => app.go(at)}>{waiting.length - FEW} more</button>
         {/if}
       {/each}
+      <!-- Right under a milestone they would look like issues of it. -->
+      {#if rest(project).length > FEW || (rest(project).length > 0 && project.milestones.length > 0)}
+        {@const loose = { project: project.id, kind: 'loose' } as Place}
+        {@const key = keyOf(loose)}
+        <button class="mile" class:on={key === selected || key === near} aria-current={key === selected} data-row tabindex={key === stop ? 0 : -1} onclick={() => app.go(loose)}>
+          <span class="cut">Without a milestone</span><span class="m">{plural(project.loose.length, 'issue')}</span>
+        </button>
+      {/if}
       {#each listed(project) as issue (issue.number)}
         {@render row(issuePlace(project, issue), markOf(issue), 0, `#${issue.number}`, issue.title, { text: issue.status === 'next' ? 'Next' : '' }, '', true)}
       {/each}
-      {#if rest(project).length > FEW}
-        {@const loose = { project: project.id, kind: 'loose' } as Place}
-        {@const key = keyOf(loose)}
-        <button class="row faint" class:on={key === selected || key === near} aria-current={key === selected} data-row tabindex={key === stop ? 0 : -1} onclick={() => app.go(loose)}>
-          <Glyph mark="idle" /><span class="t">Without a milestone</span><span class="m">{project.loose.length}</span>
-        </button>
-      {/if}
     {/each}
   </nav>
 

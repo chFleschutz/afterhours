@@ -89,7 +89,7 @@ hazardous happens only when it says it is OK to run.
 ## 5. Open the PR
 
 - `git push -u origin <branch>`, then
-  `gh pr create --base main --title "<title>" --body-file <file>`, with the issue's intent as the
+  `gh pr create --base main --title "<title>" --body-file -`, with the issue's intent as the
   title. The body:
 
   ```

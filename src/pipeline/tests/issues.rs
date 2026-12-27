@@ -3,7 +3,7 @@
 use super::*;
 use crate::github::MergeState;
 use crate::pipeline::job::MAX_FIX_CI;
-use crate::pipeline::run::{MAX_FETCHES, is_fetch};
+use crate::pipeline::run::{HUNG, MAX_FETCHES, is_fetch};
 use crate::state::{PAUSED_AFTER_FAILURES, STOPPED_BY_OWNER, STOPPED_WITH_QUESTION};
 use crate::worktree::Workspace;
 
@@ -128,6 +128,34 @@ async fn an_implement_session_without_a_pr_or_a_question_fails() {
         1,
         "not taken again before the owner says"
     );
+}
+
+#[tokio::test]
+async fn a_session_that_hung_on_its_own_command_says_so() {
+    let mut world = World::new("issue-hung", vec![issue(1)]);
+    let end = End::Completed {
+        result: "The tests still run".to_owned(),
+        cut: true,
+    };
+    world.say(1, "implement", Script::Outcome(ends("s", end)));
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.reasons(), [HUNG]);
+}
+
+#[tokio::test]
+async fn a_server_that_a_session_left_open_does_not_undo_its_pr() {
+    let mut world = World::new("issue-server", vec![issue(1)]);
+    let github = Arc::clone(&world.github);
+    let work = move || implement(&github, 1, "Open the PR against `milestone/m1`");
+    let end = End::Completed {
+        result: "ok".to_owned(),
+        cut: true,
+    };
+    let script = Script::Then(ends("s", end), Box::new(work));
+    world.say(1, "implement", script);
+    world.run().await;
+    world.until_landed(1).await;
 }
 
 #[tokio::test]
@@ -584,6 +612,7 @@ async fn a_pr_whose_review_did_not_happen_does_not_land() {
     let mut world = World::new("review-not-done", vec![issue(1)]);
     let end = End::Completed {
         result: "Review not done: the code-review skill is switched off.".to_owned(),
+        cut: false,
     };
     world.say(1, "review", Script::Outcome(ends("s-review", end)));
     world.run().await;

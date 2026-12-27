@@ -1,4 +1,4 @@
-import { capital, count, numbers, plural, prSize, sentence, stepName } from './format';
+import { capital, count, every, numbers, plural, prSize, sentence, stepName } from './format';
 import type { Action } from './types/Action';
 import type { Activity } from './types/Activity';
 import type { Decision } from './types/Decision';
@@ -139,7 +139,7 @@ export function phaseLine(milestone: Milestone, activity: Activity): Part[] {
       ? `${landed} of ${total} issues ${landed === 1 ? 'is' : 'are'} done.`
       : total === 1
         ? 'Its one issue is done.'
-        : `All ${total > 0 ? `${count(total)} ` : ''}issues are done.`;
+        : `${total > 0 ? every(total) : 'All'} issues are done.`;
   const pieces: Part[] = [];
   const say = (text: string, tone?: Part['tone']) => pieces.push({ text, tone });
 
@@ -156,16 +156,23 @@ export function phaseLine(milestone: Milestone, activity: Activity): Part[] {
         say(working > 0 ? `${count(working)} working` : 'Nothing runs right now', 'strong');
         say(`, ${inside}`);
       }
-      for (const part of waits(rows)) {
+      const waiting = waits(rows);
+      for (const part of waiting) {
         say(', ');
         say(part.text, part.tone);
       }
       say('.');
-      if (on && !rests(activity)) say(' You get one pull request when all are done.');
+      if (!on || rests(activity)) break;
+      // As long as something can go on, the PR does not wait for the owner's answers.
+      if (waiting.length > 0 && (working > 0 || milestone.can_run > 0)) say(' The rest goes on, and you get one pull request.');
+      else say(' You get one pull request when all are done.');
       break;
     case 'finishing':
       say(landed >= total ? all : `${all} The rest needs you.`, 'strong');
-      if (own && toneOf(own.status) !== 'work') {
+      if (pr?.conflicts && own && (own.status === 'next' || own.status === 'working')) {
+        // It was ready until something else went into the default branch.
+        say(` Its pull request conflicts with ${pr.into} now. A session solves that and tests it again.`);
+      } else if (own && toneOf(own.status) !== 'work') {
         say(' Its pull request ');
         const word = { question: 'asks you something', failed: 'failed', look: 'needs a look' } as Partial<Record<Status, string>>;
         if (own.status in word) say(word[own.status]!, own.status === 'failed' ? 'bad' : 'you');
@@ -180,6 +187,11 @@ export function phaseLine(milestone: Milestone, activity: Activity): Part[] {
       break;
     case 'ready':
       say(all, 'strong');
+      for (const [index, part] of leftOut(issues).entries()) {
+        say(index === 0 ? ' Not in it: ' : ', ');
+        say(part.text, part.tone);
+      }
+      if (leftOut(issues).length > 0) say('.');
       if (pr) pieces.push(...prLine(pr));
       break;
     case 'merged':
@@ -199,7 +211,7 @@ export function phaseLine(milestone: Milestone, activity: Activity): Part[] {
         say(' You get one pull request after them.');
         break;
       }
-      if (able >= left && left > 0) say(left === 1 ? '1 issue can run.' : `All ${count(left)} can run.`, 'strong');
+      if (able >= left && left > 0) say(left === 1 ? '1 issue can run.' : `${every(left)} can run.`, 'strong');
       else say(able > 0 ? `${able} of ${left} can run.` : 'Nothing can run yet.', 'strong');
       const number = (status: Status) => issues.filter((row) => row.status === status).length;
       const rest = asking(issues);
@@ -257,6 +269,12 @@ function asking(rows: IssueRow[]): Part[] {
 function waits(rows: IssueRow[]): Part[] {
   const decide = rows.filter((row) => row.status === 'decision').length;
   return decide > 0 ? [...asking(rows), { text: `${decide} ${decide === 1 ? 'needs' : 'need'} a decision` }] : asking(rows);
+}
+
+/** The same with what waits for an issue that is not done, such as one of another milestone. */
+function leftOut(rows: IssueRow[]): Part[] {
+  const others = rows.filter((row) => row.status === 'waiting' || (row.status === 'idle' && row.reason !== null)).length;
+  return others > 0 ? [...waits(rows), { text: `${others} ${others === 1 ? 'waits' : 'wait'} for something else` }] : waits(rows);
 }
 
 /** What the owner should know about a PR before the merge, after `All 10 issues are done.` */

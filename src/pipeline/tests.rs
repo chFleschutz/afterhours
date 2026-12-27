@@ -99,6 +99,7 @@ fn completed(session: &str) -> runner::Outcome {
         session,
         End::Completed {
             result: "ok".to_owned(),
+            cut: false,
         },
     )
 }

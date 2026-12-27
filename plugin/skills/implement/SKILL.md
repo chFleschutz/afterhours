@@ -34,9 +34,12 @@ skill says to stop.
 - **Never rename the branch.** afterhours made the worktree and named the branch. Work in the
   current directory on the current branch, and leave both there: the review goes on in them.
 - **Every stop without a PR:** unassign (`gh issue edit <n> --remove-assignee @me`), comment on the
-  issue (`gh issue comment <n> --body-file <file>`) with the question, the options and your
+  issue (`gh issue comment <n> --body-file -`) with the question, the options and your
   recommendation, and add the label (`gh issue edit <n> --add-label needs-design`). afterhours shows
   the owner your comment and lets this session go on with the answer. Then end the session.
+- **Give `gh` your texts on standard input:** `--body-file -` with a quoted heredoc (`<<'EOF'`). A
+  temporary file would have to be deleted again, and Claude Code refuses an `rm -rf` whose target it
+  cannot work out, with everything else in that command.
 - **Mark what you post.** You post from the owner's account, so end every comment with a line
   `<!-- afterhours -->` (GitHub does not show it). A comment with that mark was written by a
   session, never by the owner: only `Decided with the owner:` passes on what they said.
@@ -44,6 +47,10 @@ skill says to stop.
   repository: an untracked file keeps the worktree from being removed after the merge. Before your
   last message, stop every server, watcher and other background program you started, and only those:
   the session does not end while they run.
+- **Wait for a command by its own end.** Run a long one with a timeout, or in the background and go on
+  when you are told that it ended; put what has to follow it in the same command, after `&&`. Never
+  loop until a line shows up in a log (`until grep …`): if that line never comes, this session hangs
+  until its time is up, and its step has failed.
 
 ## 1. Go or no-go, then claim
 
@@ -121,7 +128,7 @@ skill says to stop.
 ## 4. Push and open the PR
 
 - `git push -u origin <branch>`, then
-  `gh pr create --base <base branch> --title "<title>" --body-file <file>`. Title: the issue's
+  `gh pr create --base <base branch> --title "<title>" --body-file -`. Title: the issue's
   intent in one line.
 - Body, readable at a glance next to the diff (follow the project's PR template if it has one):
 
@@ -166,4 +173,5 @@ skill says to stop.
 - Without `auto`, watch the checks of the head commit too, and fix what is red with new commits. If
   it is still red after 3 tries, say on the PR what fails and what you tried.
 
-Your last message names the PR's URL, or the question you stopped with, and anything not verified.
+Your last message names the PR's URL and anything not verified. After a stop it is one sentence that
+says so and does not repeat the question: afterhours shows the owner your comment right below it.

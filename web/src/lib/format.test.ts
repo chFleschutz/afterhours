@@ -55,6 +55,7 @@ test('the reasons of the app become sentences', () => {
 test('a step says what it does, and what it waits for without the step', () => {
   expect(doing('review', 'Edit forces.cppm')).toBe('Review: Edit forces.cppm');
   expect(doing('ci', 'Waits for CI')).toBe('Waits for CI');
+  expect(doing('ci', 'Goes into its milestone')).toBe('Goes into its milestone');
   expect(doing('implement', null)).toBe('Implement');
   expect(doing('finish', 'Bash ctest')).toBe('Last tests: Bash ctest');
 });

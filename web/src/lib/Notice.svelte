@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app } from './app.svelte';
   import { keyOf } from './place';
+  import Title from './Title.svelte';
 
   // What the app answered to the last thing the owner did in this pane, or a question before
   // something that cannot be taken back.
@@ -9,7 +10,7 @@
 
 {#if notice}
   <div class="notice" class:failed={notice.kind !== null && notice.kind !== 'confirm'} role="alert">
-    <p>{notice.text}</p>
+    <p><Title text={notice.text} /></p>
     <div class="buttons">
       {#if notice.again}
         <button class="b s" class:y={notice.kind === 'confirm'} onclick={notice.again.does} disabled={app.pending !== null}>{notice.again.label}</button>
