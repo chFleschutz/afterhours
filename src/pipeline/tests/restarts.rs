@@ -560,6 +560,31 @@ async fn a_draft_whose_last_session_was_done_gets_ready_without_another() {
 }
 
 #[tokio::test]
+async fn a_partial_draft_whose_last_session_was_done_stays_one_after_a_restart() {
+    let mut parked = issue(3);
+    parked.labels = vec![NEEDS_DESIGN.to_owned()];
+    let mut world = World::new("own-partial-cut", vec![landed(1), parked]);
+    world.keep(|kept| kept.rounds[0].pr = Some(50));
+    world.went_through(1);
+    world.draft();
+    world.cut_off(50, Step::Finish, Some("s-finish"), DONE);
+    world.start().await;
+    world.until_partial().await;
+    assert!(world.calls().is_empty());
+    assert!(world.github.pr(50).draft);
+    // No wait for the checks is in the run log: it would look as if they had passed.
+    assert_eq!(world.steps(50), [(Step::Finish, 1, DONE)]);
+    // It waits over the next restart too.
+    world.restart().await;
+    world.nothing_more().await;
+    assert!(world.calls().is_empty());
+    assert_eq!(
+        world.turns(),
+        [(Subject::Milestone("M1".to_owned()), TurnKind::Look)]
+    );
+}
+
+#[tokio::test]
 async fn green_checks_that_were_not_noted_are_looked_at_again() {
     for (log, outcome) in [("own-ci-cut", None), ("own-ci-green", DONE)] {
         let mut world = World::new(log, vec![landed(1)]);

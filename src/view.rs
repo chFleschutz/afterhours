@@ -703,7 +703,10 @@ impl<'a> Eye<'a> {
     fn is_ready(&self, round: &Round) -> bool {
         let entry = Entry::Milestone(round.milestone.clone());
         let begins = self.takes_new() && self.is_due(round);
-        round.is_ready(self.snapshot) && !self.own_runs(&entry) && !begins
+        // One that was no draft when its own work ended would look ready.
+        let asks = round.pr_in(self.snapshot);
+        let asks = asks.and_then(|pr| self.item(pr.number, &[ItemKind::Look]));
+        round.is_ready(self.snapshot) && !self.own_runs(&entry) && !begins && asks.is_none()
     }
 
     /// The project is not paused: what can start does.
@@ -742,6 +745,13 @@ impl<'a> Eye<'a> {
         }
         if let Some(item) = self.item(number, &[ItemKind::Question, ItemKind::Failed]) {
             return item.into();
+        }
+        // Once nothing is missing there is nothing to decide: its own work comes next, as soon
+        // as the milestone is on.
+        if let Some(item) = self.item(number, &[ItemKind::Look])
+            && let Some(partial) = picker::contents(round, self.snapshot).partial()
+        {
+            return Stand::from(item).because(partial.reason());
         }
         let last = self.steps(number).last();
         let ended = last.and_then(|last| last.ended_at);
@@ -954,6 +964,7 @@ impl<'a> Eye<'a> {
                 [Action::Continue].into_iter().chain(dismiss).collect()
             }
             Status::Stopped | Status::Decision => vec![Action::Continue],
+            Status::Look => vec![Action::LandAnyway, Action::RequestChanges],
             Status::Ready => vec![Action::Merge, Action::RequestChanges],
             _ => Vec::new(),
         };
@@ -1132,6 +1143,7 @@ impl<'a> Eye<'a> {
         let still = !on || self.scene.kept.run_state == RunState::Paused;
         [
             (Action::Merge, ready),
+            (Action::LandAnyway, own(Action::LandAnyway)),
             (Action::RequestChanges, is(Phase::Ready)),
             (Action::Ask, is(Phase::Ready) && own(Action::Ask)),
             (Action::Run, run),
@@ -2329,7 +2341,7 @@ mod tests {
 
     #[test]
     fn a_milestone_is_ready_once_its_own_work_is_through() {
-        let ready = world(vec![mine(1), labelled(2, NEEDS_DESIGN)])
+        let ready = world(vec![mine(1), labelled(2, IDEA)])
             .landed(1, 700)
             .finished();
         let milestone = ready.milestone();
@@ -2357,6 +2369,44 @@ mod tests {
         assert_ne!(pushed.milestone().phase, Phase::Ready);
         let asked = ready.kept(|kept| kept.rounds[0].changes_asked = true);
         assert_eq!(asked.milestone().phase, Phase::Finishing);
+    }
+
+    /// #1 landed, #2 waits for an answer, and the own work is through.
+    fn partial() -> World {
+        let world = world(vec![mine(1), labelled(2, NEEDS_DESIGN)])
+            .landed(1, 700)
+            .round_pr(|pr| pr.draft = true)
+            .ran(PR, Step::Finish, Some(Outcome::Done))
+            .item(PR, ItemKind::Look, "1 of 2 issues are in it");
+        world.kept(|kept| kept.rounds[0].finished_head = Some("r0".to_owned()))
+    }
+
+    #[test]
+    fn a_milestone_with_issues_missing_needs_a_look_and_can_be_taken_as_it_is() {
+        // Also where GitHub has no drafts and the PR looks ready.
+        let no_drafts = partial().change(|world| world.read.prs.last_mut().unwrap().draft = false);
+        for world in [partial(), no_drafts] {
+            let milestone = world.milestone();
+            assert_eq!(milestone.phase, Phase::Finishing);
+            assert_eq!(milestone.actions, [Action::LandAnyway, Action::Pause]);
+            let own = milestone.own.unwrap();
+            assert_eq!(says(&own), is(Status::Look, "1 of 2 issues are in it"));
+            let accept = [Action::LandAnyway, Action::RequestChanges];
+            assert_eq!(own.actions, and_session(&accept));
+            let turns: Vec<_> = world.turns().iter().map(|turn| turn.kind).collect();
+            assert_eq!(turns, [TurnKind::Look]);
+        }
+        // The counts are those of now.
+        let more = partial().change(|world| {
+            let joined = labelled(3, NEEDS_DESIGN);
+            world.read.issues.push(joined);
+        });
+        assert_eq!(says(&more.own()).1, "1 of 3 issues are in it");
+        // With nothing missing any more its own work goes on by itself.
+        let whole = partial().change(|world| world.read.issues.retain(|issue| issue.number != 2));
+        assert_eq!(whole.own().status, Status::Next);
+        assert_eq!(whole.turns(), []);
+        assert!(!whole.milestone().actions.contains(&Action::LandAnyway));
     }
 
     #[test]

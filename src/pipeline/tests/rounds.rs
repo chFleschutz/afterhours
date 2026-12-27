@@ -310,7 +310,7 @@ async fn a_conflict_with_main_is_resolved_before_the_next_issue_starts() {
     let own = at(&format!("/afterhours:finish {PR}"));
     assert!(own < at("/afterhours:implement 3 auto"), "{prompts:?}");
     assert_eq!(world.count_of(&catch_up()), 1, "one try per head");
-    assert!(world.reasons().is_empty());
+    assert!(world.reasons().is_empty(), "the driver goes on by itself");
 }
 
 #[tokio::test]
@@ -751,31 +751,229 @@ async fn own_work_that_asks_goes_on_with_the_owners_answer() {
     assert!(!world.round().changes_asked);
 }
 
-#[tokio::test]
-async fn an_issue_answered_after_the_pr_was_ready_lands_and_the_own_work_comes_again() {
-    let mut world = World::new("own-again", vec![issue(1), issue(3)]);
+/// The milestone's own turn.
+fn m1_needs(kind: TurnKind) -> (Subject, TurnKind) {
+    (Subject::Milestone("M1".to_owned()), kind)
+}
+
+/// #1 landed, and #3 waits for the owner's answer.
+async fn partial(log: &str) -> World {
+    let mut world = World::new(log, vec![issue(1), issue(3)]);
     world.asks(3);
     world.run().await;
+    world.until_partial().await;
+    world
+}
+
+#[tokio::test]
+async fn a_milestones_pr_stays_a_draft_while_issues_of_it_are_missing() {
+    let world = partial("partial").await;
+    let pr = world.github.pr(PR);
+    assert!(pr.draft);
+    assert_eq!(pr.title, "M1 (1 of 2 issues)");
+    let begin = "<!-- afterhours:issues -->\n**Partial:** 1 of 2 issues are in it.\n";
+    assert!(pr.body.contains(begin), "{}", pr.body);
+    let item = world.state().kept.item(PR, ItemKind::Look).cloned();
+    assert_eq!(item.unwrap().reason, "1 of 2 issues are in it");
+    let turns = [
+        (Subject::Issue(3), TurnKind::Question),
+        m1_needs(TurnKind::Look),
+    ];
+    let same = |world: &World| turns.iter().all(|turn| world.turns().contains(turn));
+    assert!(
+        same(&world) && world.turns().len() == 2,
+        "{:?}",
+        world.turns()
+    );
+
+    // Whatever its checks say, nothing begins on this head again.
+    world.github.edit_pr(PR, |pr| pr.ci = CiStatus::Failure);
+    world.nothing_more().await;
+    assert!(
+        same(&world) && world.turns().len() == 2,
+        "{:?}",
+        world.turns()
+    );
+    assert_eq!(world.steps(PR), [(Step::Finish, 1, DONE)]);
+    assert!(world.github.pr(PR).draft);
+}
+
+#[tokio::test]
+async fn a_partial_milestone_does_not_wait_for_the_checks_of_its_draft() {
+    let mut world = World::new("partial-checks", vec![issue(1), issue(3)]);
+    world.asks(3);
+    world.does(PR, "finish", |github| {
+        github.edit_pr(PR, |pr| pr.ci = CiStatus::None);
+    });
+    world.run().await;
+    world.until_partial().await;
+    let state = world.state();
+    assert!(
+        !state.kept.no_checks.default,
+        "that says nothing about main"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_milestone_the_owner_takes_as_it_is_gets_ready() {
+    let world = partial("partial-accept").await;
+    let text = world.refuses(Act::LandAnyway { issue: 7 }).await;
+    assert_eq!(text, "#7 has no PR to land.");
+    world.act(Act::LandAnyway { issue: PR }).await;
     world.until_ready().await;
-    let pr = world.round().pr.unwrap();
+    let pr = world.github.pr(PR);
+    assert!(!pr.draft);
+    assert_eq!(pr.title, "M1 (1 of 2 issues)", "it still says so");
+    assert!(pr.body.contains("**Partial:** 1 of 2"), "{}", pr.body);
+    assert!(world.turns().contains(&m1_needs(TurnKind::Merge)));
+    assert!(!world.turns().contains(&m1_needs(TurnKind::Look)));
+    assert_eq!(world.count(PR, "finish"), 1, "no other session");
+    let steps = [(Step::Finish, 1, DONE), (Step::Ci, 1, DONE)];
+    assert_eq!(world.steps(PR), steps, "the checks were waited for");
+    let text = world.refuses(Act::LandAnyway { issue: PR }).await;
+    assert_eq!(text, format!("#{PR} does not wait for you."));
+}
+
+#[tokio::test]
+async fn an_issue_answered_while_the_pr_is_a_draft_completes_the_milestone() {
+    let world = partial("own-again").await;
     let first = world.branch_head();
-    assert!(world.github.pr(pr).body.contains("Waits for your answer"));
-    assert_eq!(world.github.pr(pr).title, "M1 (1 of 2 issues)");
+    assert!(world.github.pr(PR).body.contains("Waits for your answer"));
 
     world.act(go_on(3)).await;
     world.until_landed(3).await;
     world.until_ready().await;
     let second = world.branch_head();
     assert_ne!(first, second);
-    assert_eq!(world.round().finished_head, Some(second));
-    assert_eq!(world.round().pr, Some(pr), "the same PR");
-    assert_eq!(world.count(pr, "finish"), 2);
-    assert_eq!(world.github.pr(pr).title, "M1");
-    let body = world.github.pr(pr).body;
+    let round = world.round();
+    assert_eq!(round.finished_head, Some(second));
+    assert_eq!((round.pr, round.accepted), (Some(PR), false), "the same PR");
+    assert_eq!(world.count(PR, "finish"), 2);
+    let pr = world.github.pr(PR);
+    assert_eq!((pr.title.as_str(), pr.draft), ("M1", false));
+    let body = pr.body;
     assert!(
-        body.contains("Closes #1") && body.contains("Closes #3"),
+        body.contains("Closes #1") && body.contains("Closes #3") && !body.contains("Partial"),
         "{body}"
     );
+    assert_eq!(world.turns(), [m1_needs(TurnKind::Merge)]);
+}
+
+#[tokio::test]
+async fn a_milestone_whose_missing_issue_closes_gets_ready_without_a_session() {
+    for (log, drafts) in [("partial-closed", true), ("partial-no-drafts", false)] {
+        let world = partial(log).await;
+        // Where GitHub has no drafts, only the driver knows that it is not ready.
+        world.github.edit_pr(PR, |pr| pr.draft = drafts);
+        world.nothing_more().await;
+        assert!(!world.turns().contains(&m1_needs(TurnKind::Merge)), "{log}");
+        world.github.edit(3, |issue| issue.open = false);
+        world
+            .until("the last wait for its checks", |state| {
+                let steps = state.steps.get(&PR);
+                steps.is_some_and(|steps| steps.last().unwrap().step == Step::Ci)
+            })
+            .await;
+        world.until_ready().await;
+        assert_eq!(world.turns(), [m1_needs(TurnKind::Merge)], "{log}");
+        assert_eq!(world.github.pr(PR).title, "M1");
+        assert_eq!(world.count(PR, "finish"), 1);
+    }
+}
+
+#[tokio::test]
+async fn changes_asked_for_on_a_partial_milestone_need_a_look_again() {
+    let world = partial("partial-changes").await;
+    world.act(go_on_with(PR, "Rename it")).await;
+    world.until_sessions(PR, "finish", 2).await;
+    world.until_partial().await;
+    assert!(world.github.pr(PR).draft);
+    world.nothing_more().await;
+    assert_eq!(world.count(PR, "finish"), 2);
+}
+
+#[tokio::test]
+async fn what_landed_before_the_owner_accepts_still_gets_its_last_tests() {
+    let world = partial("partial-accept-late").await;
+    // Switched off, the milestone does nothing about it by itself.
+    let off = Act::Pause {
+        milestone: "M1".to_owned(),
+    };
+    world.act(off).await;
+    world.github.push(ROUND, "newer");
+    world
+        .until("the new head", |state| {
+            let read = state.snapshot.as_ref().unwrap();
+            read.branches[ROUND].head == "newer"
+        })
+        .await;
+    world.act(Act::LandAnyway { issue: PR }).await;
+    world.until_ready().await;
+    assert_eq!(world.count(PR, "finish"), 2, "its checks are not enough");
+    assert_eq!(world.round().finished_head.as_deref(), Some("newer"));
+}
+
+#[tokio::test]
+async fn a_partial_milestone_asks_again_when_what_could_go_on_did_not_land() {
+    let world = partial("partial-again").await;
+    let github = Arc::clone(&world.github);
+    // The owner answers #3 while the session on the PR works, which then has nothing to push.
+    world.say(PR, "finish", Script::UntilTold(completed("finish-102")));
+    world.act(go_on_with(PR, "Rename it")).await;
+    world.until_sessions(PR, "finish", 2).await;
+    world.asks(3);
+    world.act(go_on(3)).await;
+    world.act(say_to(PR, "go on")).await;
+    world.until_sessions(3, "implement", 2).await;
+    world.until_partial().await;
+    assert!(github.pr(PR).draft);
+    assert!(world.turns().contains(&m1_needs(TurnKind::Look)));
+}
+
+#[tokio::test]
+async fn a_partial_milestone_that_conflicts_gets_one_session_not_one_after_the_other() {
+    for (log, resolves) in [("partial-conflict", false), ("partial-resolved", true)] {
+        let mut world = World::new(log, vec![issue(1), issue(3)]);
+        world.asks(3);
+        world.does(PR, "finish", |github| {
+            github.edit_pr(PR, |pr| pr.merge_state = MergeState::Dirty);
+        });
+        if !resolves {
+            world.does(PR, "ci", |_| {});
+        }
+        world.run().await;
+        if resolves {
+            world.until_partial().await;
+        } else {
+            world.until_ended(PR, Outcome::Failed).await;
+        }
+        world.nothing_more().await;
+        assert_eq!((world.count(PR, "finish"), world.count(PR, "ci")), (1, 1));
+        assert!(world.github.pr(PR).draft, "{log}");
+    }
+}
+
+#[tokio::test]
+async fn a_ready_pr_the_owner_merges_stays_ready_though_an_issue_joined() {
+    let mut joined = issue(3);
+    joined.labels = vec![NEEDS_DESIGN.to_owned()];
+    let mut world = World::new("partial-merge", vec![landed(1), joined]);
+    world.round_is_ready();
+    // What the merge leaves behind when GitHub wants the branch up to date first.
+    world.keep(|kept| {
+        kept.rounds[0].pr = Some(50);
+        kept.rounds[0].finished_head = Some("before".to_owned());
+        kept.rounds[0].updated = true;
+    });
+    world.start().await;
+    world
+        .until("the checks to pass again", |state| {
+            state.kept.rounds[0].finished_head.as_deref() == Some("r1")
+        })
+        .await;
+    world.until_ready().await;
+    assert_eq!(world.count(50, "finish"), 0);
+    assert!(world.reasons().is_empty());
 }
 
 #[tokio::test]
@@ -1390,18 +1588,7 @@ async fn nothing_lands_in_a_milestone_that_merged_meanwhile() {
     // It waits for the owner's own merge now.
     let pr = world.github.pr(102);
     assert_eq!((pr.state, pr.base_branch.as_str()), (PrState::Open, "main"));
-    let state = world.state();
-    let about = crate::view::About {
-        repo: "o/r",
-        owner: OWNER,
-        left_at: None,
-    };
-    let turns = crate::view::turns(&state, &crate::view::project(&state, &about));
-    let turns: Vec<_> = turns
-        .iter()
-        .map(|turn| (&turn.subject, turn.kind))
-        .collect();
-    assert_eq!(turns, [(&Subject::Issue(2), TurnKind::Merge)]);
+    assert_eq!(world.turns(), [(Subject::Issue(2), TurnKind::Merge)]);
 }
 
 #[tokio::test]

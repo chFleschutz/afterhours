@@ -263,7 +263,11 @@ export function fake(): Core {
         break;
       }
       case 'land_anyway':
-        if (row) through(project, row);
+        if (row && project.milestones.some((other) => other.own === row)) {
+          // Its checks come first.
+          begin(row, 'ci');
+          heartbeat ??= setInterval(beat, BEAT_MS);
+        } else if (row) through(project, row);
         break;
       case 'take':
         if (row) Object.assign(row, { status: 'idle', reason: null });
@@ -457,6 +461,7 @@ export function derive(world: Scene) {
       const isOn = ['working', 'finishing'].includes(milestone.phase);
       const rests = project.activity === 'paused' || project.activity === 'pausing';
       if (!milestone.refused && (isOn ? rests : milestone.phase === 'off' && milestone.can_run > 0)) milestone.actions.push('run');
+      if (milestone.own?.actions.includes('land_anyway')) milestone.actions.push('land_anyway');
       if (isOn) milestone.actions.push('pause');
       if (isOn && project.activity === 'paused') milestone.actions.push('discard');
       if (milestone.phase === 'ready') milestone.actions.push('merge', 'request_changes', 'discard');
@@ -487,7 +492,7 @@ function actionsOf(row: IssueRow, own: boolean): Action[] {
     case 'failed':
       return ['continue', 'ask', 'dismiss', ...session];
     case 'look':
-      return ['continue', 'ask', 'land_anyway', ...session];
+      return own ? ['land_anyway', 'request_changes', 'ask', ...session] : ['continue', 'ask', 'land_anyway', ...session];
     case 'ready':
       return ['merge', 'request_changes', 'ask', ...session];
     case 'stopped':

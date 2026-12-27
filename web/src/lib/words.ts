@@ -113,7 +113,12 @@ export function milestoneRuns(milestone: Milestone, project: Project): string {
   return `${name} runs${rests(project.activity) ? ` and ${works}` : ''}. You can close the window, the work goes on.`;
 }
 
-/** The same for an issue by itself. One that waits for another only starts after that. */
+/** Said when the owner takes a milestone's pull request though issues are missing. */
+export function takenAsItIs(name: string, project: Project): string {
+  return `${name} is accepted as it is. Its checks run${onceResumed(project)}, then it is your turn to merge.`;
+}
+
+/** The same as `milestoneRuns` for an issue by itself. One that waits for another only starts after that. */
 export function issueRuns(row: IssueRow, project: Project): string {
   const runs = row.reason
     ? `#${row.number} is on. ${sentence(row.reason)} Then it starts by itself.`

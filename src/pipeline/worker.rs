@@ -29,7 +29,7 @@ use crate::github::{
 use crate::landing::{self, Landing};
 use crate::machine::Machine;
 use crate::model::Step;
-use crate::picker::{self, Busy, Choice, LastSteps, NEEDS_DESIGN, Scene, open_pr};
+use crate::picker::{self, Busy, Choice, LastSteps, NEEDS_DESIGN, Partial, Scene, open_pr};
 use crate::runner::{KillSignal, KillSwitch, Runner};
 use crate::state::{
     Approval, DriverState, Ending, Entry, Event, ItemKind, Kept, Round, RunState, Running, Switch,
@@ -1318,6 +1318,10 @@ pub(super) fn scene<'a>(
 pub(super) struct RoundText {
     pub title: String,
     pub body: String,
+    /// Issues are missing, and the owner has not taken the round as it is.
+    pub waits: Option<Partial>,
+    /// The driver can go on with some of them by itself.
+    pub goes_on: bool,
 }
 
 impl RoundText {
@@ -1340,12 +1344,16 @@ pub(super) fn round_text(
     let (scene, round) = (scene(state, owner, &log, &[])?, round?);
     let contents = picker::contents(round, scene.snapshot);
     let partial = contents.partial();
+    let entry = Entry::Milestone(round.milestone.clone());
     let why = |issue| (issue, picker::left_out(issue, &scene));
     let open: Vec<_> = contents.open.iter().copied().map(why).collect();
     let no_checks = state.kept.no_checks.round;
     Some(RoundText {
         title: landing::round_title(&round.milestone, partial),
         body: landing::round_body(existing, &contents.landed, &open, no_checks, partial),
+        // One that was only brought up to date for the owner's merge was ready before.
+        waits: partial.filter(|_| !round.accepted && !round.updated),
+        goes_on: state.kept.is_on(&entry) && !picker::can_run(&scene, &entry).is_empty(),
     })
 }
 

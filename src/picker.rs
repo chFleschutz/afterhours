@@ -499,9 +499,17 @@ pub fn own_work_due(round: &Round, scene: &Scene, conflict: bool) -> Option<Due>
     }
     let head = &branch.head;
     if round.finished_head.as_ref() == Some(head) {
+        if !round.accepted && contents(round, snapshot).partial().is_some() {
+            // It waits for more issues, or for the owner to take it as it is.
+            return None;
+        }
+        let pr = pr?;
+        // It was partial, and what was missing is gone: closed, or in no milestone any more. Where
+        // GitHub has no drafts only the item says so.
+        let was_partial = pr.draft || scene.kept.item(pr.number, ItemKind::Look).is_some();
         // A check that came late, or ran again.
-        let red = pr.is_some_and(|pr| pr.head_commit == *head && pr.ci == CiStatus::Failure);
-        return red.then_some(Due::Ci);
+        let red = pr.head_commit == *head && pr.ci == CiStatus::Failure;
+        return (was_partial || red).then_some(Due::Ci);
     }
     if round.updated {
         return Some(Due::Ci);
@@ -1123,6 +1131,58 @@ mod tests {
         assert_eq!(world.due(), None);
         world.kept.rounds[0].finished_head = Some("before".to_owned());
         assert_eq!(world.due(), Some(Due::Finish));
+    }
+
+    /// The own work is through, and #2 waits for an answer.
+    fn partial_round() -> World {
+        let mut world = round_with(vec![labelled(2, NEEDS_DESIGN)]);
+        world.snapshot.prs.push(round_pr(|_| {}));
+        world.kept.rounds[0].pr = Some(50);
+        world.kept.rounds[0].finished_head = Some("r0".to_owned());
+        world
+    }
+
+    #[test]
+    fn a_partial_round_that_is_through_waits_for_issues_or_for_the_owner() {
+        let mut world = partial_round();
+        for ci in [CiStatus::Success, CiStatus::Failure, CiStatus::Pending] {
+            world.snapshot.prs.last_mut().unwrap().ci = ci;
+            assert_eq!(world.due(), None);
+        }
+        let mut accepted = partial_round();
+        accepted.kept.rounds[0].accepted = true;
+        assert_eq!(accepted.due(), Some(Due::Ci));
+        accepted.snapshot.prs.last_mut().unwrap().draft = false;
+        assert_eq!(accepted.due(), None, "it is ready");
+        // As for any other round.
+        let mut landed = partial_round();
+        landed.kept.rounds[0].finished_head = Some("before".to_owned());
+        assert_eq!(landed.due(), Some(Due::Finish));
+        let mut conflicts = partial_round();
+        conflicts.snapshot.prs.last_mut().unwrap().merge_state = MergeState::Dirty;
+        assert_eq!(conflicts.due(), Some(Due::Finish));
+        let mut asked = partial_round();
+        asked.kept.rounds[0].changes_asked = true;
+        assert_eq!(asked.due(), Some(Due::Finish));
+    }
+
+    #[test]
+    fn a_draft_that_became_complete_only_needs_its_checks() {
+        let mut world = partial_round();
+        world.snapshot.issues.retain(|issue| issue.number != 2);
+        assert_eq!(world.due(), Some(Due::Ci));
+        // Where GitHub has no drafts, the owner's turn says that it is not ready yet.
+        world.snapshot.prs.last_mut().unwrap().draft = false;
+        assert_eq!(world.due(), None);
+        world.kept.items = vec![Item {
+            issue: 50,
+            title: String::new(),
+            kind: ItemKind::Look,
+            reason: "1 of 2 issues are in it".to_owned(),
+            question: None,
+            since: 1,
+        }];
+        assert_eq!(world.due(), Some(Due::Ci));
     }
 
     #[test]

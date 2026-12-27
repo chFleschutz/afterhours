@@ -97,6 +97,15 @@ enum Through {
     Conflict,
 }
 
+/// What became of a round's PR once its text was written.
+enum Refreshed {
+    /// It is no draft. `was_draft`: until just now.
+    Ready { was_draft: bool },
+    /// Issues are missing, so it stays as it is, for this reason. `goes_on`: the driver can
+    /// start some of them by itself.
+    Partial { reason: String, goes_on: bool },
+}
+
 /// One turn of a session.
 struct Turn {
     /// The session to go on with; `None` starts a new one.
@@ -416,12 +425,45 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 
     /// Brings a round's PR from the end of its session to where the owner can merge it: its
-    /// text is up to date, it is no draft and CI passes on it.
+    /// text is up to date, it is no draft and CI passes on it. While issues are missing it stays a
+    /// draft, and the owner has to take it as it is.
     async fn make_ready(&self, run: &Run, pr: u64, mut round: CiRound) -> Result<Ending, Ending> {
         let mut resolved = false;
         loop {
             // Also after a restart: it may have come right before this.
-            round.was_draft = self.refresh(run, pr).await?;
+            round.was_draft = match self.refresh(run, pr).await? {
+                Refreshed::Ready { was_draft } => was_draft,
+                Refreshed::Partial { reason, goes_on } => {
+                    if let Some(start) = round.fix.take() {
+                        let (row, attempt) = self.row(run, Step::Ci, round.row.take()).await?;
+                        self.fix_ci(run, pr, row, attempt, start, None).await?;
+                        continue;
+                    }
+                    // Nobody waits for the checks of a draft, but a conflict would begin the own
+                    // work again and again.
+                    let Some(head) = self.mergeable_head(run, pr).await? else {
+                        if resolved {
+                            return Err(self.unresolved(run, pr).await);
+                        }
+                        resolved = true;
+                        round.fix = Some(Start::Fresh(conflict_prompt(pr)));
+                        continue;
+                    };
+                    if let Some((row, _)) = round.row.take() {
+                        // It would look as if the checks had passed.
+                        self.log(move |store| store.drop_step(row)).await;
+                    }
+                    let branch = run.branch.clone();
+                    if goes_on {
+                        // Not the owner's turn yet: the own work comes again once nothing can
+                        // start any more.
+                        self.publish(Event::Unfinished { branch }).await;
+                        return Ok(Ending::Done);
+                    }
+                    self.publish(Event::Finished { branch, head }).await;
+                    return Ok(Ending::Look(reason));
+                }
+            };
             match self.ci(run, pr, std::mem::take(&mut round)).await? {
                 Through::Passed { .. } | Through::Merged => return Ok(Ending::Done),
                 Through::Conflict if resolved => return Err(self.unresolved(run, pr).await),
@@ -434,26 +476,61 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         }
     }
 
-    /// Writes what is in the round into its PR, and makes that ready. Whether it was a draft.
-    async fn refresh(&self, run: &Run, pr: u64) -> Result<bool, Ending> {
+    /// The head of a round's branch, or `None` when its PR conflicts. While GitHub has not worked
+    /// that out it gets a moment.
+    async fn mergeable_head(&self, run: &Run, pr: u64) -> Result<Option<String>, Ending> {
+        let started = Instant::now();
+        let moment = self.config.interval.min(self.config.no_checks_grace);
+        loop {
+            let state = self.read(run).await?;
+            let Some(found) = open_in(&state, pr) else {
+                return Err(closed_meanwhile(run));
+            };
+            let waited = started.elapsed() >= moment;
+            match found.merge_state {
+                MergeState::Dirty if waited => return Ok(None),
+                // Right after a push GitHub may still speak of the commit before.
+                MergeState::Dirty | MergeState::Unknown if !waited => {}
+                _ => {
+                    let read = state.snapshot.as_ref();
+                    let branch = read.and_then(|read| read.branches.get(&run.branch));
+                    let head = branch.map(|branch| branch.head.clone());
+                    return Ok(Some(head.unwrap_or(found.head_commit)));
+                }
+            }
+            self.wait(run, moment).await?;
+        }
+    }
+
+    /// Writes what is in the round into its PR, and makes that ready unless issues are missing.
+    async fn refresh(&self, run: &Run, pr: u64) -> Result<Refreshed, Ending> {
         let state = self.read(run).await?;
         let Some(found) = open_in(&state, pr) else {
             return Err(closed_meanwhile(run));
         };
         let branch = &run.branch;
-        if let Some(text) = round_text(&state, branch, &self.config.owner, &found.body)
-            && !text.is_on(&found)
-        {
+        let Some(text) = round_text(&state, branch, &self.config.owner, &found.body) else {
+            return Err(closed_meanwhile(run));
+        };
+        if !text.is_on(&found) {
             let write = || self.write_text(&found, &text);
             self.insist(run, "GitHub did not take the PR's new text", write)
                 .await?;
+        }
+        if let Some(partial) = text.waits {
+            return Ok(Refreshed::Partial {
+                reason: partial.reason(),
+                goes_on: text.goes_on,
+            });
         }
         if found.draft {
             let ready = || self.github.mark_ready(pr);
             self.insist(run, "GitHub did not make the PR ready", ready)
                 .await?;
         }
-        Ok(found.draft)
+        Ok(Refreshed::Ready {
+            was_draft: found.draft,
+        })
     }
 
     /// CI: wait for CI on the PR's head commit; red starts a fix-ci session, at most

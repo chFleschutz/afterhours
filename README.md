@@ -18,6 +18,10 @@ When all of them are in, a last session merges your default branch into it, runs
 writes down how to try the result. Then the milestone's pull request is ready, and you merge it with
 one click. **Nothing reaches your default branch before that click.**
 
+An issue that waits for you does not hold up the others. But as long as one is missing, the pull
+request stays a draft and says how many are in it. It gets ready by itself once the rest is in, or when
+you accept it as it is. An `idea` does not count.
+
 You can run a single issue too: it gets a pull request of its own.
 
 An issue is **ready** when you wrote it and it is more than an outline, nobody is assigned, everything
@@ -35,7 +39,7 @@ would change the same files.
 | **Question** | Read it and answer in the box below. The session goes on with your answer |
 | **Merge** | A milestone or a single issue is ready. Read what is in it, what was decided for you and what you have to do first, try it, merge. To have something changed, write it in the box |
 | **Failed** | See what the session did, then let it try again, with a hint if you have one |
-| **Look** | A review finding is open, or someone else commented. Read it there, then let the session go on, or accept it as it is |
+| **Look** | A review finding is open, or someone else commented. Read it there, then let the session go on, or accept it as it is. On a milestone: issues are missing. Bring them in, or accept it as it is |
 | **Paused** | Two failures in a row paused the project. See what failed, then press **Resume** |
 | **Problem** | Something keeps a project from going on, such as a sign-in that ended or a folder that was moved. The project says what to do |
 | **Left over** | A folder next to your checkout still holds work that is in no pull request, so it was kept. Save what you need, then take it off the list |

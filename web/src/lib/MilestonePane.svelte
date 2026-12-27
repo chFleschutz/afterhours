@@ -21,7 +21,7 @@
   import type { IssueRow } from './types/IssueRow';
   import type { Milestone } from './types/Milestone';
   import type { Project } from './types/Project';
-  import { boxOf, decisions, isFree, isOn, lines, milestoneRuns, onceResumed, ownWord, phaseLine, rests, rowWord, type Line } from './words';
+  import { boxOf, decisions, isFree, isOn, lines, milestoneRuns, onceResumed, ownWord, phaseLine, rests, rowWord, takenAsItIs, type Line } from './words';
   import Words from './Words.svelte';
 
   let { project, milestone }: { project: Project; milestone: Milestone } = $props();
@@ -164,6 +164,13 @@
             class:p={!has('merge')}
             disabled={app.pending !== null}
             onclick={() => act({ act: 'run', milestone: title }, { say: milestoneRuns(milestone, project) })}>{resumes ? 'Resume' : 'Run'}</button
+          >
+        {/if}
+        {#if has('land_anyway') && own}
+          <button
+            class="b"
+            disabled={app.pending !== null}
+            onclick={() => act({ act: 'land_anyway', issue: own.number }, { say: takenAsItIs(name, project), settles: true })}>Accept it as it is</button
           >
         {/if}
         {#if has('merge') && pr}

@@ -144,6 +144,8 @@ const MIGRATIONS: &[&str] = &[
     // knows, so with anything open they are asked again.
     "ALTER TABLE approvals ADD COLUMN others INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE approvals ADD COLUMN threads INTEGER NOT NULL DEFAULT 0;",
+    // 7: the owner takes a round as it is, though issues of its milestone are missing.
+    "ALTER TABLE rounds ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version a fully migrated database has.
@@ -300,7 +302,7 @@ impl Store {
     pub fn rounds(&self) -> anyhow::Result<Vec<Round>> {
         let mut statement = self.conn.prepare(
             "SELECT milestone, branch, pr, finished_head, changes_asked, updated, created_at,
-                 merged_at, discarded_at, tidied FROM rounds ORDER BY id",
+                 merged_at, discarded_at, tidied, accepted FROM rounds ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             let times: [Option<i64>; 4] = [row.get(2)?, row.get(6)?, row.get(7)?, row.get(8)?];
@@ -309,6 +311,7 @@ impl Store {
                 changes_asked: row.get(4)?,
                 updated: row.get(5)?,
                 tidied: row.get(9)?,
+                accepted: row.get(10)?,
                 ..Round::new(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?, 0)
             };
             Ok((round, times))
@@ -617,6 +620,15 @@ impl Store {
         expect_one(changed, step_id)
     }
 
+    /// Takes a step out that turned out to have nothing to do. No session may have run in it.
+    pub fn drop_step(&mut self, step_id: i64) -> anyhow::Result<()> {
+        let changed = self.conn.execute(
+            "DELETE FROM steps WHERE id = ?1 AND session_id IS NULL",
+            [step_id],
+        )?;
+        expect_one(changed, step_id)
+    }
+
     /// Every step of an issue, oldest first.
     pub fn steps_for_issue(&self, issue: u64) -> anyhow::Result<Vec<StepRecord>> {
         let mut statement = self
@@ -667,10 +679,11 @@ fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
     let number = |value: Option<u64>| value.map(to_sql_u64).transpose();
     tx.execute(
         "INSERT INTO rounds (milestone, branch, pr, finished_head, changes_asked, updated,
-             created_at, merged_at, discarded_at, tidied)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             created_at, merged_at, discarded_at, tidied, accepted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (branch) DO UPDATE SET milestone = ?1, pr = ?3, finished_head = ?4,
-             changes_asked = ?5, updated = ?6, merged_at = ?8, discarded_at = ?9, tidied = ?10",
+             changes_asked = ?5, updated = ?6, merged_at = ?8, discarded_at = ?9, tidied = ?10,
+             accepted = ?11",
         params![
             round.milestone,
             round.branch,
@@ -682,6 +695,7 @@ fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
             number(round.merged_at)?,
             number(round.discarded_at)?,
             round.tidied,
+            round.accepted,
         ],
     )?;
     Ok(())
@@ -1038,6 +1052,26 @@ mod tests {
     }
 
     #[test]
+    fn a_step_without_a_session_can_be_taken_out_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let ci = NewStep {
+            issue: 1,
+            step: Step::Ci,
+            attempt: 1,
+            session_id: None,
+            worktree: None,
+            branch: None,
+            started_at: 1,
+        };
+        let empty = store.start_step(&ci).unwrap();
+        store.drop_step(empty).unwrap();
+        assert_eq!(store.steps_for_issue(1).unwrap(), []);
+        let worked = store.start_step(&ci).unwrap();
+        store.set_session_id(worked, "s").unwrap();
+        assert!(store.drop_step(worked).is_err(), "what a session did stays");
+    }
+
+    #[test]
     fn attempts_count_on_per_issue_and_step_and_the_last_step_is_known() {
         let mut store = Store::open_in_memory().unwrap();
         assert_eq!(store.next_attempt(7, Step::Implement).unwrap(), 1);
@@ -1175,6 +1209,7 @@ mod tests {
             pr: Some(12),
             changes_asked: true,
             updated: true,
+            accepted: true,
             ..Round::new("M1", "milestone/m1-2", 40)
         };
         let thrown_away = Round {

@@ -138,6 +138,8 @@ that you did not see work.
 
 ## 5. Push and finish
 
-`git push origin HEAD`. Do not wait for CI: afterhours does, and marks the PR ready. Your last message says in a
-few lines what you tested, what you fixed, and what the owner should look at first. After a question it
-is one sentence that says so: afterhours shows the owner your comment right below it.
+`git push origin HEAD`. Do not wait for CI: afterhours does, and marks the PR ready. While issues of
+the milestone are missing it leaves the PR a draft, and that is no reason to ask the owner: finish
+what is in it the same way. Your last message says in a few lines what you tested, what you fixed, and
+what the owner should look at first. After a question it is one sentence that says so: afterhours
+shows the owner your comment right below it.
