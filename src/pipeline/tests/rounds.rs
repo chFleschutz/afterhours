@@ -185,6 +185,27 @@ async fn two_issues_of_one_area_never_run_at_once() {
 }
 
 #[tokio::test]
+async fn an_issue_starts_once_the_running_one_of_its_area_has_failed() {
+    let of_area = |number| Issue {
+        labels: vec!["area/physics".to_owned()],
+        ..issue(number)
+    };
+    let mut world = World::new("round-area-failed", vec![of_area(1), of_area(2)]).at_once(2);
+    world.leaves(1);
+    // It goes on until it is told, which holds #2 back that long.
+    world.say(1, "implement", Script::UntilTold(completed("s1")));
+    world.until_killed_at(2, "implement");
+    world.run().await;
+    world.until_sessions(1, "implement", 2).await;
+    world.nothing_more().await;
+    assert_eq!(world.count(2, "implement"), 0, "#1 still runs");
+    world.act(say_to(1, "go on")).await;
+    world.until_ended(1, Outcome::Failed).await;
+    world.until_session(2, "implement").await;
+    assert_eq!(world.assignees(1), [OWNER]);
+}
+
+#[tokio::test]
 async fn milestones_run_side_by_side() {
     let mut world = World::new("round-both", vec![issue(1), issue(3)]).at_once(2);
     world.github.set("M2", vec![issue_of(2, "M2")]);

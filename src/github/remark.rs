@@ -16,7 +16,7 @@ pub struct Remark {
 }
 
 /// The beginning of `text` as GitHub shows it: without HTML comments, and cut after a whole word.
-pub(super) fn beginning(text: &str) -> String {
+pub fn beginning(text: &str) -> String {
     let text = shown(text);
     let text = text.trim();
     let Some((end, next)) = text.char_indices().nth(LONGEST) else {

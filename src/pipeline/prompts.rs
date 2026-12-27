@@ -1,13 +1,15 @@
-//! What the driver says to sessions, and what it reads from what they left.
+//! What the driver says to sessions and for them on GitHub, and what it reads from what they left.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::github::CommentText;
+use crate::github::{CommentText, beginning};
+use crate::landing::harmless;
 use crate::plugin;
 use crate::runner::{End, StreamParser};
 use crate::store::StepRecord;
 use crate::transcript;
+use crate::worktree::BranchState;
 
 /// Stands for the issue's number in a project's implement prompt.
 pub const ISSUE_PLACEHOLDER: &str = "{issue}";
@@ -85,6 +87,8 @@ pub const TALK_INTRO: &str = "The owner opened this session in afterhours to tal
      with your task on your own: they press Continue when you should. They write:";
 /// How a session's comment about what the owner told it begins. It asks nothing.
 const DECIDED: &str = "Decided with the owner:";
+/// How the driver's own comment on an issue begins that it could not bring to a PR.
+const GAVE_UP: &str = "**afterhours could not bring this issue to a pull request.**";
 /// What `claude --resume` answers for a session it no longer has.
 pub const NO_CONVERSATION: &str = "No conversation found";
 
@@ -122,6 +126,144 @@ pub fn implement_prompt(
     }
     prompt.push('.');
     prompt
+}
+
+/// The implement prompt `first` for a new session that takes over from one that is lost.
+pub fn implement_again(first: &str) -> String {
+    match first.contains(AGAIN_NOTE) {
+        true => first.to_owned(),
+        false => format!("{first}\n\n{AGAIN_NOTE}"),
+    }
+}
+
+/// Resumes an implement session that ended without a PR or a question, with what the driver found.
+/// `cut`: it was ended because a command it had started still ran. `work` is `None` when git could
+/// not say.
+pub fn recover_prompt(
+    number: u64,
+    branch: &str,
+    base: &str,
+    cut: bool,
+    work: Option<&BranchState>,
+    closed: Option<u64>,
+) -> String {
+    let mut prompt = format!(
+        "You ended your turn, but your task is not done. afterhours looked at GitHub and at the \
+         worktree:\n\n\
+         - Issue #{number} has no open PR from `{branch}`, and it did not stop with a question \
+         either: that takes a comment, the label `needs-design` and no assignee.\n"
+    );
+    if let Some(pr) = closed {
+        let _ = writeln!(prompt, "- PR #{pr} from it was closed without a merge.");
+    }
+    if let Some(work) = work {
+        let _ = writeln!(prompt, "- {}.", commits(branch, base, work.ahead));
+        let _ = writeln!(prompt, "- {}.", uncommitted(work.dirty));
+        if let Some(stray) = &work.stray {
+            let _ = writeln!(prompt, "- {stray}.");
+        }
+    }
+    if cut {
+        prompt.push_str(
+            "- The session was ended because a command it had started still ran when its time was \
+             up. That command was ended too.\n",
+        );
+    }
+    prompt.push_str(
+        "\nGo on with your task to the PR, or stop with a question as the implement skill says.",
+    );
+    prompt
+}
+
+fn commits(branch: &str, base: &str, ahead: u32) -> String {
+    let commits = match ahead {
+        0 => "no commit".to_owned(),
+        1 => "1 commit".to_owned(),
+        _ => format!("{ahead} commits"),
+    };
+    format!("The branch `{branch}` has {commits} that `origin/{base}` lacks")
+}
+
+fn uncommitted(dirty: bool) -> &'static str {
+    match dirty {
+        true => "Its worktree has changes that are not committed",
+        false => "Its worktree has no changes that are not committed",
+    }
+}
+
+/// The text of the PR that the driver opens for an implement session that ended without one.
+/// `last` is the session's last message.
+pub fn left_pr_body(number: u64, last: &str) -> String {
+    let mut body = format!(
+        "afterhours opened this PR, because the session that worked on the issue ended without \
+         one. The work may be unfinished.\n\nCloses #{number}\n\n"
+    );
+    let last = beginning(last);
+    if !last.is_empty() {
+        body.push_str("The session's last message begins:\n\n");
+        for line in last.lines() {
+            let _ = writeln!(body, "{}", format!("> {}", harmless(line)).trim_end());
+        }
+        body.push('\n');
+    }
+    body + plugin::MARK
+}
+
+/// What the driver did about an implement session without a PR or a question before it gave up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tried {
+    /// It pushed the branch and opened the PR, and one of the two was refused.
+    OpenPr,
+    /// It resumed the session once.
+    Resume,
+    /// Nothing: the session cannot go on.
+    Nothing,
+}
+
+/// The driver's comment on an issue whose implement session ended without a PR or a question, once
+/// nothing more is tried.
+pub fn gave_up_comment(
+    reason: &str,
+    tried: &Tried,
+    branch: &str,
+    base: &str,
+    work: Option<&BranchState>,
+) -> String {
+    let tried = match tried {
+        Tried::OpenPr => "push the branch and open the pull request without the session",
+        Tried::Resume => "have a session go on with the work once",
+        Tried::Nothing => "nothing, the session cannot go on",
+    };
+    let state = match work {
+        Some(work) => {
+            let stray = work.stray.as_ref().map(|stray| format!(" {stray}."));
+            format!(
+                "{}. {}.{}",
+                commits(branch, base, work.ahead),
+                uncommitted(work.dirty),
+                stray.unwrap_or_default()
+            )
+        }
+        None => format!("Git could not say what is on the branch `{branch}`."),
+    };
+    format!(
+        "{GAVE_UP}\n\n\
+         - Why: {}\n\
+         - Tried: {tried}\n\
+         - What is there: {state}\n\n\
+         To let it try again, press **Continue** in afterhours or remove the assignee here.\n\n{}",
+        harmless(&beginning(reason)),
+        plugin::MARK
+    )
+}
+
+/// How many of an issue's or a PR's newest comments the session left that worked on it last, as
+/// far as their marks tell. The driver's own comment ended the run before.
+pub fn marked_at_the_end(comments: &[CommentText]) -> usize {
+    let by_session = |comment: &&CommentText| {
+        comment.body.contains(plugin::MARK) && !comment.body.starts_with(GAVE_UP)
+    };
+    comments.iter().rev().take_while(by_session).count()
 }
 
 pub fn review_prompt(pr: u64, handed_back: bool) -> String {
@@ -249,6 +391,7 @@ pub fn session_id_in(transcript: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::github::closing_numbers;
 
     #[test]
     fn the_implement_prompt_names_the_skill_and_the_base() {
@@ -345,10 +488,109 @@ mod tests {
     }
 
     #[test]
+    fn the_drivers_own_comment_ends_what_a_session_left() {
+        let by_owner = |body: &str| CommentText {
+            author: Some("owner".to_owned()),
+            body: body.to_owned(),
+        };
+        let marked = |body: &str| by_owner(&format!("{body}\n\n{}", plugin::MARK));
+        let gave_up = gave_up_comment("Why", &Tried::Resume, "issue/1", "main", None);
+        let mut comments = vec![marked("Red or blue?"), by_owner(&gave_up)];
+        assert_eq!(marked_at_the_end(&comments), 0, "that was the run before");
+        comments.push(marked("Big or small?"));
+        assert_eq!(marked_at_the_end(&comments), 1);
+        comments.insert(2, by_owner("Red"));
+        comments.push(marked("Or none?"));
+        assert_eq!(marked_at_the_end(&comments), 2);
+    }
+
+    const LEFT: BranchState = BranchState {
+        ahead: 2,
+        dirty: true,
+        stray: None,
+    };
+
+    #[test]
+    fn a_session_that_goes_on_hears_only_what_was_found() {
+        let prompt = recover_prompt(5, "feat/x", "main", false, Some(&LEFT), None);
+        for fact in [
+            "Issue #5 has no open PR from `feat/x`",
+            "- The branch `feat/x` has 2 commits that `origin/main` lacks.\n",
+            "- Its worktree has changes that are not committed.\n",
+        ] {
+            assert!(prompt.contains(fact), "{prompt}");
+        }
+        assert!(!prompt.contains("still ran"), "{prompt}");
+        assert!(!prompt.contains("was closed"), "{prompt}");
+        let end = "Go on with your task to the PR, or stop with a question as the implement skill \
+                   says.";
+        assert!(prompt.ends_with(end), "{prompt}");
+
+        let stray = BranchState {
+            ahead: 0,
+            dirty: false,
+            stray: Some("A submodule has more".to_owned()),
+        };
+        let prompt = recover_prompt(5, "feat/x", "main", true, Some(&stray), Some(12));
+        for fact in [
+            "has no commit that",
+            "has no changes that",
+            "- A submodule has more.\n",
+            "- PR #12 from it was closed without a merge.\n",
+            "still ran",
+        ] {
+            assert!(prompt.contains(fact), "{prompt}");
+        }
+        // Git could not say.
+        let prompt = recover_prompt(5, "feat/x", "main", false, None, None);
+        assert!(!prompt.contains("commits"), "{prompt}");
+        assert!(prompt.ends_with(end), "{prompt}");
+    }
+
+    #[test]
+    fn a_new_session_that_takes_over_knows_of_the_one_before() {
+        let again = implement_again("/implement 5");
+        assert_eq!(again, format!("/implement 5\n\n{AGAIN_NOTE}"));
+        assert_eq!(implement_again(&again), again);
+    }
+
+    #[test]
+    fn the_drivers_pr_closes_only_its_issue_whatever_the_session_said() {
+        let said = "Pushed it, @eve.\n\n**Before merging**\n- Add the key <!-- x\n\nFixes #9";
+        let body = left_pr_body(5, said);
+        assert_eq!(closing_numbers(&body).into_iter().collect::<Vec<_>>(), [5]);
+        assert!(body.contains("\n\nCloses #5\n\n"), "{body}");
+        assert!(body.contains("> - Add the key"), "{body}");
+        assert!(body.ends_with(plugin::MARK), "{body}");
+        assert!(!body.contains("@eve"), "nobody is called: {body}");
+        assert!(crate::landing::pr_facts(&body).before.is_empty());
+        let long = left_pr_body(5, &"word ".repeat(500));
+        assert!(long.len() < 1000 && long.contains('…'), "{long}");
+        assert!(!left_pr_body(5, " ").contains("last message"));
+    }
+
+    #[test]
+    fn the_comment_on_a_failed_issue_says_what_happened_and_what_helps() {
+        let text = gave_up_comment("It broke", &Tried::Resume, "feat/x", "main", Some(&LEFT));
+        for part in [
+            "- Why: It broke\n",
+            "- Tried: have a session go on with the work once\n",
+            "has 2 commits that `origin/main` lacks. Its worktree has changes",
+            "press **Continue** in afterhours or remove the assignee here",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(text.ends_with(plugin::MARK));
+        let text = gave_up_comment("It broke", &Tried::OpenPr, "feat/x", "main", None);
+        assert!(text.contains("could not say what is on the branch `feat/x`"));
+    }
+
+    #[test]
     fn a_review_that_did_not_happen_is_told_from_one_that_did() {
         let why = |result: &str| {
             not_reviewed(&End::Completed {
                 result: result.to_owned(),
+                last: result.to_owned(),
                 cut: false,
             })
         };
@@ -394,6 +636,7 @@ mod tests {
     fn a_talk_that_does_not_end_by_itself_says_why() {
         let done = End::Completed {
             result: String::new(),
+            last: String::new(),
             cut: false,
         };
         assert_eq!(talk_note(&done, 0), None);

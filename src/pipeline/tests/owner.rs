@@ -873,7 +873,7 @@ async fn an_item_can_be_put_aside_and_the_issue_stays_as_it_is() {
     world.act(dismiss(1, TurnKind::Failed)).await;
     assert!(world.reasons().is_empty());
     world.nothing_more().await;
-    assert_eq!(world.calls().len(), 1, "it is not taken again");
+    assert_eq!(world.calls().len(), 2, "it is not taken again");
     world.refuses(dismiss(1, TurnKind::Merge)).await;
     let round = Act::Dismiss {
         subject: Subject::Milestone("M1".to_owned()),

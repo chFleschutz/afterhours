@@ -21,7 +21,7 @@ use super::*;
 ///
 /// Issues come with their PRs in [`Issue::pull_requests`], as [`link_prs`] would give them:
 /// [`FakeGithub::set`] and [`FakeGithub::edit`] take the PRs out and write `Closes #n` into
-/// their texts. Every PR and branch write goes into [`FakeGithub::writes`].
+/// their texts. Every PR and branch write and every comment goes into [`FakeGithub::writes`].
 #[derive(Default)]
 pub struct FakeGithub {
     state: Mutex<State>,
@@ -90,7 +90,7 @@ impl Default for State {
     }
 }
 
-/// A write to a PR or a branch.
+/// A write to a PR or a branch, or a comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Write {
     UpdateBranch {
@@ -130,6 +130,10 @@ pub enum Write {
     },
     ClosePr {
         pr: u64,
+    },
+    Comment {
+        number: u64,
+        body: String,
     },
 }
 
@@ -412,7 +416,7 @@ impl FakeGithub {
         }
     }
 
-    /// The next merge or new PR gets through, but the connection is lost before the answer:
+    /// The next merge, new PR or comment gets through, but the connection is lost before the answer:
     /// from then on GitHub is offline.
     pub fn lose_connection(&self) {
         *self.breaks.lock().unwrap() = true;
@@ -473,7 +477,7 @@ impl FakeGithub {
         self.labels_created.lock().unwrap().clone()
     }
 
-    /// The PR and branch writes the driver made, in order.
+    /// The PR and branch writes and the comments the driver made, in order.
     pub fn writes(&self) -> Vec<Write> {
         self.writes.lock().unwrap().clone()
     }
@@ -702,6 +706,26 @@ impl Github for FakeGithub {
         Ok(())
     }
 
+    async fn comment(&self, number: u64, body: &str) -> anyhow::Result<()> {
+        self.reachable()?;
+        let author = {
+            let mut state = self.state();
+            let gone = || refused(StatusCode::NOT_FOUND, format!("no #{number}"));
+            let issue = state.issues.get_mut(&number).ok_or_else(gone)?;
+            // The owner wrote it, and the driver writes from their account.
+            let author = issue.author.clone().unwrap_or_default();
+            issue.comment_count += 1;
+            issue.comment_authors.push(author.clone());
+            author
+        };
+        self.add_comment(number, &author, body);
+        self.wrote(Write::Comment {
+            number,
+            body: body.to_owned(),
+        });
+        self.answer(())
+    }
+
     async fn recent_comments(&self, number: u64) -> anyhow::Result<Vec<CommentText>> {
         self.reachable()?;
         let on = |&&(other, _): &&(u64, CommentText)| other == number;
@@ -840,6 +864,13 @@ impl Github for FakeGithub {
         self.state().pr(pr)?.draft = false;
         self.wrote(Write::MarkReady { pr });
         Ok(())
+    }
+
+    async fn closed_pr(&self, head: &str) -> anyhow::Result<Option<u64>> {
+        self.reachable()?;
+        let state = self.state();
+        let closed = |pr: &&PullRequest| pr.state == PrState::Closed && pr.head_branch == head;
+        Ok(state.prs.values().rfind(closed).map(|pr| pr.number))
     }
 
     async fn close_pr(&self, pr: u64) -> anyhow::Result<()> {

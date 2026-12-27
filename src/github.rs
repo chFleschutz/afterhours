@@ -31,7 +31,7 @@ mod remark;
 pub(crate) use link::is_closing_word;
 pub use link::{Known, closing_numbers, link_prs};
 pub use reader::Reader;
-pub use remark::Remark;
+pub use remark::{Remark, beginning};
 
 /// The repository as one read of it found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +332,9 @@ pub trait Github: Send + Sync + 'static {
     fn add_label(&self, issue: u64, label: &str)
     -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Comments on an issue or a PR, from the owner's account like everything the driver writes.
+    fn comment(&self, number: u64, body: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+
     /// The newest comments on an issue or a PR, oldest first.
     fn recent_comments(
         &self,
@@ -370,6 +373,10 @@ pub trait Github: Send + Sync + 'static {
 
     /// Makes a draft ready for review; one that is ready already is fine.
     fn mark_ready(&self, pr: u64) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// The newest PR from branch `head` that was closed without a merge. A [`Snapshot`] has none
+    /// of these.
+    fn closed_pr(&self, head: &str) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send;
 
     /// Closes PR `pr` without a merge.
     fn close_pr(&self, pr: u64) -> impl Future<Output = anyhow::Result<()>> + Send;
@@ -808,6 +815,14 @@ impl Github for GraphqlGithub {
         Ok(())
     }
 
+    async fn comment(&self, number: u64, body: &str) -> anyhow::Result<()> {
+        let url = self.url(["issues", &number.to_string(), "comments"]);
+        self.send(Method::POST, url, &json!({ "body": body }))
+            .await
+            .with_context(|| format!("cannot comment on #{number}"))?;
+        Ok(())
+    }
+
     async fn recent_comments(&self, number: u64) -> anyhow::Result<Vec<CommentText>> {
         let data: RecentCommentsData = self
             .query(RECENT_COMMENTS_QUERY, json!({ "number": number }))
@@ -889,6 +904,15 @@ impl Github for GraphqlGithub {
             .with_context(|| format!("cannot open a PR for {}", pr.head))?
             .json()?;
         Ok(created.number)
+    }
+
+    async fn closed_pr(&self, head: &str) -> anyhow::Result<Option<u64>> {
+        let data: ClosedPrData = self
+            .query(CLOSED_PR_QUERY, json!({ "head": head }))
+            .await
+            .with_context(|| format!("cannot read the closed PRs of the branch {head}"))?;
+        data.pr()
+            .with_context(|| format!("{}/{} not found", self.owner, self.name))
     }
 
     async fn edit_pr_body(&self, pr: u64, body: &str) -> anyhow::Result<()> {
@@ -1204,6 +1228,15 @@ query($owner: String!, $name: String!, $number: Int!) {
 const DRAFT_QUERY: &str = "
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { id isDraft } }
+}";
+
+const CLOSED_PR_QUERY: &str = "
+query($owner: String!, $name: String!, $head: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(last: 20, states: CLOSED, headRefName: $head) {
+      nodes { number isCrossRepository }
+    }
+  }
 }";
 
 const PR_NOW_QUERY: &str = "
@@ -1701,7 +1734,7 @@ impl SaidNode {
         Remark {
             path,
             author: login(self.author.as_ref()),
-            text: remark::beginning(&self.body),
+            text: beginning(&self.body),
             url: self.url,
         }
     }
@@ -1909,6 +1942,33 @@ struct DraftRepository {
 struct Draft {
     id: String,
     is_draft: bool,
+}
+
+#[derive(Deserialize)]
+struct ClosedPrData {
+    repository: Option<ClosedPrRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosedPrRepository {
+    pull_requests: Nodes<ClosedPrNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosedPrNode {
+    number: u64,
+    is_cross_repository: bool,
+}
+
+impl ClosedPrData {
+    /// `None` when there is no such repository. A fork's branch of the same name is another one.
+    fn pr(self) -> Option<Option<u64>> {
+        let prs = self.repository?.pull_requests.nodes;
+        let own = prs.iter().rfind(|pr| !pr.is_cross_repository);
+        Some(own.map(|pr| pr.number))
+    }
 }
 
 #[derive(Deserialize)]
@@ -2527,6 +2587,18 @@ mod tests {
         );
         is_sound(PR_NOW_QUERY);
         is_sound(BRANCH_RULES_QUERY);
+    }
+
+    #[test]
+    fn a_branch_knows_its_newest_closed_pr() {
+        let read = |json: &str| data::<ClosedPrData>(json).pr();
+        let one = r#"{"data":{"repository":{"pullRequests":{"nodes":[
+            {"number":7,"isCrossRepository":false},{"number":9,"isCrossRepository":true}]}}}}"#;
+        assert_eq!(read(one), Some(Some(7)));
+        let none = r#"{"data":{"repository":{"pullRequests":{"nodes":[]}}}}"#;
+        assert_eq!(read(none), Some(None));
+        assert_eq!(read(r#"{"data":{"repository":null}}"#), None);
+        is_sound(CLOSED_PR_QUERY);
     }
 
     #[test]

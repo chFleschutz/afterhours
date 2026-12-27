@@ -67,7 +67,7 @@ The driver of one project:
 | `src/machine.rs` | What all projects share: places for sessions, the usage limit, the Claude sign-in |
 | `src/github.rs`, `src/github/` | One read per repository and the driver's writes behind the `Github` trait; which PR belongs to which issue; what a PR's checks and remarks say; the fake |
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait: transcripts, Job Objects, resume, the rules they may not break; recorded streams in `tests/fixtures/stream-json/` |
-| `src/worktree.rs` | Branch names, `<checkout>.worktrees/`, the owner's prepare command, removal after the merge, behind the `Workspace` trait |
+| `src/worktree.rs` | Branch names, `<checkout>.worktrees/`, the owner's prepare command, what a session left on its branch and the push of it, removal after the merge, behind the `Workspace` trait |
 | `src/store.rs` | The run log in SQLite, one per repository. Migrations are never edited, only added |
 | `src/transcript.rs` | A session's stream-json file as entries for the page |
 | `src/model.rs` | Types shared with the page, exported to TypeScript by ts-rs |
