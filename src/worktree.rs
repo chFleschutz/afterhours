@@ -913,15 +913,30 @@ async fn only_in_a_submodule(path: &Path) -> anyhow::Result<Option<String>> {
             Ok(there) if there.lines().any(|commit| commit == head) => {}
             Ok(_) => return Ok(Some(why.to_owned())),
             Err(error) => {
-                let name = module.strip_prefix(path).unwrap_or(module).display();
+                let name = seen_from(path, module);
                 tracing::warn!("cannot ask the remote of {}: {error:#}", module.display());
                 return Ok(Some(format!(
-                    "Git could not find out whether a commit in the submodule {name} was pushed"
+                    "Git could not find out whether a commit in the submodule {} was pushed",
+                    name.display()
                 )));
             }
         }
     }
     Ok(None)
+}
+
+/// `module` as the owner names it: from the worktree at `path`. Git names a folder by its long
+/// name also where `path` has the short one that Windows keeps beside it (`RUNNER~1`), so the two
+/// are compared as the file system resolves them when they do not match as they are.
+fn seen_from(path: &Path, module: &Path) -> PathBuf {
+    if let Ok(name) = module.strip_prefix(path) {
+        return name.to_owned();
+    }
+    let resolved = |path: &Path| path.canonicalize().ok();
+    resolved(path)
+        .zip(resolved(module))
+        .and_then(|(path, module)| Some(module.strip_prefix(path).ok()?.to_owned()))
+        .unwrap_or_else(|| module.to_owned())
 }
 
 /// What the owner reads when a worktree is gone but not all of its files.
@@ -1749,7 +1764,11 @@ mod tests {
         let again = after.prepare(5, "feat/x", "origin/main", KillSignal::never());
         let error = again.await.unwrap_err().to_string();
         let to = worktree_path(&moved, "feat/x");
-        assert!(error.contains(old.to_str().unwrap()), "{error}");
+        // Git names the old folder by its long name, also where the temporary folder has a short
+        // one (`RUNNER~1` on GitHub's runners).
+        let known = old.canonicalize().unwrap();
+        let known = known.to_str().unwrap().trim_start_matches(r"\\?\");
+        assert!(error.contains(known), "{error}");
         assert!(error.contains(to.to_str().unwrap()), "{error}");
 
         // The owner does as it says.
