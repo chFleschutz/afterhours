@@ -37,10 +37,11 @@ the first edit and follow them.
   repository: an untracked file keeps the worktree from being removed after the merge. Before your
   last message, stop every server, watcher and other background program you started, and only those:
   the session does not end while they run.
-- **Wait for a command by its own end.** Run a long one with a timeout, or in the background and go on
-  when you are told that it ended; put what has to follow it in the same command, after `&&`. Never
-  loop until a line shows up in a log (`until grep …`): if that line never comes, this session hangs
-  until its time is up, and its step has failed.
+- **Run every command in the foreground,** with a `timeout` in milliseconds that fits it: up to 45
+  minutes (`2700000`), and 2 minutes when you give none. Choose it before the run, since a command
+  that reaches its timeout is stopped. Put what has to follow in the same command, after `&&`. Never
+  loop until a line shows up in a log (`until grep …`): if that line never comes, the loop takes its
+  whole timeout for nothing.
 
 ## 1. Read the failures
 
