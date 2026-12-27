@@ -1,9 +1,11 @@
 //! One issue's way from its worktree to its milestone's branch.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::github::MergeState;
 use crate::pipeline::job::MAX_FIX_CI;
-use crate::pipeline::run::{HUNG, MAX_FETCHES, is_fetch};
+use crate::pipeline::run::{HUNG, MAX_FETCHES, NO_PR, is_fetch};
 use crate::state::{PAUSED_AFTER_FAILURES, STOPPED_BY_OWNER, STOPPED_WITH_QUESTION};
 use crate::worktree::Workspace;
 
@@ -118,29 +120,402 @@ async fn an_implement_session_without_a_pr_or_a_question_fails() {
     world.gives_up(1);
     world.run().await;
     world.until_ended(1, Outcome::Failed).await;
-    let reason = "Its session ended without a PR or a question";
-    assert_eq!(world.reasons(), [reason]);
+    assert_eq!(world.reasons(), [NO_PR]);
     let kept = world.state().kept;
     assert_eq!((kept.failures, kept.run_state), (1, RunState::Running));
     world.nothing_more().await;
-    assert_eq!(
-        world.calls().len(),
-        1,
-        "not taken again before the owner says"
-    );
+    let calls = world.calls();
+    assert_eq!(calls.len(), 2, "it goes on once, and is not taken again");
+    assert_eq!(calls[1].resume.as_deref(), Some("implement-1"));
+    assert_eq!(calls[1].transcript, calls[0].transcript);
+    let facts = "The branch `issue/1-issue-1` has no commit that `origin/milestone/m1` lacks.";
+    assert!(calls[1].prompt.contains(facts), "{}", calls[1].prompt);
+    let failed = Some(Outcome::Failed);
+    assert_eq!(world.steps(1), [(Step::Implement, 1, failed)], "one step");
+    assert_eq!(world.assignees(1), [OWNER], "else it would start again");
+    let comments = world.comments(1);
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(comments[0].contains(NO_PR), "{}", comments[0]);
+    assert!(world.opened().is_empty() && world.workspace.pushes().is_empty());
 }
 
 #[tokio::test]
-async fn a_session_that_hung_on_its_own_command_says_so() {
+async fn a_session_that_hung_on_its_own_command_goes_on_once_then_says_so() {
     let mut world = World::new("issue-hung", vec![issue(1)]);
-    let end = End::Completed {
-        result: "The tests still run".to_owned(),
-        cut: true,
-    };
-    world.say(1, "implement", Script::Outcome(ends("s", end)));
+    world.hangs(1);
+    world.hangs(1);
     world.run().await;
     world.until_ended(1, Outcome::Failed).await;
     assert_eq!(world.reasons(), [HUNG]);
+    let calls = world.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].resume.as_deref(), Some("s-hung"));
+    let why = "a command it had started still ran";
+    assert!(calls[1].prompt.contains(why), "{}", calls[1].prompt);
+    let comments = world.comments(1);
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(comments[0].contains(HUNG), "{}", comments[0]);
+    assert_eq!(world.state().kept.failures, 1);
+}
+
+#[tokio::test]
+async fn the_reason_of_a_failure_is_that_of_the_last_turn() {
+    let mut world = World::new("issue-hung-first", vec![issue(1)]);
+    world.hangs(1);
+    world.leaves(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.reasons(), [NO_PR]);
+}
+
+#[tokio::test]
+async fn commits_without_a_pr_get_one_from_the_driver_and_are_reviewed() {
+    let mut world = World::new("issue-left-pr", vec![issue(1)]);
+    world.leaves(1);
+    world.workspace.commit(&branch_of(1));
+    world.run().await;
+    world.until_landed(1).await;
+    let opened = world.opened();
+    assert_eq!(opened.len(), 1);
+    let pr = &opened[0];
+    assert_eq!((&*pr.head, &*pr.base), (&*branch_of(1), ROUND));
+    assert_eq!((&*pr.title, pr.draft), ("Issue 1", false));
+    assert!(pr.body.contains("Closes #1") && pr.body.contains("> ok"));
+    assert_eq!(world.workspace.pushes(), [branch_of(1)]);
+    let steps = [Step::Implement, Step::Review, Step::Ci].map(|step| (step, 1, DONE));
+    assert_eq!(world.steps(1), steps);
+    assert_eq!(world.count(1, "implement"), 1, "no session has to go on");
+    assert_eq!(world.state().kept.failures, 0);
+    assert!(world.reasons().is_empty() && world.comments(1).is_empty());
+}
+
+#[tokio::test]
+async fn uncommitted_changes_go_back_to_the_session_and_into_no_pr() {
+    let mut world = World::new("issue-left-dirty", vec![issue(1)]);
+    world.workspace = Arc::new(FakeWorkspace::new("C:/w").dirty(&branch_of(1)));
+    world.workspace.commit(&branch_of(1));
+    world.gives_up(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    let prompt = &world.calls()[1].prompt;
+    for fact in ["has 1 commit that", "has changes that are not committed"] {
+        assert!(prompt.contains(fact), "{prompt}");
+    }
+    assert!(world.opened().is_empty() && world.workspace.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn commits_of_a_session_that_was_cut_off_get_no_pr_from_the_driver() {
+    let mut world = World::new("issue-left-cut", vec![issue(1)]);
+    world.workspace.commit(&branch_of(1));
+    world.hangs(1);
+    world.leaves(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.count(1, "implement"), 2);
+    assert!(world.opened().is_empty() && world.workspace.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_that_opens_its_pr_when_it_goes_on_did_not_fail() {
+    let mut world = World::new("issue-second-turn", vec![issue(1)]);
+    world.hangs(1);
+    world.run().await;
+    world.until_landed(1).await;
+    assert_eq!(world.count(1, "implement"), 2);
+    assert_eq!(world.state().kept.failures, 0);
+    assert!(world.reasons().is_empty() && world.comments(1).is_empty());
+}
+
+#[tokio::test]
+async fn a_session_may_still_ask_when_it_goes_on() {
+    let mut world = World::new("issue-second-asks", vec![issue(1)]);
+    world.leaves(1);
+    world.asks(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Stopped).await;
+    assert_eq!(world.reasons(), [STOPPED_WITH_QUESTION]);
+    assert!(world.comments(1).is_empty(), "a question is no failure");
+}
+
+#[tokio::test]
+async fn a_session_that_broke_or_ran_out_of_time_does_not_go_on() {
+    let late = || ends("s", End::TimedOut);
+    let broke = || failed(Some("s"), "boom");
+    for (log, first, second) in [
+        ("issue-late", Some(late()), None),
+        ("issue-broke", Some(broke()), None),
+        ("issue-then-late", None, Some(late())),
+        ("issue-then-broke", None, Some(broke())),
+    ] {
+        let mut world = World::new(log, vec![issue(1)]);
+        world.workspace.commit(&branch_of(1));
+        let turns = if first.is_some() { 1 } else { 2 };
+        if first.is_none() {
+            world.hangs(1);
+        }
+        let end = first.or(second).unwrap();
+        world.say(1, "implement", Script::Outcome(end));
+        world.run().await;
+        world.until_ended(1, Outcome::Failed).await;
+        world.nothing_more().await;
+        assert_eq!(world.count(1, "implement"), turns, "{log}");
+        assert!(world.opened().is_empty(), "{log}");
+        assert!(world.comments(1).is_empty(), "{log}: only for no PR");
+        assert_eq!(world.state().kept.failures, 1, "{log}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_session_goes_on_is_a_stop() {
+    let mut world = World::new("issue-second-stop", vec![issue(1)]);
+    world.leaves(1);
+    world.until_killed_at(1, "implement");
+    world.run().await;
+    world.until_sessions(1, "implement", 2).await;
+    world.act(Act::Stop { issue: 1 }).await;
+    world.until_ended(1, Outcome::Killed).await;
+    assert_eq!(world.reasons(), [STOPPED_BY_OWNER]);
+    assert!(world.comments(1).is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_while_github_is_read_after_the_session_is_a_stop() {
+    for turns in [1, 2] {
+        let mut world = World::new(&format!("issue-read-stop-{turns}"), vec![issue(1)]);
+        if turns == 2 {
+            world.leaves(1);
+        }
+        let over = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&over);
+        world.does(1, "implement", move |github| {
+            github.slow_reads(Duration::from_millis(300));
+            ended.store(true, Ordering::SeqCst);
+        });
+        world.run().await;
+        let is_over = || over.load(Ordering::SeqCst);
+        world.eventually("the end of the session", is_over).await;
+        world.act(Act::Stop { issue: 1 }).await;
+        world.until_ended(1, Outcome::Killed).await;
+        world.nothing_more().await;
+        assert_eq!(world.count(1, "implement"), turns);
+        assert_eq!(world.reasons(), [STOPPED_BY_OWNER]);
+        assert!(world.comments(1).is_empty(), "turn {turns}");
+        let steps = world.log().steps_for_issue(1).unwrap();
+        assert_eq!(steps.last().unwrap().outcome, Some(Outcome::Killed));
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_worktree_is_gone_does_not_go_on() {
+    let mut world = World::new("issue-second-gone", vec![issue(1)]);
+    let runner = Arc::clone(&world.runner);
+    world.does(1, "implement", move |_| runner.lose_worktrees());
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.count(1, "implement"), 1);
+    let comments = world.comments(1);
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains("the session cannot go on"));
+}
+
+#[tokio::test]
+async fn a_push_waits_while_github_is_away_and_a_pr_whose_answer_got_lost_is_found() {
+    let mut world = World::new("issue-left-offline", vec![issue(1)]);
+    let mut workspace = FakeWorkspace::new("C:/w");
+    let github = Arc::clone(&world.github);
+    workspace.at_push = Some(Box::new(move |push| {
+        if push > 1 {
+            github.lose_connection();
+            return Ok(());
+        }
+        github.go_offline(true);
+        anyhow::bail!("`git push` failed: Could not resolve host")
+    }));
+    workspace.commit(&branch_of(1));
+    world.workspace = Arc::new(workspace);
+    world.leaves(1);
+    world.run().await;
+    let waits = |state: &DriverState| {
+        let on = state.running.first();
+        on.is_some_and(|on| on.now.as_deref() == Some("Waits for GitHub"))
+    };
+    let pushed = || !world.workspace.pushes().is_empty();
+    world.eventually("the first push", pushed).await;
+    world.until("it to wait", waits).await;
+    assert!(world.opened().is_empty());
+    // The next push that gets through loses the answer to the new PR.
+    world.github.go_offline(false);
+    let opened = || !world.opened().is_empty();
+    world.eventually("the PR", opened).await;
+    world.nothing_more().await;
+    world.github.go_offline(false);
+    world.until_landed(1).await;
+    assert_eq!(world.opened().len(), 1, "not opened twice");
+    assert_eq!(world.state().kept.failures, 0);
+}
+
+#[tokio::test]
+async fn an_issue_that_closes_before_the_driver_opens_its_pr_gets_none() {
+    let mut world = World::new("issue-left-closed", vec![issue(1)]);
+    let mut workspace = FakeWorkspace::new("C:/w");
+    let github = Arc::clone(&world.github);
+    workspace.at_push = Some(Box::new(move |_| {
+        github.edit(1, |issue| issue.open = false);
+        Ok(())
+    }));
+    workspace.commit(&branch_of(1));
+    world.workspace = Arc::new(workspace);
+    world.leaves(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Done).await;
+    assert!(world.opened().is_empty() && world.reasons().is_empty());
+}
+
+#[tokio::test]
+async fn a_pr_that_was_closed_while_its_session_ran_is_not_opened_again() {
+    let mut world = World::new("issue-left-pr-closed", vec![issue(1)]);
+    world.workspace.commit(&branch_of(1));
+    world.does(1, "implement", |github| {
+        implement(github, 1, "Open the PR against `milestone/m1`");
+        github.edit_pr(101, |pr| pr.state = PrState::Closed);
+    });
+    world.leaves(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    assert!(world.opened().is_empty() && world.workspace.pushes().is_empty());
+    let calls = world.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].prompt.contains("- PR #101 from it was closed"));
+}
+
+#[tokio::test]
+async fn a_pr_of_the_drivers_that_is_closed_before_its_answer_came_is_not_opened_again() {
+    let mut world = World::new("issue-left-lost-closed", vec![issue(1)]);
+    let mut workspace = FakeWorkspace::new("C:/w");
+    let github = Arc::clone(&world.github);
+    workspace.at_push = Some(Box::new(move |_| {
+        github.lose_connection();
+        Ok(())
+    }));
+    workspace.commit(&branch_of(1));
+    world.workspace = Arc::new(workspace);
+    world.leaves(1);
+    world.run().await;
+    let number = || {
+        let pr = |write| match write {
+            Write::CreatePr { number, pr } if pr.head == branch_of(1) => Some(number),
+            _ => None,
+        };
+        world.github.writes().into_iter().find_map(pr)
+    };
+    world.eventually("the PR", || number().is_some()).await;
+    let pr = number().unwrap();
+    world.github.edit_pr(pr, |pr| pr.state = PrState::Closed);
+    world.github.go_offline(false);
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.opened().len(), 1);
+    let reasons = world.reasons();
+    let why = format!("PR #{pr} from its branch was closed meanwhile");
+    assert!(reasons[0].ends_with(&why), "{reasons:?}");
+}
+
+#[tokio::test]
+async fn a_pr_that_was_merged_while_its_session_ran_is_all_there_was_to_do() {
+    let mut world = World::new("issue-left-pr-merged", vec![issue(1)]);
+    world.workspace.commit(&branch_of(1));
+    world.does(1, "implement", |github| {
+        implement(github, 1, "Open the PR against `milestone/m1`");
+        github.merged(101);
+    });
+    world.run().await;
+    world.until_ended(1, Outcome::Done).await;
+    world.nothing_more().await;
+    assert_eq!(world.count(1, "implement"), 1);
+    assert!(world.opened().is_empty() && world.workspace.pushes().is_empty());
+    assert!(world.reasons().is_empty() && world.comments(1).is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_right_before_the_driver_opens_the_pr_holds_it_back() {
+    let mut world = World::new("issue-left-stop", vec![issue(1)]);
+    let mut workspace = FakeWorkspace::new("C:/w");
+    let github = Arc::clone(&world.github);
+    workspace.at_push = Some(Box::new(move |_| {
+        github.slow_reads(Duration::from_millis(300));
+        Ok(())
+    }));
+    workspace.commit(&branch_of(1));
+    world.workspace = Arc::new(workspace);
+    world.leaves(1);
+    world.run().await;
+    let pushed = || !world.workspace.pushes().is_empty();
+    world.eventually("the push", pushed).await;
+    world.act(Act::Stop { issue: 1 }).await;
+    world.until_ended(1, Outcome::Killed).await;
+    world.nothing_more().await;
+    assert!(world.opened().is_empty() && world.comments(1).is_empty());
+    assert_eq!(world.reasons(), [STOPPED_BY_OWNER]);
+}
+
+#[tokio::test]
+async fn a_push_that_is_refused_fails_the_issue_with_that_reason() {
+    let mut world = World::new("issue-left-refused", vec![issue(1)]);
+    let mut workspace = FakeWorkspace::new("C:/w");
+    workspace.at_push = Some(Box::new(|_| anyhow::bail!("protected branch")));
+    workspace.commit(&branch_of(1));
+    world.workspace = Arc::new(workspace);
+    world.leaves(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    let reason = "Its branch could not be pushed: protected branch";
+    assert_eq!(world.reasons(), [reason]);
+    assert_eq!(world.count(1, "implement"), 1, "no session could help");
+    let comments = world.comments(1);
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains(reason), "{}", comments[0]);
+    assert!(world.opened().is_empty());
+}
+
+#[tokio::test]
+async fn a_comment_whose_answer_got_lost_is_not_written_twice() {
+    let mut world = World::new("issue-comment-lost", vec![issue(1)]);
+    world.gives_up(1);
+    world.github.lose_connection();
+    world.run().await;
+    let written = || !world.comments(1).is_empty();
+    world.eventually("the comment", written).await;
+    world.nothing_more().await;
+    world.github.add_comment(1, "someone", "Me too");
+    world.github.go_offline(false);
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.comments(1).len(), 1);
+    assert_eq!(world.reasons(), [NO_PR]);
+}
+
+#[tokio::test]
+async fn the_drivers_own_comment_is_never_taken_for_a_question() {
+    let mut world = World::new("issue-comment-asks", vec![issue(1)]);
+    world.gives_up(1);
+    world.run().await;
+    world.until_ended(1, Outcome::Failed).await;
+    // It takes itself off the issue and says nothing: no question, for all the comments there are.
+    for _ in 0..2 {
+        world.does(1, "implement", |github| {
+            github.edit(1, |issue| issue.assignees.clear());
+        });
+    }
+    world.act(go_on(1)).await;
+    world.until_sessions(1, "implement", 4).await;
+    world.until_ended(1, Outcome::Failed).await;
+    assert_eq!(world.comments(1).len(), 2, "one for each failure");
+    // Two failures in a row paused the project.
+    world.act(Act::ResumeProject).await;
+    world.asks(1);
+    world.act(go_on(1)).await;
+    world.until_ended(1, Outcome::Stopped).await;
+    let question = world.state().kept.items[0].question.clone();
+    assert_eq!(question.as_deref(), Some("Which one?"));
 }
 
 #[tokio::test]
@@ -150,6 +525,7 @@ async fn a_server_that_a_session_left_open_does_not_undo_its_pr() {
     let work = move || implement(&github, 1, "Open the PR against `milestone/m1`");
     let end = End::Completed {
         result: "ok".to_owned(),
+        last: "ok".to_owned(),
         cut: true,
     };
     let script = Script::Then(ends("s", end), Box::new(work));
@@ -161,12 +537,14 @@ async fn a_server_that_a_session_left_open_does_not_undo_its_pr() {
 #[tokio::test]
 async fn an_issue_that_fails_before_its_session_claimed_it_is_kept_for_the_owner() {
     let mut world = World::new("issue-unclaimed", vec![issue(1)]);
-    world.say(1, "implement", Script::Outcome(completed("s")));
+    for _ in 0..2 {
+        world.say(1, "implement", Script::Outcome(completed("s")));
+    }
     world.run().await;
     world.until_ended(1, Outcome::Failed).await;
     assert_eq!(world.assignees(1), [OWNER]);
     world.nothing_more().await;
-    assert_eq!(world.calls().len(), 1);
+    assert_eq!(world.calls().len(), 2);
 }
 
 #[tokio::test]
@@ -320,7 +698,7 @@ async fn two_failures_in_a_row_pause_the_project() {
         .await;
     assert_eq!(world.reasons()[2], PAUSED_AFTER_FAILURES);
     world.nothing_more().await;
-    assert_eq!(world.calls().len(), 2, "#3 waits for the owner");
+    assert_eq!(world.count(3, "implement"), 0, "#3 waits for the owner");
     world.act(Act::ResumeProject).await;
     world.until_landed(3).await;
 }
@@ -612,6 +990,7 @@ async fn a_pr_whose_review_did_not_happen_does_not_land() {
     let mut world = World::new("review-not-done", vec![issue(1)]);
     let end = End::Completed {
         result: "Review not done: the code-review skill is switched off.".to_owned(),
+        last: String::new(),
         cut: false,
     };
     world.say(1, "review", Script::Outcome(ends("s-review", end)));

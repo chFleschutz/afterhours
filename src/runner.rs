@@ -159,10 +159,15 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// Exit code 0 and a successful result; `result` has the last message of each of its turns.
+    /// Exit code 0 and a successful result; `result` has the last message of each of its turns,
+    /// and `last` only that of the last one.
     /// `cut` says that it did not exit by itself: something that it had started, such as a server
     /// or a command it waited for, still ran when the timeout passed.
-    Completed { result: String, cut: bool },
+    Completed {
+        result: String,
+        last: String,
+        cut: bool,
+    },
     /// A non-zero exit, an error result or no result at all (a blocked permission in auto
     /// mode ends here too).
     Failed {
@@ -1117,6 +1122,7 @@ fn classify(end: ProcessEnd, stream: &StreamParser, stderr: &str) -> End {
     {
         return End::Completed {
             result: stream.answers.join("\n\n"),
+            last: stream.answers.last().cloned().unwrap_or_default(),
             cut: end == ProcessEnd::TimedOut,
         };
     }
@@ -1490,6 +1496,7 @@ mod tests {
             classify(ProcessEnd::Exited(Some(0)), &stream, ""),
             End::Completed {
                 result: "ok".to_owned(),
+                last: "ok".to_owned(),
                 cut: false,
             }
         );
@@ -1744,6 +1751,7 @@ mod tests {
             End::Completed {
                 result: "Review not done: the skill was refused.\n\nThe test run ended, too."
                     .to_owned(),
+                last: "The test run ended, too.".to_owned(),
                 cut: false,
             }
         );
@@ -1803,6 +1811,7 @@ mod tests {
         let last = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
         let done = |result: &str, cut| End::Completed {
             result: result.to_owned(),
+            last: result.lines().last().unwrap().to_owned(),
             cut,
         };
         let end = |end, lines: &[&str]| classify(end, &parse(&lines.join("\n")), "");
@@ -2031,6 +2040,7 @@ mod tests {
             session_id: Some("s1".to_owned()),
             end: End::Completed {
                 result: "done".to_owned(),
+                last: "done".to_owned(),
                 cut: false,
             },
         };
@@ -2160,6 +2170,7 @@ mod tests {
             session.outcome().end,
             End::Completed {
                 result: "the prompt|The owner: use \"tabs\"\nplease".to_owned(),
+                last: "the prompt|The owner: use \"tabs\"\nplease".to_owned(),
                 cut: false,
             }
         );
@@ -2195,7 +2206,9 @@ mod tests {
             }
             assert_eq!(session.end, ProcessEnd::TimedOut);
             let result = "PR #7 is open".to_owned();
-            assert_eq!(session.outcome().end, End::Completed { result, cut: true });
+            let last = result.clone();
+            let cut = true;
+            assert_eq!(session.outcome().end, End::Completed { result, last, cut });
             return;
         }
         panic!("the stand-in never got going");

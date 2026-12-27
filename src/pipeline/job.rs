@@ -13,6 +13,7 @@ use crate::picker::{self, Due, open_pr};
 use crate::runner::ClaudeError;
 use crate::state::{Entry, ItemKind, Kept};
 use crate::store::{Outcome, StepRecord};
+use crate::worktree::BranchState;
 use crate::{tools, worktree};
 
 /// Fix-ci sessions per issue before red CI ends it.
@@ -381,6 +382,15 @@ pub fn implement_outcome(comments_before: u32, after: &Issue) -> Outcome {
     } else {
         Outcome::Failed
     }
+}
+
+/// Whether the driver itself opens the PR of an implement session that ended without one: only
+/// when nothing but the PR is missing, as far as it can tell. The session ended by itself (it was
+/// not `cut`), all its work is committed on the job's branch, and its prompt named a base.
+pub fn lacks_only_its_pr(job: &Job, default: &str, cut: bool, work: &BranchState) -> bool {
+    let ours = !same_folder(&job.branch, default) && !job.branch.starts_with("milestone/");
+    let whole = work.ahead > 0 && !work.dirty && work.stray.is_none();
+    job.base.is_some() && ours && !cut && whole
 }
 
 /// What the driver saw while it waited for CI on the PR's head commit.
@@ -872,6 +882,47 @@ mod tests {
             assert_eq!(resumed.begin, next, "after {step:?}");
             assert_eq!((resumed.row, resumed.session), (None, None));
             assert_eq!(resumed.claim, !own);
+        }
+    }
+
+    #[test]
+    fn the_driver_opens_a_pr_only_when_nothing_else_is_missing() {
+        let job = picked(&issue(1, "owner"), None, &[]);
+        let whole = BranchState {
+            ahead: 1,
+            dirty: false,
+            stray: None,
+        };
+        let opens = |job: &Job, cut, work: &BranchState| lacks_only_its_pr(job, "main", cut, work);
+        assert!(opens(&job, false, &whole));
+        assert!(!opens(&job, true, &whole), "it did not end by itself");
+        let nothing = BranchState {
+            ahead: 0,
+            ..whole.clone()
+        };
+        let dirty = BranchState {
+            dirty: true,
+            ..whole.clone()
+        };
+        let stray = BranchState {
+            stray: Some("A submodule has more".to_owned()),
+            ..whole.clone()
+        };
+        for work in [nothing, dirty, stray] {
+            assert!(!opens(&job, false, &work), "{work:?}");
+        }
+        // Its prompt named no base, because it had a PR, which somebody closed since.
+        let had_one = Job {
+            base: None,
+            ..job.clone()
+        };
+        assert!(!opens(&had_one, false, &whole));
+        for branch in ["main", "Main", ROUND] {
+            let not_its_own = Job {
+                branch: branch.to_owned(),
+                ..job.clone()
+            };
+            assert!(!opens(&not_its_own, false, &whole), "{branch}");
         }
     }
 

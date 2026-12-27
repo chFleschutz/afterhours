@@ -374,6 +374,10 @@ pub trait Github: Send + Sync + 'static {
     /// Makes a draft ready for review; one that is ready already is fine.
     fn mark_ready(&self, pr: u64) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// The newest PR from branch `head` that was closed without a merge. A [`Snapshot`] has none
+    /// of these.
+    fn closed_pr(&self, head: &str) -> impl Future<Output = anyhow::Result<Option<u64>>> + Send;
+
     /// Closes PR `pr` without a merge.
     fn close_pr(&self, pr: u64) -> impl Future<Output = anyhow::Result<()>> + Send;
 
@@ -902,6 +906,15 @@ impl Github for GraphqlGithub {
         Ok(created.number)
     }
 
+    async fn closed_pr(&self, head: &str) -> anyhow::Result<Option<u64>> {
+        let data: ClosedPrData = self
+            .query(CLOSED_PR_QUERY, json!({ "head": head }))
+            .await
+            .with_context(|| format!("cannot read the closed PRs of the branch {head}"))?;
+        data.pr()
+            .with_context(|| format!("{}/{} not found", self.owner, self.name))
+    }
+
     async fn edit_pr_body(&self, pr: u64, body: &str) -> anyhow::Result<()> {
         self.patch_pr(pr, &json!({ "body": body }))
             .await
@@ -1215,6 +1228,15 @@ query($owner: String!, $name: String!, $number: Int!) {
 const DRAFT_QUERY: &str = "
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { id isDraft } }
+}";
+
+const CLOSED_PR_QUERY: &str = "
+query($owner: String!, $name: String!, $head: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(last: 20, states: CLOSED, headRefName: $head) {
+      nodes { number isCrossRepository }
+    }
+  }
 }";
 
 const PR_NOW_QUERY: &str = "
@@ -1923,6 +1945,33 @@ struct Draft {
 }
 
 #[derive(Deserialize)]
+struct ClosedPrData {
+    repository: Option<ClosedPrRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosedPrRepository {
+    pull_requests: Nodes<ClosedPrNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosedPrNode {
+    number: u64,
+    is_cross_repository: bool,
+}
+
+impl ClosedPrData {
+    /// `None` when there is no such repository. A fork's branch of the same name is another one.
+    fn pr(self) -> Option<Option<u64>> {
+        let prs = self.repository?.pull_requests.nodes;
+        let own = prs.iter().rfind(|pr| !pr.is_cross_repository);
+        Some(own.map(|pr| pr.number))
+    }
+}
+
+#[derive(Deserialize)]
 struct PrNowData {
     repository: Option<PrNowRepository>,
 }
@@ -2538,6 +2587,18 @@ mod tests {
         );
         is_sound(PR_NOW_QUERY);
         is_sound(BRANCH_RULES_QUERY);
+    }
+
+    #[test]
+    fn a_branch_knows_its_newest_closed_pr() {
+        let read = |json: &str| data::<ClosedPrData>(json).pr();
+        let one = r#"{"data":{"repository":{"pullRequests":{"nodes":[
+            {"number":7,"isCrossRepository":false},{"number":9,"isCrossRepository":true}]}}}}"#;
+        assert_eq!(read(one), Some(Some(7)));
+        let none = r#"{"data":{"repository":{"pullRequests":{"nodes":[]}}}}"#;
+        assert_eq!(read(none), Some(None));
+        assert_eq!(read(r#"{"data":{"repository":null}}"#), None);
+        is_sound(CLOSED_PR_QUERY);
     }
 
     #[test]

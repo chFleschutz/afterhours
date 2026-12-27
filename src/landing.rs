@@ -518,7 +518,7 @@ pub fn round_body(
 
 /// `text` on one line, with nothing in it that GitHub or afterhours would act on. It reads the
 /// same: only a sign without a width goes in.
-fn harmless(text: &str) -> String {
+pub fn harmless(text: &str) -> String {
     const NOTHING: char = '\u{2060}';
     let mut out = String::new();
     let mut word = String::new();

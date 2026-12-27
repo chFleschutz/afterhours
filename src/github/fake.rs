@@ -866,6 +866,13 @@ impl Github for FakeGithub {
         Ok(())
     }
 
+    async fn closed_pr(&self, head: &str) -> anyhow::Result<Option<u64>> {
+        self.reachable()?;
+        let state = self.state();
+        let closed = |pr: &&PullRequest| pr.state == PrState::Closed && pr.head_branch == head;
+        Ok(state.prs.values().rfind(closed).map(|pr| pr.number))
+    }
+
     async fn close_pr(&self, pr: u64) -> anyhow::Result<()> {
         self.reachable()?;
         self.state().pr(pr)?.state = PrState::Closed;

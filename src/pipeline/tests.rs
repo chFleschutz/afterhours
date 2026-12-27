@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use super::prompts::*;
 use super::*;
 use crate::github::fake::{FakeGithub, Write, green_pr};
-use crate::github::{CiStatus, Issue, PrState, PullRequest, Relation};
+use crate::github::{CiStatus, Issue, NewPr, PrState, PullRequest, Relation};
 use crate::model::{Act, ProblemKind, Subject, TurnKind};
 use crate::picker::NEEDS_DESIGN;
 use crate::runner::fake::{Call, FakeRunner, Script};
@@ -99,6 +99,7 @@ fn completed(session: &str) -> runner::Outcome {
         session,
         End::Completed {
             result: "ok".to_owned(),
+            last: "ok".to_owned(),
             cut: false,
         },
     )
@@ -307,10 +308,27 @@ impl World {
     }
 
     /// The implement session of the issue ends without a PR or a question.
-    fn gives_up(&self, issue: u64) {
+    fn leaves(&self, issue: u64) {
         self.does(issue, "implement", move |github| {
             github.edit(issue, |issue| issue.assignees = vec![OWNER.to_owned()]);
         });
+    }
+
+    /// The same, also after the driver had it go on.
+    fn gives_up(&self, issue: u64) {
+        self.leaves(issue);
+        self.leaves(issue);
+    }
+
+    /// The implement session of the issue is through, but for a command it had started.
+    fn hangs(&self, issue: u64) {
+        let end = End::Completed {
+            result: "The tests still run".to_owned(),
+            last: "The tests still run".to_owned(),
+            cut: true,
+        };
+        let script = Script::Outcome(ends("s-hung", end));
+        self.say(issue, "implement", script);
     }
 
     // --- What the run log has ---
@@ -606,6 +624,25 @@ impl World {
 
     fn assignees(&self, issue: u64) -> Vec<String> {
         self.github.issue(issue).assignees
+    }
+
+    /// The driver's own comments on the issue.
+    fn comments(&self, issue: u64) -> Vec<String> {
+        let comment = |write| match write {
+            Write::Comment { number, body } if number == issue => Some(body),
+            _ => None,
+        };
+        let writes = self.github.writes().into_iter();
+        writes.filter_map(comment).collect()
+    }
+
+    /// The PRs the driver opened for an issue's branch.
+    fn opened(&self) -> Vec<NewPr> {
+        let open = |write| match write {
+            Write::CreatePr { pr, .. } if pr.head != ROUND => Some(pr),
+            _ => None,
+        };
+        self.github.writes().into_iter().filter_map(open).collect()
     }
 
     /// The PRs the driver merged, with the heads it named.

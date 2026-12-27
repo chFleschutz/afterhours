@@ -3,24 +3,24 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::job::{
     CiNext, CiWait, Job, Stage, Start, ci_next, ci_waits, claude_problem, implement_outcome,
-    start_of,
+    lacks_only_its_pr, start_of,
 };
 use super::prompts::{
-    CONNECTED_PROMPT, LIMIT_RESET_PROMPT, LIVE_INTRO, NO_CONVERSATION, conflict_prompt,
-    finish_prompt, fix_ci_prompt, implement_prompt, not_reviewed, question_of, review_prompt,
-    with_intro,
+    CONNECTED_PROMPT, LIMIT_RESET_PROMPT, LIVE_INTRO, NO_CONVERSATION, Tried, conflict_prompt,
+    finish_prompt, fix_ci_prompt, gave_up_comment, implement_again, implement_prompt, left_pr_body,
+    marked_at_the_end, not_reviewed, question_of, recover_prompt, review_prompt, with_intro,
 };
 use super::worker::{Worker, round_text, scene};
 use super::{Listener, is_away, with_store};
 use crate::clock::now_unix;
-use crate::github::{CiStatus, CommentText, Github, Issue, MergeState, PrState, PullRequest};
+use crate::github::{CiStatus, Github, Issue, MergeState, NewPr, PrState, PullRequest};
 use crate::landing::{self, Landing};
 use crate::machine::{Coming, Place, Wait};
 use crate::model::{Problem, Step};
@@ -29,8 +29,8 @@ use crate::runner::{self, End, Feed, Inbox, KillSignal, News, RunSpec, Runner};
 use crate::state::{DriverState, Ending, Event, last_steps};
 use crate::store::{NewStep, Outcome, Store};
 use crate::tools;
-use crate::worktree::{Prepared, Workspace};
-use crate::{plugin, transcript};
+use crate::transcript;
+use crate::worktree::{BranchState, Prepared, Workspace};
 
 /// How often a PR is brought up to date or its checks are waited for before it lands, for each
 /// issue that runs at the same time: every landing puts the others behind.
@@ -55,6 +55,8 @@ const MAX_ALONE: u32 = 3;
 /// Why an implement step failed whose session was only waiting when its time was up.
 pub(super) const HUNG: &str = "Its session waited until its time was up for something it had \
      started, and left no PR and no question";
+/// The same for one that ended by itself.
+pub(super) const NO_PR: &str = "Its session ended without a PR or a question";
 /// The longest time between two looks for a commit that GitHub is about to make.
 const UPDATE_LOOK: Duration = Duration::from_secs(3);
 
@@ -104,6 +106,23 @@ struct Turn {
     prompt: String,
     /// The owner's words in the prompt, as long as the transcript does not have them.
     says: Vec<String>,
+}
+
+/// What an implement session left that ended well, but without a PR or a question.
+struct Unfinished {
+    session_id: Option<String>,
+    /// Its last message.
+    last: String,
+    /// It did not end by itself: something it had started still ran.
+    cut: bool,
+    /// The issue as it is after the session.
+    issue: Issue,
+}
+
+impl Unfinished {
+    fn reason(&self) -> String {
+        if self.cut { HUNG } else { NO_PR }.to_owned()
+    }
 }
 
 impl Run {
@@ -172,9 +191,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 fresh.push_str("\n\n");
                 fresh.push_str(note);
             }
-            let start = start_of(&job, fresh);
-            let comments = job.issue.comment_count;
-            self.implement(run, comments, row.take(), start).await?;
+            self.implement(run, &job, row.take(), fresh).await?;
         }
         let pr = match &run.own {
             Some(_) => run.number,
@@ -292,43 +309,114 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
 
     // --- The steps ---
 
-    /// Implement: a session runs the project's implement command, then GitHub says how it
-    /// went. `row` is the step's row in the run log and its attempt, when it has one.
+    /// Implement: a session runs the project's implement command (`fresh` is a new one's prompt),
+    /// then GitHub says how it went. When there is neither a PR nor a question although the session
+    /// ended well, the driver opens the PR if only that is missing, else the session goes on once.
+    /// `row` is the step's row in the run log and its attempt, when it has one.
     async fn implement(
         &self,
         run: &Run,
-        comments_before: u32,
+        job: &Job,
         row: Option<(i64, u32)>,
-        start: Start,
+        fresh: String,
     ) -> Result<(), Ending> {
-        let (row, attempt) = self.row(run, Step::Implement, row).await?;
-        let outcome = self
+        let on = self.row(run, Step::Implement, row).await?;
+        let again = implement_again(&fresh);
+        let start = start_of(job, fresh);
+        let Some(left) = self.implement_turn(run, job, on, start).await? else {
+            return Ok(());
+        };
+        let base = job.base.as_ref().unwrap_or(&left.issue.target);
+        let work = self.work_on(run, base).await;
+        let default = self.sight.default_branch();
+        let whole = |work| lacks_only_its_pr(job, &default, left.cut, work);
+        let mut only_pr = work.as_ref().is_some_and(whole);
+        let mut closed = None;
+        if only_pr {
+            let look = || self.github.closed_pr(&run.branch);
+            let what = "GitHub did not say whether it had a PR";
+            match self.insist(run, what, look).await {
+                Ok(found) => closed = found,
+                Err(Ending::Failed(_)) if !run.kill.is_requested() => only_pr = false,
+                Err(_) => return Err(self.ended_early(Some(on), Ending::Killed).await),
+            }
+        }
+        // One that was closed is not opened again over the head of who closed it.
+        if only_pr && closed.is_none() {
+            return match self.open_left_pr(run, &left, base).await {
+                Ok(None) => {
+                    self.end_row(on.0, Outcome::Done).await;
+                    Err(closed_meanwhile(run))
+                }
+                Ok(Some(pr)) => {
+                    tracing::info!(issue = run.number, pr, "opened the PR its session did not");
+                    self.end_row(on.0, Outcome::Done).await;
+                    self.claim(run, &left.issue).await;
+                    Ok(())
+                }
+                Err(Ending::Failed(reason)) if !run.kill.is_requested() => {
+                    Err(self.give_up(run, on.0, reason, &Tried::OpenPr, base).await)
+                }
+                Err(_) => Err(self.ended_early(Some(on), Ending::Killed).await),
+            };
+        }
+        let there = self.runner.can_resume_in(&run.worktree);
+        let Some(session_id) = left.session_id.clone().filter(|_| there.is_ok()) else {
+            let reason = left.reason();
+            return Err(self.give_up(run, on.0, reason, &Tried::Nothing, base).await);
+        };
+        tracing::info!(issue = run.number, cut = left.cut, "its session goes on");
+        let start = Start::Resume {
+            session_id,
+            prompt: recover_prompt(
+                run.number,
+                &run.branch,
+                base,
+                left.cut,
+                work.as_ref(),
+                closed,
+            ),
+            fresh: again,
+        };
+        let Some(left) = self.implement_turn(run, job, on, start).await? else {
+            return Ok(());
+        };
+        let reason = left.reason();
+        Err(self.give_up(run, on.0, reason, &Tried::Resume, base).await)
+    }
+
+    /// Runs an implement session to its end and reads on GitHub what came of it. `Some`, with step
+    /// row `on` still open, when it ended well but left neither a PR nor a question.
+    async fn implement_turn(
+        &self,
+        run: &Run,
+        job: &Job,
+        on: (i64, u32),
+        start: Start,
+    ) -> Result<Option<Unfinished>, Ending> {
+        let (row, attempt) = on;
+        let session = self
             .session(run, Step::Implement, row, attempt, start)
             .await?;
-        let error = self.session_error(row, Step::Implement, &outcome).await?;
+        let error = self.session_error(row, Step::Implement, &session).await?;
         let after = match self.read(run).await {
             Ok(after) => after,
-            Err(ending) => return Err(self.ended_early(Some((row, attempt)), ending).await),
+            Err(ending) => return Err(self.ended_early(Some(on), ending).await),
         };
         let Some(after) = after.issue(run.number) else {
             self.end_row(row, Outcome::Done).await;
             return Err(closed_meanwhile(run));
         };
-        let cut = matches!(outcome.end, End::Completed { cut: true, .. });
+        let comments_before = job.issue.comment_count;
         let outcome = implement_outcome(comments_before, &after);
-        let new = after.comment_count.saturating_sub(comments_before);
-        self.end_row(row, outcome).await;
         match outcome {
             Outcome::Done => {
-                // The assignee says whose turn it is: without one, the owner has handed the
-                // issue back.
-                if after.assignees.is_empty() {
-                    let assign = || self.github.assign(run.number, &self.config.owner);
-                    let _ = self.insist(run, "", assign).await;
-                }
-                Ok(())
+                self.end_row(row, outcome).await;
+                self.claim(run, &after).await;
+                Ok(None)
             }
             Outcome::Stopped => {
+                self.end_row(row, outcome).await;
                 if !after.has_label(NEEDS_DESIGN)
                     && let Err(error) = self.add_needs_design(run.number).await
                 {
@@ -337,14 +425,137 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                          {error:#}"
                     )));
                 }
+                let new = after.comment_count.saturating_sub(comments_before);
                 Err(Ending::Stopped(self.question(run.number, Some(new)).await))
             }
-            Outcome::Failed | Outcome::Killed => Err(Ending::Failed(match error {
-                Some(error) => format!("Its session failed: {error}"),
-                None if cut => HUNG.to_owned(),
-                None => "Its session ended without a PR or a question".to_owned(),
-            })),
+            // The Stop may have come while GitHub was read.
+            Outcome::Failed | Outcome::Killed if run.kill.is_requested() => {
+                Err(self.ended_early(Some(on), Ending::Killed).await)
+            }
+            Outcome::Failed | Outcome::Killed => match (error, session.end) {
+                // Its PR is merged into the round's branch already.
+                (None, End::Completed { .. }) if after.landed => {
+                    self.end_row(row, Outcome::Done).await;
+                    Err(closed_meanwhile(run))
+                }
+                (None, End::Completed { last, cut, .. }) => Ok(Some(Unfinished {
+                    session_id: session.session_id,
+                    last,
+                    cut,
+                    issue: after,
+                })),
+                (error, _) => {
+                    self.end_row(row, Outcome::Failed).await;
+                    let why = error.unwrap_or_else(|| "it did not end".to_owned());
+                    Err(Ending::Failed(format!("Its session failed: {why}")))
+                }
+            },
         }
+    }
+
+    /// The assignee says whose turn it is: without one, the owner has handed the issue back.
+    async fn claim(&self, run: &Run, issue: &Issue) {
+        if issue.assignees.is_empty() {
+            let assign = || self.github.assign(run.number, &self.config.owner);
+            let _ = self.insist(run, "", assign).await;
+        }
+    }
+
+    /// What is on the run's branch and in its worktree. `None` when git cannot say.
+    async fn work_on(&self, run: &Run, base: &str) -> Option<BranchState> {
+        let work = self.workspace.branch_state(&run.branch, base).await;
+        work.inspect_err(|error| {
+            tracing::warn!(issue = run.number, "cannot read its branch: {error:#}");
+        })
+        .ok()
+    }
+
+    /// Pushes the run's branch and opens the PR that its session did not. `None` when the issue was
+    /// closed or merged meanwhile: that may take long while GitHub is away.
+    async fn open_left_pr(
+        &self,
+        run: &Run,
+        left: &Unfinished,
+        base: &str,
+    ) -> Result<Option<u64>, Ending> {
+        let push = || async {
+            let kill = run.kill.clone();
+            let Err(error) = self.workspace.push(&run.branch, kill).await else {
+                return Ok(());
+            };
+            // Git does not say whether GitHub is away or refuses. A read of GitHub does.
+            match self.sight.look().await {
+                Err(away) if is_away(&away) => Err(away),
+                _ => Err(error),
+            }
+        };
+        self.insist(run, "Its branch could not be pushed", push)
+            .await?;
+        let new = NewPr {
+            head: run.branch.clone(),
+            base: base.to_owned(),
+            title: left.issue.title.clone(),
+            body: left_pr_body(run.number, &left.last),
+            draft: false,
+        };
+        let open = || async {
+            // An earlier try may have got through without its answer.
+            let state = self.sight.look().await?;
+            let Some(issue) = state.issue(run.number) else {
+                return Ok(None);
+            };
+            match open_pr(&issue) {
+                Some(pr) => Ok(Some(pr.number)),
+                None if issue.landed => Ok(None),
+                None => {
+                    if let Some(pr) = self.github.closed_pr(&run.branch).await? {
+                        anyhow::bail!("PR #{pr} from its branch was closed meanwhile");
+                    }
+                    if run.kill.is_requested() {
+                        anyhow::bail!("stopped");
+                    }
+                    self.github.create_pr(&new).await.map(Some)
+                }
+            }
+        };
+        self.insist(run, "GitHub did not open its PR", open).await
+    }
+
+    /// Fails implement step `row`, whose session left neither a PR nor a question, and says so on
+    /// the issue.
+    async fn give_up(
+        &self,
+        run: &Run,
+        row: i64,
+        reason: String,
+        tried: &Tried,
+        base: &str,
+    ) -> Ending {
+        let work = self.work_on(run, base).await;
+        if run.kill.is_requested() {
+            self.end_row(row, Outcome::Killed).await;
+            return Ending::Killed;
+        }
+        // First: after a restart from here on it has failed, and no session goes on with it.
+        self.end_row(row, Outcome::Failed).await;
+        let text = gave_up_comment(&reason, tried, &run.branch, base, work.as_ref());
+        // How often the issue had this comment before the first try, from an earlier failure.
+        let before = OnceLock::new();
+        let comment = || async {
+            // An earlier try may have got through without its answer.
+            let comments = self.github.recent_comments(run.number).await?;
+            let same = comments.iter().filter(|comment| comment.body == text);
+            let same = same.count();
+            if same > *before.get_or_init(|| same) {
+                return Ok(());
+            }
+            self.github.comment(run.number, &text).await
+        };
+        // Without the comment it has failed all the same.
+        let _ = self
+            .insist(run, "cannot comment on the issue", comment)
+            .await;
+        Ending::Failed(reason)
     }
 
     /// Without the label the driver would take the issue again before its question is
@@ -1183,10 +1394,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         };
         let new = match new {
             Some(new) => new as usize,
-            None => {
-                let marked = |comment: &&CommentText| comment.body.contains(plugin::MARK);
-                comments.iter().rev().take_while(marked).count()
-            }
+            None => marked_at_the_end(&comments),
         };
         question_of(&comments, &self.config.owner, new)
     }
