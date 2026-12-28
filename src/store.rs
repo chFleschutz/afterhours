@@ -6,13 +6,14 @@
 //! One [`Store`] holds one connection. The driver calls it through `spawn_blocking`, so a slow
 //! disk never stalls the async runtime.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, Transaction, params};
 
+use crate::changes::{ChangeKind, Commit, Commits, FileChange, Line};
 use crate::model::Step;
 use crate::state::{
     Approval, Entry, Item, ItemKind, Kept, NoChecks, Round, RunState, Said, Steps, Switch,
@@ -151,6 +152,24 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE steps ADD COLUMN gate_head TEXT;
      ALTER TABLE steps ADD COLUMN gate_seconds INTEGER;
      ALTER TABLE steps ADD COLUMN gate_exit_code INTEGER;",
+    // 9: what each commit on a round's own line changed. One without changes is kept too: it is
+    // read already.
+    "CREATE TABLE commits (
+         id     INTEGER PRIMARY KEY,
+         branch TEXT    NOT NULL,
+         sha    TEXT    NOT NULL,
+         parent TEXT    NOT NULL,
+         UNIQUE (branch, sha)
+     );
+     CREATE TABLE changes (
+         id        INTEGER PRIMARY KEY,
+         commit_id INTEGER NOT NULL REFERENCES commits(id),
+         path      TEXT    NOT NULL,
+         kind      TEXT    NOT NULL,
+         added     INTEGER,
+         removed   INTEGER
+     );
+     CREATE INDEX changes_commit ON changes (commit_id);",
 ];
 
 /// The schema version a fully migrated database has.
@@ -714,6 +733,84 @@ impl Store {
         }
         Ok(steps)
     }
+
+    // --- What the commits of the rounds changed ---
+
+    /// The commits on these branches that are known, the oldest first.
+    pub fn commits(&self, branches: &BTreeSet<String>) -> anyhow::Result<Commits> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, sha, parent FROM commits WHERE branch = ?1 ORDER BY id")?;
+        let mut changes = self.conn.prepare(
+            "SELECT path, kind, added, removed FROM changes WHERE commit_id = ?1 ORDER BY id",
+        )?;
+        let mut commits = Commits::new();
+        for branch in branches {
+            let rows = statement.query_map([branch], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut known = Vec::new();
+            for row in rows {
+                let (id, sha, parent) = row?;
+                let files = changes.query_map([id], |row| {
+                    let lines = row.get::<_, Option<u32>>(2)?.zip(row.get(3)?);
+                    Ok((row.get(0)?, row.get::<_, String>(1)?, lines))
+                })?;
+                let files = files.map(|row| {
+                    let (path, kind, lines) = row?;
+                    let kind = parse_change(&kind)?;
+                    anyhow::Ok(FileChange { path, kind, lines })
+                });
+                let files = files.collect::<Result<_, _>>()?;
+                known.push(Commit { sha, parent, files });
+            }
+            if !known.is_empty() {
+                commits.insert(branch.clone(), known);
+            }
+        }
+        Ok(commits)
+    }
+
+    /// Keeps the `new` ones of the commits that are on `branch` now, and forgets those that no
+    /// longer are: somebody wrote its history anew. A branch with nothing of its own merged, and
+    /// what it had stays.
+    pub fn keep_commits(&mut self, branch: &str, line: &Line) -> anyhow::Result<()> {
+        if line.commits.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let known: Vec<(i64, String)> = {
+            let mut statement = tx.prepare("SELECT id, sha FROM commits WHERE branch = ?1")?;
+            let rows = statement.query_map([branch], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let now: BTreeSet<&String> = line.commits.iter().collect();
+        for (id, _) in known.iter().filter(|(_, sha)| !now.contains(sha)) {
+            tx.execute("DELETE FROM changes WHERE commit_id = ?1", [id])?;
+            tx.execute("DELETE FROM commits WHERE id = ?1", [id])?;
+        }
+        for commit in &line.new {
+            // Two that write the same PR may both have read it.
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO commits (branch, sha, parent) VALUES (?1, ?2, ?3)",
+                params![branch, commit.sha, commit.parent],
+            )?;
+            if added == 0 {
+                continue;
+            }
+            let id = tx.last_insert_rowid();
+            for file in &commit.files {
+                let (added, removed) = file.lines.unzip();
+                tx.execute(
+                    "INSERT INTO changes (commit_id, path, kind, added, removed)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, file.path, change_name(file.kind), added, removed],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn schema_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -963,6 +1060,23 @@ fn path_text(path: &Path) -> anyhow::Result<&str> {
         .with_context(|| format!("path {} is not valid Unicode", path.display()))
 }
 
+fn change_name(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Changed => "changed",
+        ChangeKind::Deleted => "deleted",
+    }
+}
+
+fn parse_change(text: &str) -> anyhow::Result<ChangeKind> {
+    Ok(match text {
+        "added" => ChangeKind::Added,
+        "changed" => ChangeKind::Changed,
+        "deleted" => ChangeKind::Deleted,
+        other => bail!("unknown kind of change {other:?} in the run log"),
+    })
+}
+
 fn run_state_name(state: RunState) -> &'static str {
     match state {
         RunState::Idle => "idle",
@@ -1138,6 +1252,56 @@ mod tests {
     }
 
     #[test]
+    fn what_a_commit_changed_is_kept_by_branch_while_the_commit_is_on_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        let commit = |sha: &str, files: Vec<FileChange>| Commit {
+            sha: sha.to_owned(),
+            parent: format!("{sha}^"),
+            files,
+        };
+        let file = |path: &str, kind, lines| FileChange {
+            path: path.to_owned(),
+            kind,
+            lines,
+        };
+        let first = commit(
+            "a",
+            vec![
+                file("z.png", ChangeKind::Changed, None),
+                file("b.rs", ChangeKind::Deleted, Some((0, 9))),
+                file("a.rs", ChangeKind::Added, Some((3, 0))),
+            ],
+        );
+        let (merge, last) = (commit("b", Vec::new()), commit("c", Vec::new()));
+        let line = |commits: &[&str], new: &[&Commit]| Line {
+            commits: commits.iter().map(|sha| (*sha).to_owned()).collect(),
+            new: new.iter().map(|&commit| commit.clone()).collect(),
+        };
+        let both = BTreeSet::from(["m/1".to_owned(), "m/2".to_owned()]);
+        assert_eq!(store.commits(&both).unwrap(), Commits::new());
+
+        store
+            .keep_commits("m/1", &line(&["a", "b"], &[&first, &merge]))
+            .unwrap();
+        store.keep_commits("m/2", &line(&["a"], &[&first])).unwrap();
+        // What is known is not read again, and what is said twice is kept once.
+        store
+            .keep_commits("m/1", &line(&["a", "b", "c"], &[&merge, &last]))
+            .unwrap();
+        let known = store.commits(&both).unwrap();
+        assert_eq!(known["m/1"], [first.clone(), merge, last.clone()]);
+        assert_eq!(known["m/2"], [first]);
+        let one = BTreeSet::from(["m/2".to_owned()]);
+        assert_eq!(store.commits(&one).unwrap().len(), 1);
+
+        store.keep_commits("m/1", &line(&["c"], &[])).unwrap();
+        store.keep_commits("m/2", &line(&[], &[])).unwrap();
+        let known = store.commits(&both).unwrap();
+        assert_eq!(known["m/1"], [last], "its history was written anew");
+        assert_eq!(known["m/2"].len(), 1, "it merged");
+    }
+
+    #[test]
     fn a_step_without_a_session_can_be_taken_out_again() {
         let mut store = Store::open_in_memory().unwrap();
         let ci = NewStep {
@@ -1248,6 +1412,8 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let tables = [
             "approvals",
+            "changes",
+            "commits",
             "entries",
             "messages",
             "milestones",

@@ -3,11 +3,12 @@
 //! command through Git Bash under the step timeout. After the issue's PR merges, the worktree and its local branch go,
 //! unless they hold work the merged PR does not. For a session that ended without its PR, it says
 //! what is on the branch and pushes it. The project's gate command runs in the worktree of a
-//! milestone's branch.
+//! milestone's branch, and what each commit on that branch changed is read in the main checkout.
 //!
 //! The pipeline depends on the [`Workspace`] trait only. [`GitWorkspace`] is the real one;
 //! the pipeline's tests use [`fake::FakeWorkspace`] and never touch a repository.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -18,6 +19,7 @@ use anyhow::{Context, bail};
 use tokio::process::Command;
 use tokio::sync::{Mutex, MutexGuard, watch};
 
+use crate::changes::{ChangeKind, Commit, FileChange, Line};
 use crate::github::Issue;
 use crate::home;
 use crate::model::ProjectSettings;
@@ -36,9 +38,9 @@ const ADD_SILENCE: Duration = Duration::from_secs(30 * 60);
 /// It shows its progress, so a large one is not taken for one that hangs. Tidying up the
 /// repository would say nothing for a while: the sessions' own git does that.
 const FETCH: [&str; 4] = ["fetch", "--progress", "--no-auto-maintenance", "origin"];
-/// How long a removal waits until another issue's worktree is made. The driver does nothing else
+/// How long something waits until another issue's worktree is made. The driver does nothing else
 /// meanwhile, and tries again at the next read.
-const REMOVAL_WAITS: Duration = Duration::from_secs(10);
+const WAITS: Duration = Duration::from_secs(10);
 /// How long the driver waits for git to remove a worktree. It goes on by itself after that.
 const REMOVED_WITHIN: Duration = Duration::from_secs(10 * 60);
 
@@ -344,6 +346,16 @@ pub trait Workspace: Send + Sync + 'static {
         gate: &Gate,
         kill: KillSignal,
     ) -> impl Future<Output = anyhow::Result<GateEnd>> + Send;
+
+    /// The commits on the own line of `branch`, a round's, that the branch `default` lacks, as
+    /// GitHub has both now, and what each one changed that is not `known`.
+    fn commits(
+        &self,
+        branch: &str,
+        default: &str,
+        known: &BTreeSet<String>,
+        kill: KillSignal,
+    ) -> impl Future<Output = anyhow::Result<Line>> + Send;
 
     /// Removes `branch`'s worktree and deletes the local branch, now that its PR merged with
     /// head commit `merged_head`. Refused when the worktree has uncommitted changes or a
@@ -963,7 +975,7 @@ impl GitWorkspace {
             return Ok(Removal::Absent);
         }
         let turn = Arc::clone(&self.changing).lock_owned();
-        let turn = tokio::time::timeout(REMOVAL_WAITS, turn)
+        let turn = tokio::time::timeout(WAITS, turn)
             .await
             .context("git still works on another worktree")?;
         if !path.join(".git").exists() {
@@ -1272,6 +1284,63 @@ impl Workspace for GitWorkspace {
         })
     }
 
+    async fn commits(
+        &self,
+        branch: &str,
+        default: &str,
+        known: &BTreeSet<String>,
+        kill: KillSignal,
+    ) -> anyhow::Result<Line> {
+        {
+            let turn = tokio::time::timeout(WAITS, self.turn(&kill)).await;
+            let turn = turn.context("git still works on another worktree")?;
+            let _turn = turn.context("it was stopped")?;
+            git_within(&self.checkout, &FETCH, SILENCE, kill.clone()).await?;
+        }
+        let git =
+            async |args: &[&str]| git_within(&self.checkout, args, SILENCE, kill.clone()).await;
+        let main = format!("refs/remotes/origin/{default}");
+        let range = format!("{main}..refs/remotes/origin/{branch}");
+        let log = [
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--no-show-signature",
+            "--format=%H %P",
+            &range,
+            "--",
+        ];
+        let mut line = Line::default();
+        for commit in git(&log).await?.lines() {
+            let mut names = commit.split(' ').map(str::to_owned);
+            let sha = names.next().unwrap_or_default();
+            let parent = names.next().context("a branch without a first commit")?;
+            let merged = names.next();
+            line.commits.push(sha.clone());
+            if known.contains(&sha) {
+                continue;
+            }
+            // Nothing is left of a commit that the default branch has.
+            let not_main = format!("^{main}");
+            let from_main = match &merged {
+                Some(other) => git(&["rev-list", "-n", "1", other, &not_main])
+                    .await?
+                    .is_empty(),
+                None => false,
+            };
+            let files = match from_main {
+                true => Vec::new(),
+                false => {
+                    let what = ["-r", "-z", "--no-renames", "--raw", "--numstat"];
+                    let diff = [&["diff-tree"], &what[..], &[&parent, &sha]].concat();
+                    files_of(&git(&diff).await?)?
+                }
+            };
+            line.new.push(Commit { sha, parent, files });
+        }
+        Ok(line)
+    }
+
     async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
         let path = self.folder(branch).await;
         self.take_away(path, branch, Against::Merged(merged_head))
@@ -1282,6 +1351,38 @@ impl Workspace for GitWorkspace {
         let path = worktree_path(&self.checkout, branch);
         self.take_away(path, branch, Against::Bases(bases)).await
     }
+}
+
+/// What `git diff-tree -z --raw --numstat` prints: every file with its status, then every file
+/// with its lines.
+fn files_of(diff: &str) -> anyhow::Result<Vec<FileChange>> {
+    let mut files: Vec<FileChange> = Vec::new();
+    let mut parts = diff.split('\0').filter(|part| !part.is_empty());
+    while let Some(part) = parts.next() {
+        if let Some(raw) = part.strip_prefix(':') {
+            let kind = match raw.rsplit(' ').next() {
+                Some("A") => ChangeKind::Added,
+                Some("D") => ChangeKind::Deleted,
+                _ => ChangeKind::Changed,
+            };
+            let path = parts.next().context("git names no file")?.to_owned();
+            files.push(FileChange {
+                path,
+                kind,
+                lines: None,
+            });
+            continue;
+        }
+        let mut lines = part.splitn(3, '\t');
+        let (added, removed, path) = (lines.next(), lines.next(), lines.next());
+        let path = path.context("git counts no lines")?;
+        // It writes `-` for a file without lines.
+        let count = |text: Option<&str>| text.and_then(|text| text.parse().ok());
+        if let Some(file) = files.iter_mut().find(|file| file.path == path) {
+            file.lines = count(added).zip(count(removed));
+        }
+    }
+    Ok(files)
 }
 
 /// A [`Workspace`] that only records what it was asked, for the pipeline's tests.
@@ -1308,6 +1409,10 @@ pub mod fake {
         endless_gates: Mutex<u32>,
         /// Every run of the gate, also one that was killed.
         gates: Mutex<Vec<Gate>>,
+        /// What is on every round's own line.
+        commits: Mutex<Vec<Commit>>,
+        /// What git says instead of them.
+        no_commits: Mutex<Option<String>>,
         error: Option<String>,
         /// The drive is full.
         full: Mutex<bool>,
@@ -1403,6 +1508,16 @@ pub mod fake {
         /// The next run of the gate goes on until somebody stops it.
         pub fn gate_never_ends(&self) {
             *self.endless_gates.lock().unwrap() += 1;
+        }
+
+        /// These are the commits on every round's own line from now on.
+        pub fn set_commits(&self, commits: Vec<Commit>) {
+            *self.commits.lock().unwrap() = commits;
+        }
+
+        /// Git cannot name them and says this, until it gets `None`.
+        pub fn hide_commits(&self, why: Option<&str>) {
+            *self.no_commits.lock().unwrap() = why.map(str::to_owned);
         }
 
         pub fn gates(&self) -> Vec<Gate> {
@@ -1534,6 +1649,25 @@ pub mod fake {
             }
             let end = self.gate_ends.lock().unwrap().pop_front();
             end.unwrap_or(Ok(GateEnd::Exited(0)))
+        }
+
+        async fn commits(
+            &self,
+            branch: &str,
+            default: &str,
+            known: &BTreeSet<String>,
+            _: KillSignal,
+        ) -> anyhow::Result<Line> {
+            assert_ne!(branch, default);
+            if let Some(why) = &*self.no_commits.lock().unwrap() {
+                bail!("{why}");
+            }
+            let commits = self.commits.lock().unwrap().clone();
+            let new = commits.iter().filter(|commit| !known.contains(&commit.sha));
+            Ok(Line {
+                commits: commits.iter().map(|commit| commit.sha.clone()).collect(),
+                new: new.cloned().collect(),
+            })
         }
 
         async fn remove(&self, branch: &str, merged_head: &str) -> anyhow::Result<Removal> {
@@ -2229,6 +2363,100 @@ mod tests {
         assert_eq!(end.unwrap(), GateEnd::TimedOut);
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!path.with_file_name("late").exists());
+    }
+
+    /// Commits all there is in `dir` and returns the commit.
+    fn commit_all(dir: &Path, message: &str) -> String {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", message]);
+        rev_parse(dir, "HEAD")
+    }
+
+    #[tokio::test]
+    async fn the_commits_of_a_round_say_what_they_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = clone_of_origin(root.path());
+        let workspace = workspace(checkout, root.path(), None);
+        // Sessions push to it; here it is worked in itself.
+        let origin = root.path().join("origin");
+        let write = |file: &str, text: &[u8]| std::fs::write(origin.join(file), text).unwrap();
+        let merge = |message: &str, branch: &str| {
+            git(&origin, &["merge", "-q", "--no-ff", "-m", message, branch]);
+            rev_parse(&origin, "HEAD")
+        };
+        write("old name.txt", b"1\n2\n3\n");
+        write("gone.txt", b"1\n2\n");
+        write("a.png", b"\0one");
+        let before = commit_all(&origin, "what was there");
+        git(&origin, &["checkout", "-q", "-b", "milestone/m1"]);
+        git(&origin, &["checkout", "-q", "-b", "issue/7"]);
+        write("n\u{e4}w.txt", b"1\n");
+        write("a.png", b"\0two");
+        commit_all(&origin, "work");
+        std::fs::remove_file(origin.join("gone.txt")).unwrap();
+        commit_all(&origin, "more work");
+        git(&origin, &["checkout", "-q", "milestone/m1"]);
+        let landed = merge("land", "issue/7");
+        git(&origin, &["checkout", "-q", "main"]);
+        write("README.md", b"main went on\n");
+        commit_all(&origin, "elsewhere");
+        git(&origin, &["checkout", "-q", "milestone/m1"]);
+        let caught_up = merge("catch up", "main");
+        std::fs::rename(origin.join("old name.txt"), origin.join("moved.txt")).unwrap();
+        write("n\u{e4}w.txt", b"2\n3\n");
+        let own = commit_all(&origin, "own work");
+
+        let read = async |known: &BTreeSet<String>| {
+            let never = KillSignal::never();
+            let line = workspace.commits("milestone/m1", "main", known, never);
+            line.await.unwrap()
+        };
+        let nothing = BTreeSet::new();
+        let line = read(&nothing).await;
+        assert_eq!(line.commits, [&*landed, &caught_up, &own]);
+        let file = |path: &str, kind, lines| FileChange {
+            path: path.to_owned(),
+            kind,
+            lines,
+        };
+        let commit = |sha: &str, parent: &str, files| Commit {
+            sha: sha.to_owned(),
+            parent: parent.to_owned(),
+            files,
+        };
+        let of_issue = vec![
+            file("a.png", ChangeKind::Changed, None),
+            file("gone.txt", ChangeKind::Deleted, Some((0, 2))),
+            file("n\u{e4}w.txt", ChangeKind::Added, Some((1, 0))),
+        ];
+        let of_own_work = vec![
+            file("moved.txt", ChangeKind::Added, Some((3, 0))),
+            file("n\u{e4}w.txt", ChangeKind::Changed, Some((2, 1))),
+            file("old name.txt", ChangeKind::Deleted, Some((0, 3))),
+        ];
+        let all = [
+            commit(&landed, &before, of_issue),
+            commit(&caught_up, &landed, Vec::new()),
+            commit(&own, &caught_up, of_own_work),
+        ];
+        assert_eq!(line.new, all);
+
+        // Only what is new is read.
+        let known = line.commits.iter().take(2).cloned().collect();
+        assert_eq!(read(&known).await.new, all[2..]);
+        // What the default branch has is no longer the round's.
+        git(&origin, &["checkout", "-q", "main"]);
+        merge("merge", "milestone/m1");
+        assert_eq!(read(&nothing).await, Line::default());
+
+        let missing = workspace.commits("milestone/m2", "main", &nothing, KillSignal::never());
+        assert!(missing.await.is_err());
+        let busy = workspace.changing.lock().await;
+        let stop = runner::KillSwitch::default();
+        stop.kill();
+        let stopped = workspace.commits("milestone/m1", "main", &nothing, stop.signal());
+        assert!(stopped.await.is_err());
+        drop(busy);
     }
 
     fn has_local_branch(checkout: &Path, branch: &str) -> bool {
