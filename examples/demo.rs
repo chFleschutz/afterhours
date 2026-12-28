@@ -704,6 +704,7 @@ fn pull_request(number: u64, checks: Checks) -> Pr {
             text: "The limit is a constant and no setting.".into(),
             undo: Some("`MAX_SLOPE` in `queries.cppm`".into()),
         }],
+        changed_checks: Vec::new(),
         try_it: Some("Start the sample `character` and walk up the ramp.".into()),
     }
 }

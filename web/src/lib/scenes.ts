@@ -143,6 +143,7 @@ export function pr(number: number, over: Partial<Pr> = {}): Pr {
     before_merging: [],
     summary: 'Does what the issue asks for and adds a test for it.',
     decided: [],
+    changed_checks: [],
     try_it: null,
     ...over,
   };
@@ -556,6 +557,10 @@ export function scene(name: string, now: number): Scene {
         { issue: 1012, text: 'A double-click selects a word up to the next space or punctuation.', undo: '`LineEdit::wordAt`' },
         { issue: 1026, text: 'Enter makes a new line in the inspector, Ctrl+Enter ends the edit.', undo: '`StringEditor::handleKey`' },
         { issue: 1025, text: 'Play mode leaves Ctrl+C and Ctrl+V to the game.', undo: 'the list in `EditorShortcuts::inPlayMode`' },
+      ],
+      changed_checks: [
+        { issue: 1016, commits: [], files: [{ path: 'tests/render_passes/snapshots/controls.txt', what: '+4 −1' }, { path: 'tests/ui/controls.test.cpp', what: '−7' }], more: 0 },
+        { issue: null, commits: ['ca8bbd8'], files: [{ path: 'tests/device/main.cpp', what: '+12 −0' }], more: 0 },
       ],
       before_merging,
       try_it: 'Scroll the settings, open *Quality*, type a name and press Enter.\n\n```\nExamples.exe --scene scenes/controls.scene\n```',

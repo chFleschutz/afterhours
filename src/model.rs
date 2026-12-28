@@ -459,6 +459,8 @@ pub struct Pr {
     pub summary: Option<String>,
     /// What sessions decided that the issues left open.
     pub decided: Vec<Decision>,
+    /// The tests and checks that its commits changed, as git has it. On a milestone's PR only.
+    pub changed_checks: Vec<ChangedChecks>,
     /// How to try it, from its text (Markdown).
     pub try_it: Option<String>,
 }
@@ -483,6 +485,28 @@ pub struct Decision {
     pub issue: Option<u64>,
     pub text: String,
     pub undo: Option<String>,
+}
+
+/// The tests and checks that one issue changed, or the milestone's own work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ChangedChecks {
+    /// `None` for the own work.
+    #[ts(type = "number | null")]
+    pub issue: Option<u64>,
+    /// The own work's commits that changed them, shortened.
+    pub commits: Vec<String>,
+    pub files: Vec<ChangedFile>,
+    /// How many files there are beside those.
+    pub more: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ChangedFile {
+    pub path: String,
+    /// In a word or in lines: "deleted", "+4 −1".
+    pub what: String,
 }
 
 /// Something on a pull request that is still open.

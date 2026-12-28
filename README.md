@@ -37,7 +37,7 @@ would change the same files.
 | What | What to do |
 |---|---|
 | **Question** | Read it and answer in the box below. The session goes on with your answer |
-| **Merge** | A milestone or a single issue is ready. Read what is in it, what was decided for you and what you have to do first, try it, merge. To have something changed, write it in the box |
+| **Merge** | A milestone or a single issue is ready. Read what is in it, what was decided for you, which tests and checks changed and what you have to do first, try it, merge. To have something changed, write it in the box |
 | **Failed** | See what the session did, then let it try again, with a hint if you have one |
 | **Look** | A review finding is open, or someone else commented. Read it there, then let the session go on, or accept it as it is. On a milestone: issues are missing. Bring them in, or accept it as it is |
 | **Paused** | Two failures in a row paused the project. See what failed, then press **Resume** |
@@ -80,6 +80,10 @@ same session in a terminal.
   own, and a command that tests a milestone. That one runs on the milestone's branch before its pull
   request becomes ready, only its exit code 0 lets it, and the pull request says how it went. Most
   projects need none of them: Claude reads the project's `CLAUDE.md` or `AGENTS.md`.
+- **A milestone's pull request lists the tests and checks that each issue changed,** taken from git
+  and not from what Claude says. Of the files that say whether work is good it lists every change,
+  with a changed picture before and after; without a setting these are `.github/**` and
+  `.claude/**`. Of the tests you name, say `tests/**`, it lists only deleted files and removed lines.
 - Its data is in `%USERPROFILE%\.afterhours`.
 
 ## Install
