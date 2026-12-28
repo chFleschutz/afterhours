@@ -228,7 +228,15 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 self.try_again(desk);
             }
             self.finish_endings(desk).await;
-            if self.pass(desk, &switch.signal()).await {
+            let failed = desk.failed.len();
+            let more = self.pass(desk, &switch.signal()).await;
+            if desk.failed.len() > failed {
+                // A read that ended meanwhile does not count, for what failed before either. Else
+                // the same would be tried again before anything else got its turn, and for ever:
+                // each try asks for the read that ends during the next one.
+                polls.borrow_and_update();
+            }
+            if more {
                 continue;
             }
             let ended = tokio::select! {

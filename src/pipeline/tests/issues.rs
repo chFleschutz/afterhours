@@ -1825,6 +1825,24 @@ async fn a_lost_sign_in_to_github_is_no_failure() {
 }
 
 #[tokio::test]
+async fn a_landing_that_fails_again_and_again_holds_up_no_other_issue() {
+    let mut world = World::new("land-again", vec![issue(1), with_pr(2), with_pr(3)]);
+    world.on();
+    world.went_through(2);
+    world.went_through(3);
+    world
+        .github
+        .fail_merges("GitHub answered 401 Unauthorized: Bad credentials");
+    // So a read of the poller ends during every try to land one of them.
+    world.github.slow_reads(Duration::from_millis(50));
+    world.start().await;
+    world.until_session(1, "implement").await;
+    world.github.allow_merges();
+    world.until_landed(2).await;
+    world.until_landed(3).await;
+}
+
+#[tokio::test]
 async fn a_merge_whose_answer_got_lost_is_looked_up_and_not_done_again() {
     let mut world = World::new("land-lost", vec![issue(1)]);
     world.github.lose_connection();
