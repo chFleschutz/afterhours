@@ -1169,6 +1169,8 @@ async fn a_gate_that_fails_gets_a_session_and_runs_again() {
     let begin = format!("/afterhours:fix-ci {PR}\n");
     assert!(call.prompt.starts_with(&begin), "{}", call.prompt);
     assert!(call.prompt.contains("exit code 3"), "{}", call.prompt);
+    // The plugin's hook holds only a session that has to open a PR or ask.
+    assert_eq!(call.contract, None);
     let steps = [
         (Step::Finish, 1, DONE),
         (Step::Gate, 1, DONE),
