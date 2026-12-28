@@ -797,6 +797,8 @@ async fn the_idle_driver_wakes_when_github_changes() {
 
 // The usage limit, and claude that cannot work.
 
+/// The usage limit resets so many seconds from now. The driver takes a reset that has passed for
+/// a limit that is still on, so a test that waits for one asks for this when the session starts.
 fn limit(session: &str, seconds: u64) -> Script {
     let resets_at = Some(now_unix() + seconds);
     Script::Outcome(ends(session, End::UsageLimit { resets_at }))
@@ -805,15 +807,9 @@ fn limit(session: &str, seconds: u64) -> Script {
 #[tokio::test]
 async fn a_usage_limit_waits_for_the_reset_and_goes_on_in_the_same_session() {
     let mut world = World::new("issue-limit", vec![issue(1)]);
-    world.say(1, "implement", limit("s1", 2));
+    world.say_then(1, "implement", || limit("s1", 2));
     world.run().await;
-    let waits = "Waits for Claude's limit";
-    world
-        .until("the limit to show", |state| {
-            let mut running = state.running.iter();
-            running.any(|on| on.now.as_deref() == Some(waits))
-        })
-        .await;
+    world.until_waits(1, "Waits for Claude's limit").await;
     world.until_landed(1).await;
     let calls = world.calls_of(1, "implement");
     assert_eq!(calls[1].resume.as_deref(), Some("s1"));
@@ -827,7 +823,7 @@ async fn a_usage_limit_waits_for_the_reset_and_goes_on_in_the_same_session() {
 #[tokio::test]
 async fn an_implement_session_has_a_contract_in_every_turn_and_no_other_session_has_one() {
     let mut world = World::new("issue-contract", vec![issue(1)]);
-    world.say(1, "implement", limit("s1", 1));
+    world.say(1, "implement", limit("s1", 3600));
     let lost = failed(Some("s1"), "API Error: 500 Internal server error.");
     world.say(1, "implement", Script::Outcome(lost));
     world.leaves(1);
@@ -837,6 +833,8 @@ async fn an_implement_session_has_a_contract_in_every_turn_and_no_other_session_
         fix(github, 1);
     });
     world.run().await;
+    world.until_waits(1, "Waits for Claude's limit").await;
+    world.machine.try_anew();
     world.until_ready().await;
     // The round's PR, with the number the fake gives it.
     const PR: u64 = 102;

@@ -138,22 +138,26 @@ fn transcript(issue: u64, name: &str) -> PathBuf {
     crate::transcript::path("data".as_ref(), issue, name)
 }
 
+/// Says what a session does, once it starts.
+type Said = Box<dyn FnOnce() -> Script + Send>;
+
 /// What the sessions do: what a test says for an issue's step, else the step's work.
 struct Sessions {
     github: Arc<FakeGithub>,
     /// By issue and step; `talk` for a session that only answers.
-    said: Mutex<HashMap<(u64, String), VecDeque<Script>>>,
+    said: Mutex<HashMap<(u64, String), VecDeque<Said>>>,
 }
 
 impl Sessions {
     fn answer(&self, call: &Call) -> Script {
         let (number, step) = whose(call);
-        let mut said = self.said.lock().unwrap();
-        if let Some(script) = said
-            .get_mut(&(number, step.clone()))
-            .and_then(VecDeque::pop_front)
-        {
-            return script;
+        let said = {
+            let mut said = self.said.lock().unwrap();
+            let of_step = said.get_mut(&(number, step.clone()));
+            of_step.and_then(VecDeque::pop_front)
+        };
+        if let Some(said) = said {
+            return said();
         }
         let session = format!("{step}-{number}");
         let github = Arc::clone(&self.github);
@@ -335,9 +339,14 @@ impl World {
 
     /// The next session of the issue's step does this.
     fn say(&self, issue: u64, step: &str, script: Script) {
+        self.say_then(issue, step, move || script);
+    }
+
+    /// The same, but `script` is asked only once the session starts: for one that names a time.
+    fn say_then(&self, issue: u64, step: &str, script: impl FnOnce() -> Script + Send + 'static) {
         let mut said = self.sessions.said.lock().unwrap();
         let of_step = said.entry((issue, step.to_owned())).or_default();
-        of_step.push_back(script);
+        of_step.push_back(Box::new(script));
     }
 
     /// The same, for a session that ends well after it did `work` on GitHub.
@@ -632,6 +641,15 @@ impl World {
         self.until_session(issue, step).await;
         self.act(Act::Stop { issue }).await;
         self.until_ended(issue, Outcome::Killed).await;
+    }
+
+    /// Waits until the issue's run says that it waits for this.
+    async fn until_waits(&self, issue: u64, why: &str) {
+        self.until(&format!("#{issue} to say: {why}"), |state| {
+            let mut running = state.running.iter();
+            running.any(|on| on.issue == issue && on.now.as_deref() == Some(why))
+        })
+        .await;
     }
 
     /// Waits until the issue's run waits for CI.

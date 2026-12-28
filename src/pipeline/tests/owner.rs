@@ -495,13 +495,15 @@ async fn an_issue_that_waits_for_ci_has_no_session_to_talk_to() {
 #[tokio::test]
 async fn a_message_a_cut_off_session_did_not_read_goes_to_the_next() {
     let mut world = World::new("words-cut-off", vec![issue(1)]);
-    let resets_at = Some(now_unix() + 4);
+    let resets_at = Some(now_unix() + 3600);
     let limit = ends("s", End::UsageLimit { resets_at });
     world.say(1, "implement", Script::UntilTold(limit));
     world.say(1, "implement", Script::UntilTold(ends("s", End::Killed)));
     world.run().await;
     world.until_session(1, "implement").await;
     world.act(say_to(1, "Use A")).await;
+    world.until_waits(1, "Waits for Claude's limit").await;
+    world.machine.try_anew();
     world.until_sessions(1, "implement", 2).await;
     let prompt = || world.last_call(1, "implement").prompt;
     assert_eq!(prompt(), format!("{LIMIT_RESET_PROMPT}{}", told("Use A")));

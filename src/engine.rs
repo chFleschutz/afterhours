@@ -224,13 +224,25 @@ mod tests {
 
     /// A project with one issue in milestone M1, whose sessions work until they are stopped.
     async fn project(data: &Path) -> OpenProject {
-        let workspace = FakeWorkspace::new(data.join("worktrees"));
-        project_in(data, Arc::new(workspace)).await
+        project_on(data, github()).await
     }
 
-    async fn project_in(data: &Path, workspace: Arc<FakeWorkspace>) -> OpenProject {
+    fn github() -> Arc<FakeGithub> {
         let github = FakeGithub::with("M1", vec![fake::issue(1, "me")]);
         github.run_checks(Some(CiStatus::Success));
+        Arc::new(github)
+    }
+
+    async fn project_on(data: &Path, github: Arc<FakeGithub>) -> OpenProject {
+        let workspace = FakeWorkspace::new(data.join("worktrees"));
+        project_in(data, github, Arc::new(workspace)).await
+    }
+
+    async fn project_in(
+        data: &Path,
+        github: Arc<FakeGithub>,
+        workspace: Arc<FakeWorkspace>,
+    ) -> OpenProject {
         let runner = FakeRunner::answering(|_| Script::UntilKilled {
             session_id: "s".to_owned(),
         });
@@ -251,7 +263,7 @@ mod tests {
         };
         let handle = pipeline::start(
             open_store(data.to_owned()).await.unwrap(),
-            Arc::new(github),
+            github,
             Arc::new(runner),
             workspace,
             Machine::new(1),
@@ -306,7 +318,7 @@ mod tests {
     async fn the_views_end_when_a_part_of_the_driver_breaks() {
         let data = tempfile::tempdir().unwrap();
         let workspace = Arc::new(FakeWorkspace::new(data.path().join("worktrees")));
-        let project = project_in(data.path(), Arc::clone(&workspace)).await;
+        let project = project_in(data.path(), github(), Arc::clone(&workspace)).await;
         let mut views = project.views();
         until(&mut views, |view| !view.project.milestones.is_empty()).await;
         // The worker asks for space before it starts an issue.
@@ -320,13 +332,15 @@ mod tests {
     #[tokio::test]
     async fn a_project_closed_paused_is_paused_when_it_opens_again_and_goes_on_at_resume() {
         let data = tempfile::tempdir().unwrap();
-        let first = project(data.path()).await;
+        // The milestone's branch, which the first one makes, is there for the second.
+        let github = github();
+        let first = project_on(data.path(), Arc::clone(&github)).await;
         let mut views = first.views();
         first.act(run()).await.unwrap();
         until(&mut views, |view| !view.working.is_empty()).await;
         first.close_paused().await.unwrap();
 
-        let again = project(data.path()).await;
+        let again = project_on(data.path(), github).await;
         let mut views = again.views();
         let view = until(&mut views, |view| !view.project.milestones.is_empty()).await;
         assert_eq!(view.project.activity, Activity::Paused);
