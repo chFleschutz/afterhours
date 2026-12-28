@@ -327,20 +327,10 @@ fn busy(state: &DriverState) -> Vec<Busy> {
 
 // --- Titles ---
 
-/// The code a title begins with, such as `M54`: one to three capitals and a number.
-fn code_of(title: &str) -> Option<(&str, &str)> {
-    let letters = title.chars().take_while(char::is_ascii_uppercase).count();
-    let digits = title.chars().skip(letters);
-    let digits = digits.take_while(char::is_ascii_digit).count();
-    let (code, rest) = title.split_at(letters + digits);
-    let ends = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-    ((1..=3).contains(&letters) && digits > 0 && ends).then_some((code, rest))
-}
-
 /// `M54: Physics`, `M54 Physics` and `M54 - Physics` are the code `M54` and `Physics`.
 fn milestone_title(title: &str) -> (Option<&str>, &str) {
     let title = title.trim();
-    match code_of(title) {
+    match picker::code_of(title) {
         Some((code, rest)) => (Some(code), without_mark(rest)),
         None => (None, title),
     }
@@ -348,7 +338,7 @@ fn milestone_title(title: &str) -> (Option<&str>, &str) {
 
 /// An issue's title without a code. Only a colon says that it is one: `B2 is not a map` is not.
 fn issue_title(title: &str) -> &str {
-    match code_of(title.trim()) {
+    match picker::code_of(title.trim()) {
         Some((_, rest)) if rest.starts_with(':') => plain(without_mark(rest), title),
         _ => title,
     }
@@ -1544,6 +1534,7 @@ mod tests {
             number: 1,
             title: TITLE.to_owned(),
             url: "https://github.com/o/r/milestone/1".to_owned(),
+            description: String::new(),
             open_issues: number(read.issues.len()),
             closed_issues: 0,
             due: None,

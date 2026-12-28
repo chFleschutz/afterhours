@@ -89,6 +89,9 @@ pub struct Milestone {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// Its text. Data only: [`crate::picker::against_running`] takes numbers and names from it, and
+    /// none of it goes into a prompt or onto the page.
+    pub description: String,
     pub open_issues: u32,
     pub closed_issues: u32,
     /// Unix seconds.
@@ -1047,7 +1050,7 @@ fn unix(time: &str) -> Option<u64> {
 const MILESTONES: &str = "milestones(first: 50, states: OPENAFTER) {
   pageInfo { hasNextPage endCursor }
   nodes {
-    number title url dueOn
+    number title url description dueOn
     open: issues(states: OPEN) { totalCount }
     closed: issues(states: CLOSED) { totalCount }
   }
@@ -1528,6 +1531,7 @@ struct MilestoneNode {
     number: u64,
     title: String,
     url: String,
+    description: Option<String>,
     due_on: Option<String>,
     open: Count,
     closed: Count,
@@ -1539,6 +1543,7 @@ impl From<MilestoneNode> for Milestone {
             number: node.number,
             title: node.title,
             url: node.url,
+            description: node.description.unwrap_or_default(),
             open_issues: node.open.total_count,
             closed_issues: node.closed.total_count,
             due: node.due_on.as_deref().and_then(unix),
@@ -2187,6 +2192,8 @@ mod tests {
             ]
         );
         assert_eq!(read.milestones[0].due, Some(1_798_934_400));
+        assert_eq!(read.milestones[0].description, "**Waits for:** M56");
+        assert_eq!(read.milestones[1].description, "", "it has none");
         assert_eq!(
             read.branches["milestone/m2-tools"],
             Branch {

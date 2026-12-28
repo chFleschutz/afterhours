@@ -65,7 +65,7 @@ The driver of one project:
 |---|---|
 | `src/pipeline.rs`, `src/pipeline/` | The driver task, the GitHub poller, `worker` (what comes next), `run` (one issue through its steps), `job` and `prompts` (pure), `handle` (what the owner does) |
 | `src/state.rs` | What the driver knows, and the pure rules that change it: `apply`, `apply_event`, `apply_read` |
-| `src/picker.rs` | What may start and why not (`held`), and when own work is due |
+| `src/picker.rs` | What may start and why not (`held`), when own work is due, and what speaks against starting a round (`against_running`) |
 | `src/landing.rs` | When a PR may land or merge (`land_gate`, `owner_gate`), and the text of a round's PR |
 | `src/view.rs` | From the driver's state to what the page shows: every status, reason and action |
 | `src/machine.rs` | What all projects share: places for sessions, the usage limit, the Claude sign-in |

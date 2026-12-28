@@ -18,6 +18,7 @@
             "number": 54,
             "title": "M54: UI for tools",
             "url": "https://github.com/o/r/milestone/54",
+            "description": null,
             "dueOn": null,
             "open": { "totalCount": 1 },
             "closed": { "totalCount": 10 }
@@ -26,6 +27,7 @@
             "number": 56,
             "title": "M56: Movement",
             "url": "https://github.com/o/r/milestone/56",
+            "description": "",
             "dueOn": null,
             "open": { "totalCount": 8 },
             "closed": { "totalCount": 0 }
@@ -34,6 +36,7 @@
             "number": 57,
             "title": "M57: Sound",
             "url": "https://github.com/o/r/milestone/57",
+            "description": "**Waits for:** M56",
             "dueOn": "2027-01-03T00:00:00Z",
             "open": { "totalCount": 9 },
             "closed": { "totalCount": 0 }

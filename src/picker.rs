@@ -1,6 +1,6 @@
 //! Picks what the driver does next: an issue the owner let go on first, then a new one, over
-//! everything that is switched on; and says when a round's own work is due. Pure functions of
-//! what GitHub and the run log say, with no I/O.
+//! everything that is switched on; and says when a round's own work is due, and what speaks
+//! against starting a round. Pure functions of what GitHub and the run log say, with no I/O.
 //!
 //! [`held`] is the one place that knows why an issue does not start now. The window shows its
 //! answer, so what the owner reads and what the driver does agree.
@@ -9,10 +9,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
-use crate::github::{CiStatus, Issue, MergeState, PrState, PullRequest, Snapshot};
+use crate::github::{CiStatus, Issue, MergeState, Milestone, PrState, PullRequest, Snapshot};
 use crate::landing::{self, Landing};
 use crate::model::Step;
-use crate::state::{Entry, ItemKind, Kept, Round, entry_of};
+use crate::state::{Entry, ItemKind, Kept, Round, Switch, entry_of};
 use crate::store::{Outcome, StepRecord};
 
 /// Label of an issue that waits for the owner's answer; it is never picked.
@@ -24,6 +24,12 @@ pub const IDEA: &str = "idea";
 const AREA: &str = "area/";
 /// How the text of an issue begins that is not written out yet.
 const OUTLINE: &str = "Outline ·";
+/// How the paragraph of a milestone's description begins that says what has to be done before it.
+const WAITS_FOR: &str = "Waits for:";
+/// How the one begins that says in which order its issues go.
+const ORDER: &str = "Order:";
+/// How many sentences the owner is shown before a milestone runs.
+const MOST_SAID: usize = 8;
 
 /// The newest step of each issue in the run log that still counts, by issue number.
 pub type LastSteps = HashMap<u64, StepRecord>;
@@ -93,10 +99,7 @@ impl fmt::Display for Held {
             Self::Outline => f.write_str("Not written out yet"),
             Self::Pr(pr) => write!(f, "Has PR #{pr} already"),
             Self::BlockedElsewhere(blockers) => write!(f, "Waits for {}", blockers.join(", ")),
-            Self::Blocked(blockers) => {
-                let blockers: Vec<String> = blockers.iter().map(|on| format!("#{on}")).collect();
-                write!(f, "Waits for {}", blockers.join(", "))
-            }
+            Self::Blocked(blockers) => write!(f, "Waits for {}", listed(blockers)),
             Self::SameArea(other) => write!(f, "Waits for #{other}, same area"),
             Self::SharedPr(other) => write!(f, "Waits for #{other}, same PR"),
         }
@@ -517,6 +520,259 @@ pub fn own_work_due(round: &Round, scene: &Scene, conflict: bool) -> Option<Due>
     can_run(scene, &entry).is_empty().then_some(Due::Finish)
 }
 
+/// What speaks against starting a round of the milestone, each a short sentence for the
+/// owner without a full stop. `scene` need not have the milestone on.
+///
+/// The driver goes by GitHub's relations and labels alone. This also reads two paragraphs of the
+/// description, only for the numbers and the milestones they name. That over-reports, so it is a
+/// question for the owner and no rule.
+pub fn against_running(milestone: &Milestone, scene: &Scene) -> Vec<String> {
+    let entry = Entry::Milestone(milestone.title.clone());
+    let mut kept = scene.kept.clone();
+    switch_on(&mut kept, &entry);
+    let scene = Scene {
+        kept: &kept,
+        ..*scene
+    };
+    let mut against = waits_without_end(&entry, &scene);
+    for issue in scene.issues_of(&entry) {
+        if is_outline(issue) && !issue.has_label(IDEA) {
+            against.push(format!("#{} is not written out yet", issue.number));
+        }
+    }
+    for issue in scene.issues_of(&entry) {
+        let waiting = issue.blocking.iter().filter(|other| other.open);
+        let waiting: Vec<u64> = waiting.map(|other| other.number).collect();
+        if issue.has_label(NEEDS_DESIGN) && !waiting.is_empty() {
+            let number = issue.number;
+            let wait = wait_for(&waiting, "it");
+            against.push(format!("#{number} needs a decision from you, and {wait}"));
+        }
+    }
+    if let Some(text) = paragraph(&milestone.description, WAITS_FOR) {
+        against.extend(still_open(&text, milestone, scene.snapshot));
+    }
+    if let Some(text) = paragraph(&milestone.description, ORDER) {
+        against.extend(out_of_order(&text, &entry, &scene));
+    }
+    against
+}
+
+/// What [`against_running`] found, as the question before the milestone called `title` runs: a
+/// line for each sentence, then how many more there are.
+pub fn before_running(title: &str, against: &[String]) -> String {
+    let mut lines = vec![format!("Before {} runs:", name_of(title))];
+    let shown = against.iter().take(MOST_SAID);
+    lines.extend(shown.map(|sentence| format!("{sentence}.")));
+    if against.len() > MOST_SAID {
+        lines.push(format!("And {} more.", against.len() - MOST_SAID));
+    }
+    lines.join("\n")
+}
+
+fn switch_on(kept: &mut Kept, entry: &Entry) {
+    kept.entries.retain(|switch| switch.entry != *entry);
+    kept.entries.push(Switch {
+        entry: entry.clone(),
+        on: true,
+    });
+}
+
+/// The entry's issues that wait for one that nothing switched on, each with those of the entry
+/// that wait for it in turn. An idea is no planned work: it counts only when others wait for it.
+fn waits_without_end(entry: &Entry, scene: &Scene) -> Vec<String> {
+    let mut found = Vec::new();
+    for issue in scene.issues_of(entry) {
+        let off = blockers_off(issue, scene);
+        let behind = behind(issue, entry, scene);
+        if off.is_empty() || (issue.has_label(IDEA) && behind.is_empty()) {
+            continue;
+        }
+        let on = format!("#{}", issue.number);
+        let are = if off.len() == 1 { "is" } else { "are" };
+        let off = listed(&off);
+        let mut text = format!("{on} waits for {off}, which {are} not switched on");
+        if !behind.is_empty() {
+            text = format!("{text}; {}", wait_for(&behind, &on));
+        }
+        found.push(text);
+    }
+    found
+}
+
+/// The entry's planned issues that wait for this one, directly or through others of the entry.
+fn behind(issue: &Issue, entry: &Entry, scene: &Scene) -> Vec<u64> {
+    let mut stuck = BTreeSet::from([issue.number]);
+    loop {
+        let before = stuck.len();
+        for other in scene.issues_of(entry) {
+            let blockers = open_blockers(other, scene.snapshot);
+            if blockers.iter().any(|blocker| stuck.contains(blocker)) {
+                stuck.insert(other.number);
+            }
+        }
+        if stuck.len() == before {
+            break;
+        }
+    }
+    let others = scene.issues_of(entry).filter(|other| {
+        other.number != issue.number && stuck.contains(&other.number) && !other.has_label(IDEA)
+    });
+    others.map(|other| other.number).collect()
+}
+
+/// What the text names that is not done: milestones with open issues, open PRs, and open issues
+/// outside the milestone that no relation makes it wait for.
+fn still_open(text: &str, milestone: &Milestone, snapshot: &Snapshot) -> Vec<String> {
+    let mut found = Vec::new();
+    for other in &snapshot.milestones {
+        let name = name_of(&other.title);
+        if other.number != milestone.number && other.open_issues > 0 && names(text, name) {
+            let count = other.open_issues;
+            let issues = if count == 1 { "issue" } else { "issues" };
+            found.push(format!(
+                "Its description waits for {name}, which has {count} open {issues}"
+            ));
+        }
+    }
+    let inside = |issue: &&Issue| issue.milestone.as_ref() == Some(&milestone.title);
+    for number in numbers(text) {
+        let pr = snapshot.pr(number);
+        if pr.is_some_and(|pr| pr.state == PrState::Open) {
+            found.push(format!(
+                "Its description waits for PR #{number}, which is still open"
+            ));
+        }
+        let outside = snapshot.issue(number).filter(|issue| !inside(issue));
+        let blocks = |issue: &Issue| issue.blocked_by.iter().any(|on| on.number == number);
+        if outside.is_some() && !snapshot.issues.iter().filter(inside).any(blocks) {
+            found.push(format!(
+                "Its description waits for #{number}, which is open and blocks none of its issues"
+            ));
+        }
+    }
+    found
+}
+
+/// The issues the driver would start before one that the text names earlier.
+fn out_of_order(text: &str, entry: &Entry, scene: &Scene) -> Vec<String> {
+    let order = order_alone(entry, scene);
+    let starts = |number: &u64| order.iter().position(|on| on == number);
+    let mut named = numbers(text);
+    named.retain(|number| order.contains(number));
+    let mut found = Vec::new();
+    for (index, number) in named.iter().enumerate() {
+        let mut earlier = named[..index].iter();
+        if let Some(first) = earlier.find(|first| starts(number) < starts(first)) {
+            found.push(format!(
+                "Order names #{first} before #{number}, but nothing makes #{number} wait: \
+                 #{number} would start first"
+            ));
+        }
+    }
+    found
+}
+
+/// The entry's issues in the order the driver takes them with nothing else on, one at a time and
+/// each landed before the next starts. Those that cannot run are not in it.
+fn order_alone(entry: &Entry, scene: &Scene) -> Vec<u64> {
+    let mut kept = scene.kept.clone();
+    // Not removed: an issue that goes by itself is none of its milestone's.
+    kept.entries.iter_mut().for_each(|switch| switch.on = false);
+    switch_on(&mut kept, entry);
+    let mut snapshot = scene.snapshot.clone();
+    let mut order = Vec::new();
+    loop {
+        let scene = Scene {
+            snapshot: &snapshot,
+            kept: &kept,
+            busy: &[],
+            ..*scene
+        };
+        let next = match choose(&scene, &BTreeSet::new()) {
+            Choice::Start(issue) | Choice::Continue { issue, .. } => issue.number,
+            Choice::Idle => return order,
+        };
+        order.push(next);
+        for issue in &mut snapshot.issues {
+            issue.landed |= issue.number == next;
+            issue.blocked_by.retain(|blocker| blocker.number != next);
+        }
+    }
+}
+
+/// The paragraph of a description that begins with `name`, in any case and maybe in bold or as a
+/// heading, up to the next empty line.
+fn paragraph(text: &str, name: &str) -> Option<String> {
+    let begins = |line: &&str| {
+        let line = line.trim_start_matches(['*', '_', '#', ' ']);
+        let start = line.get(..name.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(name))
+    };
+    let lines = text.lines().skip_while(|line| !begins(line));
+    let lines: Vec<&str> = lines.take_while(|line| !line.trim().is_empty()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The numbers the text names as `#7`, each once, in the order it first names them. `o/r#7` is an
+/// issue of another repository.
+fn numbers(text: &str) -> Vec<u64> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('#') {
+        let rest = &text[at + 1..];
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        let digits = &rest[..end.unwrap_or(rest.len())];
+        let Ok(number) = digits.parse() else {
+            continue;
+        };
+        if stands_alone(text, at, at + 1 + digits.len()) && !found.contains(&number) {
+            found.push(number);
+        }
+    }
+    found
+}
+
+/// Whether the text has `name` as a word of its own: `M57's` names M57, `M570` does not.
+fn names(text: &str, name: &str) -> bool {
+    let mut places = text.match_indices(name);
+    places.any(|(at, _)| stands_alone(text, at, at + name.len()))
+}
+
+/// Whether no letter, digit or underscore stands directly before or after this part of the text.
+fn stands_alone(text: &str, start: usize, end: usize) -> bool {
+    let goes_on = |c: char| c.is_alphanumeric() || c == '_';
+    !text[..start].ends_with(goes_on) && !text[end..].starts_with(goes_on)
+}
+
+/// The code a title begins with, such as `M54`, and what follows it: one to three capitals and a
+/// number.
+pub fn code_of(title: &str) -> Option<(&str, &str)> {
+    let letters = title.chars().take_while(char::is_ascii_uppercase).count();
+    let digits = title.chars().skip(letters);
+    let digits = digits.take_while(char::is_ascii_digit).count();
+    let (code, rest) = title.split_at(letters + digits);
+    let ends = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    ((1..=3).contains(&letters) && digits > 0 && ends).then_some((code, rest))
+}
+
+/// What a sentence calls a milestone: its code, else its whole title.
+fn name_of(title: &str) -> &str {
+    let title = title.trim();
+    code_of(title).map_or(title, |(code, _)| code)
+}
+
+/// `#1, #2`.
+fn listed(numbers: &[u64]) -> String {
+    let numbers: Vec<String> = numbers.iter().map(|number| format!("#{number}")).collect();
+    numbers.join(", ")
+}
+
+/// `#1 waits for it`, `#1, #2 wait for it`.
+fn wait_for(waiting: &[u64], on: &str) -> String {
+    let wait = if waiting.len() == 1 { "waits" } else { "wait" };
+    format!("{} {wait} for {on}", listed(waiting))
+}
+
 fn by(author: Option<&str>, owner: &str) -> bool {
     // GitHub logins are case-insensitive.
     author.is_some_and(|author| author.eq_ignore_ascii_case(owner))
@@ -547,7 +803,7 @@ mod tests {
     use super::*;
     use crate::github::Relation;
     use crate::github::fake::{green_pr, issue, level, snapshot};
-    use crate::state::{Item, Switch};
+    use crate::state::Item;
 
     const OWNER: &str = "owner";
     const ROUND: &str = "milestone/m1";
@@ -1289,5 +1545,281 @@ mod tests {
         red.pull_requests[0].ci = CiStatus::Failure;
         let world = round_with(vec![red]).ran(2, Step::Review, Some(Outcome::Failed));
         assert!(can_run(&world.scene(), &milestone("M1")).is_empty());
+    }
+
+    // What speaks against starting a milestone.
+
+    const M59: &str = "M59: Shots show in the world";
+
+    fn titled(number: u64, title: &str, open_issues: u32) -> Milestone {
+        Milestone {
+            number,
+            title: title.to_owned(),
+            url: String::new(),
+            description: String::new(),
+            open_issues,
+            closed_issues: 0,
+            due: None,
+        }
+    }
+
+    /// These issues, with nothing on, as a read of GitHub has them: with both sides of each
+    /// relation.
+    fn unstarted(milestones: Vec<Milestone>, mut issues: Vec<Issue>) -> World {
+        let blocked: Vec<(u64, Vec<Relation>)> = issues
+            .iter()
+            .map(|issue| (issue.number, issue.blocked_by.clone()))
+            .collect();
+        for issue in &mut issues {
+            issue.target = "main".to_owned();
+            let of = blocked
+                .iter()
+                .filter(|(_, by)| by.iter().any(|on| on.number == issue.number));
+            issue.blocking = of.map(|(number, _)| open(*number)).collect();
+        }
+        let mut world = world(issues);
+        world.kept = Kept::default();
+        world.snapshot.milestones = milestones;
+        world
+    }
+
+    /// `M1` with this description, before its first round.
+    fn described(description: &str, issues: Vec<Issue>) -> World {
+        let milestone = Milestone {
+            description: description.to_owned(),
+            ..titled(1, "M1", 1)
+        };
+        unstarted(vec![milestone], issues)
+    }
+
+    fn against(world: &World) -> Vec<String> {
+        against_running(&world.snapshot.milestones[0], &world.scene())
+    }
+
+    fn blocked_by(number: u64, by: &[u64]) -> Issue {
+        with(number, |issue| {
+            issue.blocked_by = by.iter().map(|on| open(*on)).collect();
+        })
+    }
+
+    /// aegis-engine as it was on 2026-12-23, when its milestone M59 ran.
+    fn aegis() -> World {
+        let m59 = Milestone {
+            description: include_str!("../tests/fixtures/github/m59.md").to_owned(),
+            ..titled(60, M59, 10)
+        };
+        let m57 = "M57: A game runs its own flow";
+        let m60 = "M60: The renderer draws what the scene says";
+        let milestones = vec![
+            m59,
+            titled(51, "M50: Characters carry props as authored", 0),
+            titled(52, "M51: Editor edits stay correct", 0),
+            titled(53, "M52: Scenes set their look by area", 0),
+            titled(54, "M53: UI for tools", 0),
+            titled(55, "M54: Cooking scales with the project", 0),
+            titled(56, "M55: Loading spares the frame loop", 0),
+            titled(57, "M56: Characters move like a player", 0),
+            titled(58, m57, 3),
+            titled(59, "M58: A game mixes its sounds", 0),
+            titled(61, m60, 9),
+            titled(62, "M61: Assets open in editors of their own", 10),
+        ];
+        let of_m59 = |number: u64, by: &[u64]| Issue {
+            milestone: Some(M59.to_owned()),
+            ..blocked_by(number, by)
+        };
+        let issues = vec![
+            of_m59(535, &[1095, 1096]),
+            of_m59(536, &[764]),
+            of(764, m60),
+            of(1055, m57),
+            of_m59(1092, &[]),
+            of_m59(1093, &[1107]),
+            of_m59(1094, &[]),
+            of_m59(1095, &[]),
+            of_m59(1096, &[1095]),
+            of_m59(1097, &[535, 1095]),
+            of_m59(1098, &[535, 536, 1095]),
+            of_m59(1099, &[535, 536, 1092, 1093, 1094, 1095, 1097]),
+            of(1107, m60),
+        ];
+        let mut world = unstarted(milestones, issues);
+        let merged = |number| PullRequest {
+            state: PrState::Merged,
+            ..green_pr(number)
+        };
+        world.snapshot.prs = [1022, 1023, 1030].map(merged).into();
+        world
+    }
+
+    #[test]
+    fn a_milestone_that_would_run_against_its_description_and_relations_says_so() {
+        assert_eq!(
+            against(&aegis()),
+            [
+                "#536 waits for #764, which is not switched on; #1098, #1099 wait for #536",
+                "#1093 waits for #1107, which is not switched on; #1099 waits for #1093",
+                "Its description waits for M57, which has 3 open issues",
+                "Its description waits for M60, which has 9 open issues",
+                "Its description waits for #1055, which is open and blocks none of its issues",
+                "Order names #1092 before #1095, but nothing makes #1095 wait: \
+                 #1095 would start first",
+                "Order names #535 before #1096, but nothing makes #1096 wait: \
+                 #1096 would start first",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_milestone_that_waits_for_nothing_says_nothing() {
+        let mut world = aegis();
+        world.snapshot.milestones[0].description = "**Target:** M60 and #1055.".to_owned();
+        assert_eq!(against(&world).len(), 2, "the relations");
+        let world = world.turn_on(milestone("M60: The renderer draws what the scene says"));
+        assert_eq!(against(&world), [""; 0]);
+    }
+
+    #[test]
+    fn a_blocker_counts_as_on_when_the_milestone_or_something_else_takes_it() {
+        let issues = || {
+            let other = of(7, "M2");
+            vec![
+                issue(1, OWNER),
+                blocked_by(2, &[1]),
+                blocked_by(3, &[7]),
+                other,
+            ]
+        };
+        let found = ["#3 waits for #7, which is not switched on"];
+        assert_eq!(against(&described("", issues())), found);
+        for on in [milestone("M2"), Entry::Issue(7)] {
+            let world = described("", issues()).turn_on(on);
+            assert_eq!(against(&world), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_wait_through_others_is_followed_and_an_idea_alone_is_none() {
+        let mut idea = blocked_by(3, &[8, 9]);
+        idea.labels = vec![IDEA.to_owned()];
+        let alone = described("", vec![idea.clone()]);
+        assert_eq!(against(&alone), [""; 0]);
+        let world = described("", vec![idea, blocked_by(4, &[3]), blocked_by(5, &[4])]);
+        assert_eq!(
+            against(&world),
+            ["#3 waits for #8, #9, which are not switched on; #4, #5 wait for #3"]
+        );
+    }
+
+    #[test]
+    fn outlines_and_decisions_that_others_wait_for_are_named() {
+        let outline = |number| with(number, |issue| issue.body = "Outline · later".to_owned());
+        let mut idea = outline(2);
+        idea.labels = vec![IDEA.to_owned()];
+        let world = described(
+            "",
+            vec![
+                outline(1),
+                idea,
+                labelled(3, NEEDS_DESIGN),
+                labelled(4, NEEDS_DESIGN),
+                blocked_by(5, &[4]),
+            ],
+        );
+        assert_eq!(
+            against(&world),
+            [
+                "#1 is not written out yet",
+                "#4 needs a decision from you, and #5 waits for it",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_milestone_is_named_by_its_code_or_its_whole_title() {
+        let waits = |text: &str| {
+            let mut world = described(&format!("Waits for: {text}"), vec![issue(1, OWNER)]);
+            let others = [
+                titled(2, "M57: Flow", 1),
+                titled(3, "Tidy up", 2),
+                titled(4, "M58: Sound", 0),
+            ];
+            world.snapshot.milestones.extend(others);
+            against(&world)
+        };
+        let flow = ["Its description waits for M57, which has 1 open issue"];
+        let tidy = ["Its description waits for Tidy up, which has 2 open issues"];
+        assert_eq!(waits("M57's scenes"), flow);
+        assert_eq!(waits("M57, M58 and M99"), flow);
+        assert_eq!(waits("the milestone Tidy up."), tidy);
+        for text in ["M570, AM57, M57_b and M1", "Tidy", "Untidy ups", "nothing"] {
+            assert_eq!(waits(text), [""; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn an_open_pr_and_an_issue_outside_without_a_relation_are_named() {
+        let text = "Waits for: #5, #6, #7, #8, #1, #9 and #5 again";
+        let issues = vec![blocked_by(1, &[7]), of(6, "M2"), of(7, "M2")];
+        let mut world = described(text, issues).turn_on(milestone("M2"));
+        let merged = PullRequest {
+            state: PrState::Merged,
+            ..green_pr(8)
+        };
+        world.snapshot.prs = vec![green_pr(5), merged];
+        assert_eq!(
+            against(&world),
+            [
+                "Its description waits for PR #5, which is still open",
+                "Its description waits for #6, which is open and blocks none of its issues",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_order_the_relations_keep_is_no_finding() {
+        let chain = || vec![issue(1, OWNER), blocked_by(2, &[3]), issue(3, OWNER)];
+        // #3 goes first, because #2 waits for it.
+        assert_eq!(
+            against(&described("Order: #3, #2, #1", chain())),
+            ["Order names #2 before #1, but nothing makes #1 wait: #1 would start first"]
+        );
+        assert_eq!(against(&described("Order: #3, #1, #2", chain())), [""; 0]);
+        // One that cannot run has no place in it, and neither has one that goes by itself.
+        let held = || vec![issue(1, OWNER), labelled(2, NEEDS_DESIGN), issue(3, OWNER)];
+        assert_eq!(against(&described("Order: #2, #1, #3", held())), [""; 0]);
+        let world = described("Order: #3, #1", held());
+        assert_eq!(against(&world).len(), 1);
+        assert_eq!(against(&world.turn_on(Entry::Issue(3))), [""; 0]);
+    }
+
+    #[test]
+    fn a_paragraph_goes_from_its_name_to_the_next_empty_line() {
+        let text =
+            "Target: x\r\n\r\n## __waits FOR:__ #1\r\nand #2\r\n \r\n#3\r\n\r\n**Order:** #4";
+        assert_eq!(numbers(&paragraph(text, WAITS_FOR).unwrap()), [1, 2]);
+        assert_eq!(numbers(&paragraph(text, ORDER).unwrap()), [4]);
+        assert_eq!(paragraph("In Order: #1\n\nÖrder: #2", ORDER), None);
+    }
+
+    #[test]
+    fn numbers_come_once_and_in_the_order_of_the_text() {
+        let text = "(#1043–#1047), o/r#7, #12ab, # 5, #9's, PR #3 and #9; #99999999999999999999";
+        assert_eq!(numbers(text), [1043, 1047, 9, 3]);
+    }
+
+    #[test]
+    fn the_question_shows_eight_sentences_at_most() {
+        let sentences = |count: usize| -> Vec<String> {
+            let numbers = 1..=count;
+            numbers.map(|number| format!("Sentence {number}")).collect()
+        };
+        let few = before_running("M59: Shots", &sentences(2));
+        assert_eq!(few, "Before M59 runs:\nSentence 1.\nSentence 2.");
+        let all = before_running("Tidy up", &sentences(8));
+        assert!(all.ends_with("\nSentence 8."), "{all}");
+        let many = before_running("Tidy up", &sentences(11));
+        assert!(many.starts_with("Before Tidy up runs:\n"), "{many}");
+        assert!(many.ends_with("\nSentence 8.\nAnd 3 more."), "{many}");
     }
 }
