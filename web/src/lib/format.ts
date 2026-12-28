@@ -88,7 +88,7 @@ export function sentence(text: string): string {
   return upper === '' || /[.!?…:]$/.test(upper) ? upper : `${upper}.`;
 }
 
-const STEPS: Record<Step, string> = { implement: 'Implement', review: 'Review', ci: 'CI', finish: 'Last tests' };
+const STEPS: Record<Step, string> = { implement: 'Implement', review: 'Review', ci: 'CI', finish: 'Last tests', gate: 'Gate' };
 
 /** A step this page does not know shows under its own name. */
 export function stepName(step: Step): string {

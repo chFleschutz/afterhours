@@ -36,6 +36,7 @@ use tracing::Instrument;
 pub use handle::Handle;
 pub use prompts::{DEFAULT_IMPLEMENT, ISSUE_PLACEHOLDER};
 
+use crate::changes::Watched;
 use crate::clock::now_unix;
 use crate::github::{self, Github, MergeMethod};
 use crate::machine::Machine;
@@ -74,6 +75,9 @@ pub struct DriverConfig {
     /// How long a PR may show no checks at all before the driver takes it that the project
     /// runs none on such PRs, and how long an update-branch may take to show a new head.
     pub no_checks_grace: Duration,
+    /// How long git may take to say what the commits of a round changed. Landings and starts wait
+    /// meanwhile; after it the round's PR is written with what is known.
+    pub changes_within: Duration,
     /// How long a session waits before it starts again after `claude` could not work. While
     /// that lasts, the waits get longer.
     pub claude_again: Duration,
@@ -392,11 +396,14 @@ impl<G: Github> Sight<G> {
         let branches: Vec<String> = asked.iter().cloned().collect();
         let snapshot = self.reader.read(&branches).await?;
         // After the read: the branch of every PR in it is in the run log by now.
-        let steps = with_store(&self.store, |store| store.all_steps()).await?;
+        let rounds = asked.clone();
+        let log = move |store: &mut Store| Ok((store.all_steps()?, store.commits(&rounds)?));
+        let (steps, commits) = with_store(&self.store, log).await?;
         Ok(Found {
             snapshot: Arc::unwrap_or_clone(snapshot),
             asked,
             steps: Arc::new(steps),
+            commits: Arc::new(commits),
         })
     }
 
@@ -531,6 +538,8 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
 ) -> anyhow::Result<Handle> {
     let mut store = store;
     let place = Arc::clone(&workspace);
+    let mut settings = config.settings.clone();
+    let (gated, watched) = in_state(&settings.borrow_and_update());
     let loaded = task::spawn_blocking(move || {
         // The project's folder may be another one than the last time.
         store.set_worktrees(|branch| place.path(branch))?;
@@ -540,6 +549,8 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
             kept,
             to_resume: resume.iter().map(|on| on.step.issue).collect(),
             steps: Arc::new(store.all_steps()?),
+            gated,
+            watched,
             ..DriverState::default()
         };
         // The issues a pause waited for may have ended.
@@ -573,6 +584,7 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
         readings,
         events,
         nows,
+        settings,
     };
     let worker = Arc::new(Worker {
         github,
@@ -612,6 +624,12 @@ pub async fn start<G: Github, R: Runner, W: Workspace>(
     ))
 }
 
+/// What the state has of the settings: whether there is a gate, and which files the owner wants
+/// to hear of.
+fn in_state(settings: &ProjectSettings) -> (bool, Watched) {
+    (settings.gate.is_some(), Watched::of(settings))
+}
+
 /// Ends the driver task when the worker or the poller breaks: held by one of them, it is
 /// dropped in the panic. The state ends with that task, so whoever shows the project notices.
 struct Alarm(Arc<Notify>);
@@ -634,6 +652,7 @@ struct Driver {
     readings: mpsc::Receiver<Reading>,
     events: mpsc::Receiver<Report>,
     nows: mpsc::UnboundedReceiver<Nowadays>,
+    settings: watch::Receiver<ProjectSettings>,
     /// See [`Alarm`].
     broken: Arc<Notify>,
 }
@@ -649,6 +668,14 @@ impl Driver {
                 }
                 // What a session did comes before the event that says it is over.
                 Some((issue, now)) = self.nows.recv() => self.show(issue, now),
+                Ok(()) = self.settings.changed() => {
+                    let now = in_state(&self.settings.borrow_and_update());
+                    self.state.send_if_modified(|state| {
+                        let changed = (state.gated, &state.watched) != (now.0, &now.1);
+                        (state.gated, state.watched) = now;
+                        changed
+                    });
+                }
                 order = self.orders.recv() => {
                     let Some((order, reply)) = order else { return };
                     let result = self.order(order).await;

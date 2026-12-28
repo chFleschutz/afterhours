@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::changes::{self, Changed, Commits, Watched};
 use crate::github::{CiStatus, Issue, Known, PrState, PullRequest, Snapshot, link_prs};
 use crate::model::{ActError, ActErrorKind, Step};
-use crate::picker::{IDEA, LastSteps, NEEDS_DESIGN};
-use crate::store::StepRecord;
-use crate::{transcript, worktree};
+use crate::picker::{self, IDEA, LastSteps, NEEDS_DESIGN};
+use crate::store::{StepRecord, gate_passed};
+use crate::{landing, transcript, worktree};
 
 /// Failures in a row that pause the project.
 pub const MAX_FAILURES_IN_A_ROW: u32 = 2;
@@ -89,6 +90,9 @@ pub struct Round {
     pub finished_head: Option<String>,
     /// The owner asked for changes, or answered: the own work begins again.
     pub changes_asked: bool,
+    /// With `changes_asked`: the owner only let it go on and wrote nothing. After a failed gate or
+    /// CI step only that step runs again, see [`crate::picker::own_work_due`].
+    pub without_words: bool,
     /// The driver only brought the finished branch up to date: CI has to pass again, but no
     /// session is needed.
     pub updated: bool,
@@ -111,6 +115,7 @@ impl Round {
             pr: None,
             finished_head: None,
             changes_asked: false,
+            without_words: false,
             updated: false,
             accepted: false,
             created_at: at,
@@ -137,13 +142,14 @@ impl Round {
     }
 
     /// Whether its PR waits for the owner's merge: the own work is through with this head, or
-    /// CI passed on one the driver only brought up to date.
-    pub fn is_ready(&self, snapshot: &Snapshot) -> bool {
+    /// CI passed on one the driver only brought up to date. `past_gate`: so did the project's gate,
+    /// when it has one. See [`DriverState::is_ready`].
+    fn is_ready(&self, snapshot: &Snapshot, past_gate: bool) -> bool {
         let Some(pr) = self.pr_in(snapshot) else {
             return false;
         };
         let finished = self.finished_head.as_ref() == Some(&pr.head_commit);
-        let updated = self.updated && pr.ci == CiStatus::Success;
+        let updated = self.updated && pr.ci == CiStatus::Success && past_gate;
         self.is_open()
             && !self.changes_asked
             && !pr.draft
@@ -364,6 +370,12 @@ impl Running {
     pub fn waits_for_ci(&self) -> bool {
         self.step == Step::Ci && self.transcript.is_none()
     }
+
+    /// The project's gate command runs or is about to, not a session that fixes what it found.
+    pub fn runs_gate(&self) -> bool {
+        let log = self.transcript.as_deref().is_some_and(transcript::is_log);
+        self.step == Step::Gate && log
+    }
 }
 
 /// A session that answers the owner without going on, or that is open in a terminal.
@@ -411,9 +423,40 @@ pub struct DriverState {
     /// Why GitHub does not take what a milestone needs to go on, by its title.
     pub stuck: BTreeMap<String, String>,
     pub steps: Arc<Steps>,
+    /// The project has a gate command.
+    pub gated: bool,
+    /// What the commits of the rounds changed, as far as the run log knows. It learns of new ones
+    /// when the driver writes a round's PR.
+    pub commits: Arc<Commits>,
+    /// The tests and checks the owner wants to hear of.
+    pub watched: Watched,
 }
 
 impl DriverState {
+    /// Whether the PR of `round` waits for the owner's merge, as far as the last read says.
+    pub fn is_ready(&self, round: &Round) -> bool {
+        self.snapshot.as_ref().is_some_and(|read| {
+            let past = |pr: &PullRequest| self.is_past_gate(pr.number, &pr.head_commit);
+            round.is_ready(read, round.pr_in(read).is_some_and(past))
+        })
+    }
+
+    /// Whether nothing is left for the gate on commit `head` of the round's PR `pr`: it passed
+    /// there, or the project has none.
+    pub fn is_past_gate(&self, pr: u64, head: &str) -> bool {
+        let steps = self.steps.get(&pr).map_or(&[][..], Vec::as_slice);
+        !self.gated || gate_passed(steps, head) == Some(true)
+    }
+
+    /// The tests and checks that what is in the round on `branch` changed.
+    pub fn changed_checks(&self, branch: &str) -> Vec<Changed> {
+        let (Some(read), Some(commits)) = (&self.snapshot, self.commits.get(branch)) else {
+            return Vec::new();
+        };
+        let landed = landing::landings(read, branch);
+        changes::changed(&read.repo.name, commits, &landed, &self.watched)
+    }
+
     pub fn runs(&self, issue: u64) -> bool {
         self.running.iter().any(|running| running.issue == issue)
     }
@@ -508,6 +551,8 @@ pub enum Order {
     GivenBack {
         issue: u64,
         on: Option<Entry>,
+        /// Words of theirs wait for its next session.
+        words: bool,
     },
     /// The owner lets this PR land as it is.
     Approve {
@@ -603,10 +648,11 @@ pub fn apply(state: &mut DriverState, order: Order, now: u64) -> Result<(), ActE
             Ok(())
         }
         Order::Dismiss { issue, kind } => dismiss(state, issue, kind),
-        Order::GivenBack { issue, on } => {
+        Order::GivenBack { issue, on, words } => {
             settle(&mut state.kept, issue);
             if let Some(round) = open_round_of_pr(&mut state.kept, issue) {
                 round.changes_asked = true;
+                round.without_words = !words;
             }
             if let Some(entry) = on {
                 go_on(&mut state.kept, entry);
@@ -669,8 +715,14 @@ pub fn apply(state: &mut DriverState, order: Order, now: u64) -> Result<(), ActE
             Ok(())
         }
         Order::Updated { branch } => {
+            let mut entry = None;
             if let Some(round) = state.kept.round_mut(&branch) {
                 round.updated = true;
+                entry = Some(Entry::Milestone(round.milestone.clone()));
+            }
+            // Its own work has to run the gate there, before the owner can merge it.
+            if let Some(entry) = entry.filter(|_| state.gated) {
+                go_on(&mut state.kept, entry);
             }
             Ok(())
         }
@@ -981,6 +1033,7 @@ pub fn apply_event(state: &mut DriverState, event: Event, now: u64) {
             {
                 // The run log goes on with this run from here on.
                 round.changes_asked = false;
+                round.without_words = false;
             }
             state.to_resume.retain(|issue| *issue != running.issue);
             state.running.push(running);
@@ -1191,6 +1244,8 @@ pub struct Found {
     /// The branches it was asked for: one that is not in the snapshot does not exist.
     pub asked: BTreeSet<String>,
     pub steps: Arc<Steps>,
+    /// Of the branches it was asked for.
+    pub commits: Arc<Commits>,
 }
 
 /// Takes over a read at `now` (Unix seconds), and settles what GitHub decided meanwhile: a
@@ -1238,6 +1293,7 @@ pub fn apply_read(state: &mut DriverState, read: Read, now: u64) {
     kept.items = items;
     state.snapshot = Some(Arc::new(found.snapshot));
     state.steps = found.steps;
+    state.commits = found.commits;
     state.read_error = None;
     rest(state);
 }
@@ -1370,6 +1426,7 @@ fn settle_round(
                 round.pr = None;
                 round.finished_head = None;
                 round.changes_asked = false;
+                round.without_words = false;
                 round.updated = false;
             }
         }
@@ -1461,18 +1518,19 @@ pub fn free_name(names: Vec<String>, snapshot: &Snapshot) -> Option<String> {
     })
 }
 
-/// The open PR that somebody else made for this milestone, from a branch with its code: two
-/// branches would do the same work.
+/// The open PR that somebody else made for this milestone, from a branch with its name, or with
+/// its code when the title begins with one: two branches would do the same work.
 pub fn taken_elsewhere(title: &str, snapshot: &Snapshot, rounds: &[Round]) -> Option<u64> {
     let number = snapshot.milestone(title).map_or(0, |found| found.number);
-    let slug = round_slug(title, number);
-    let code = slug.split('-').next().unwrap_or(&slug);
-    let (whole, start) = (format!("milestone/{slug}"), format!("milestone/{code}-"));
+    let whole = format!("milestone/{}", round_slug(title, number));
+    // The first word of another title says nothing: "Release 1" is not "Release 2".
+    let code = picker::code_of(title.trim());
+    let start = code.map(|(code, _)| format!("milestone/{}-", code.to_ascii_lowercase()));
     let mut prs = snapshot.prs.iter();
     prs.find(|pr| {
         let head = &pr.head_branch;
         pr.state == PrState::Open
-            && (*head == whole || head.starts_with(&start))
+            && (*head == whole || start.as_ref().is_some_and(|start| head.starts_with(start)))
             && !rounds.iter().any(|round| round.branch == *head)
     })
     .map(|pr| pr.number)
@@ -1573,11 +1631,13 @@ mod tests {
 
     fn sees(state: &mut DriverState, snapshot: Snapshot) {
         let steps = Arc::clone(&state.steps);
+        let commits = Arc::clone(&state.commits);
         let asked = state.kept.rounds.iter().map(|on| on.branch.clone());
         let found = Found {
             snapshot,
             asked: asked.collect(),
             steps,
+            commits,
         };
         let read = Read {
             result: Ok(found),
@@ -1609,6 +1669,7 @@ mod tests {
             ended_at: None,
             outcome: Some(Outcome::Done),
             talked_to: None,
+            gate: None,
         }
     }
 
@@ -1779,6 +1840,7 @@ mod tests {
             number: 4,
             title: title.to_owned(),
             url: String::new(),
+            description: String::new(),
             open_issues: 1,
             closed_issues: 0,
             due: None,
@@ -1857,7 +1919,8 @@ mod tests {
             fails(&mut state, issue);
         }
         for issue in [1, 2] {
-            take(&mut state, Order::GivenBack { issue, on: None });
+            let (on, words) = (None, false);
+            take(&mut state, Order::GivenBack { issue, on, words });
         }
         assert_eq!(state.kept.run_state, RunState::Paused);
         assert_eq!(items(&state), [(2, ItemKind::Paused)], "it still rests");
@@ -2000,6 +2063,7 @@ mod tests {
         let order = Order::GivenBack {
             issue: 7,
             on: Some(Entry::Issue(7)),
+            words: false,
         };
         take(&mut state, order.clone());
         assert_eq!(items(&state), []);
@@ -2009,6 +2073,31 @@ mod tests {
         take(&mut paused, Order::Pause);
         take(&mut paused, order);
         assert_eq!(paused.kept.run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn a_round_given_back_knows_whether_the_owner_wrote_something() {
+        let mut state = running();
+        state.kept.rounds = vec![Round {
+            pr: Some(50),
+            ..Round::new("M1", ROUND, 1)
+        }];
+        let flags = |state: &DriverState| {
+            let round = &state.kept.rounds[0];
+            (round.changes_asked, round.without_words)
+        };
+        // The last word counts, as long as nothing has begun.
+        for words in [false, true, false] {
+            let (issue, on) = (50, None);
+            take(&mut state, Order::GivenBack { issue, on, words });
+            assert_eq!(flags(&state), (true, !words));
+        }
+        let own = Running {
+            own: true,
+            ..run_of(50)
+        };
+        start(&mut state, own);
+        assert_eq!(flags(&state), (false, false));
     }
 
     #[test]
@@ -2090,7 +2179,7 @@ mod tests {
         state.kept.rounds[0].pr = Some(50);
         state.kept.rounds[0].finished_head = Some("r0".to_owned());
         sees(&mut state, read(Vec::new(), vec![round_pr(|_| {})]));
-        assert!(state.kept.rounds[0].is_ready(state.snapshot.as_ref().unwrap()));
+        assert!(state.is_ready(&state.kept.rounds[0]));
         sees(&mut state, read(Vec::new(), Vec::new()));
         let round = &state.kept.rounds[0];
         assert!(round.is_open());
@@ -2164,15 +2253,17 @@ mod tests {
 
     #[test]
     fn a_round_is_ready_only_with_the_head_that_passed() {
-        let ready = |round: &dyn Fn(&mut Round), pr: &dyn Fn(&mut PullRequest)| {
+        let is_ready = |round: &dyn Fn(&mut Round), pr: &dyn Fn(&mut PullRequest), past_gate| {
             let mut on = Round {
                 pr: Some(50),
                 finished_head: Some("r0".to_owned()),
                 ..Round::new("M1", ROUND, 10)
             };
             round(&mut on);
-            on.is_ready(&read(Vec::new(), vec![round_pr(|on| pr(on))]))
+            on.is_ready(&read(Vec::new(), vec![round_pr(|on| pr(on))]), past_gate)
         };
+        let ready =
+            |round: &dyn Fn(&mut Round), pr: &dyn Fn(&mut PullRequest)| is_ready(round, pr, true);
         assert!(ready(&|_| {}, &|_| {}));
         assert!(!ready(&|_| {}, &|pr| pr.head_commit = "r1".to_owned()));
         assert!(!ready(&|_| {}, &|pr| pr.draft = true));
@@ -2184,6 +2275,9 @@ mod tests {
         };
         assert!(ready(&updated, &|_| {}));
         assert!(!ready(&updated, &|pr| pr.ci = CiStatus::Pending));
+        // Nor before the gate passed there. On the head that is through it did.
+        assert!(!is_ready(&updated, &|_| {}, false));
+        assert!(is_ready(&|_| {}, &|_| {}, false));
     }
 
     #[test]
@@ -2211,7 +2305,7 @@ mod tests {
         assert!(round.accepted && round.updated);
         // Where GitHub has no drafts, the PR would look ready before its checks are through.
         let pending = round_pr(|pr| pr.ci = CiStatus::Pending);
-        assert!(!round.is_ready(&read(Vec::new(), vec![pending])));
+        assert!(!round.is_ready(&read(Vec::new(), vec![pending]), true));
         // It holds when more lands.
         let landed = Event::Landed {
             branch: ROUND.to_owned(),
@@ -2443,35 +2537,48 @@ mod tests {
         assert_eq!(free_name(names, &read).as_deref(), Some("milestone/m1-4"));
     }
 
-    #[test]
-    fn a_milestone_somebody_already_works_on_in_one_branch_is_found() {
+    /// What is on GitHub when milestone `title` is open and so is #3, a PR from branch `head`.
+    fn with_pr_from(title: &str, head: &str) -> Snapshot {
         let mut found = read(Vec::new(), Vec::new());
         found.milestones.push(Milestone {
             number: 7,
-            title: "M54 Physics".to_owned(),
+            title: title.to_owned(),
             url: String::new(),
+            description: String::new(),
             open_issues: 1,
             closed_issues: 0,
             due: None,
         });
-        let pr = |head: &str| PullRequest {
+        found.prs.push(PullRequest {
             head_branch: head.to_owned(),
             ..green_pr(3)
-        };
-        let other = |head: &str| {
-            let read = Snapshot {
-                prs: vec![pr(head)],
-                ..found.clone()
-            };
-            taken_elsewhere("M54 Physics", &read, &[])
-        };
+        });
+        found
+    }
+
+    #[test]
+    fn a_milestone_somebody_already_works_on_in_one_branch_is_found() {
+        let title = "M54 Physics";
+        let other = |head: &str| taken_elsewhere(title, &with_pr_from(title, head), &[]);
         assert_eq!(other("milestone/m54-physics"), Some(3));
         assert_eq!(other("milestone/m54-forces"), Some(3), "the same code");
         assert_eq!(other("milestone/m5-physics"), None);
         assert_eq!(other("issue/54-physics"), None);
-        let own = [Round::new("M54 Physics", "milestone/m54-physics", 10)];
-        found.prs = vec![pr("milestone/m54-physics")];
-        assert_eq!(taken_elsewhere("M54 Physics", &found, &own), None);
+        let own = [Round::new(title, "milestone/m54-physics", 10)];
+        let found = with_pr_from(title, "milestone/m54-physics");
+        assert_eq!(taken_elsewhere(title, &found, &own), None);
+    }
+
+    #[test]
+    fn a_first_word_that_is_no_code_does_not_make_two_milestones_one() {
+        let taken = |title: &str, head: &str| {
+            let found = with_pr_from(title, head);
+            taken_elsewhere(title, &found, &[])
+        };
+        assert_eq!(taken("Release 2", "milestone/release-1"), None);
+        assert_eq!(taken("Release 1", "milestone/release-1"), Some(3));
+        assert_eq!(taken("Release 1", "milestone/release-10"), None);
+        assert_eq!(taken("???", "milestone/7"), Some(3), "by its number");
     }
 
     #[test]

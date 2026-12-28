@@ -89,6 +89,9 @@ pub struct Milestone {
     pub number: u64,
     pub title: String,
     pub url: String,
+    /// Its text. Data only: [`crate::picker::against_running`] takes numbers and names from it, and
+    /// none of it goes into a prompt or onto the page.
+    pub description: String,
     pub open_issues: u32,
     pub closed_issues: u32,
     /// Unix seconds.
@@ -189,6 +192,9 @@ pub struct PullRequest {
     pub changed_files: u32,
     /// When it merged, in Unix seconds.
     pub merged_at: Option<u64>,
+    /// The commit its merge left on the base branch: a merge commit, a squash, or the last one of
+    /// a rebase.
+    pub merge_commit: Option<String>,
     pub labels: Vec<String>,
     /// CI on the head commit.
     pub ci: CiStatus,
@@ -1047,7 +1053,7 @@ fn unix(time: &str) -> Option<u64> {
 const MILESTONES: &str = "milestones(first: 50, states: OPENAFTER) {
   pageInfo { hasNextPage endCursor }
   nodes {
-    number title url dueOn
+    number title url description dueOn
     open: issues(states: OPEN) { totalCount }
     closed: issues(states: CLOSED) { totalCount }
   }
@@ -1112,6 +1118,7 @@ const PR_FRAGMENT: &str = "
 fragment pr on PullRequest {
   number title url body state isDraft isCrossRepository
   headRefName headRefOid baseRefName mergedAt additions deletions changedFiles
+  mergeCommit { oid }
   author { login }
   reviewThreads(first: 100) { nodes { id isResolved path } }
   statusCheckRollup { state }
@@ -1528,6 +1535,7 @@ struct MilestoneNode {
     number: u64,
     title: String,
     url: String,
+    description: Option<String>,
     due_on: Option<String>,
     open: Count,
     closed: Count,
@@ -1539,6 +1547,7 @@ impl From<MilestoneNode> for Milestone {
             number: node.number,
             title: node.title,
             url: node.url,
+            description: node.description.unwrap_or_default(),
             open_issues: node.open.total_count,
             closed_issues: node.closed.total_count,
             due: node.due_on.as_deref().and_then(unix),
@@ -1670,6 +1679,7 @@ struct PullRequestNode {
     head_ref_oid: String,
     base_ref_name: String,
     merged_at: Option<String>,
+    merge_commit: Option<Oid>,
     additions: u32,
     deletions: u32,
     changed_files: u32,
@@ -1821,6 +1831,7 @@ impl PullRequestNode {
             deletions: self.deletions,
             changed_files: self.changed_files,
             merged_at: self.merged_at.as_deref().and_then(unix),
+            merge_commit: self.merge_commit.map(|commit| commit.oid),
             labels: names(self.labels),
             ci: self
                 .status_check_rollup
@@ -2187,6 +2198,8 @@ mod tests {
             ]
         );
         assert_eq!(read.milestones[0].due, Some(1_798_934_400));
+        assert_eq!(read.milestones[0].description, "**Waits for:** M56");
+        assert_eq!(read.milestones[1].description, "", "it has none");
         assert_eq!(
             read.branches["milestone/m2-tools"],
             Branch {
@@ -2264,6 +2277,8 @@ mod tests {
         let merged = read.pr(1064).unwrap();
         assert_eq!(merged.state, PrState::Merged);
         assert_eq!(merged.merged_at, Some(1_796_490_239));
+        let commit = merged.merge_commit.as_deref();
+        assert_eq!(commit, Some("5e6f7a8b9c0d1e2f3a4b5c6d7e8f90123456789a"));
         // GitHub links no PR that merges into another branch; its text does.
         assert_eq!(merged.base_branch, "milestone/m2-tools");
         assert!(merged.closes.is_empty());

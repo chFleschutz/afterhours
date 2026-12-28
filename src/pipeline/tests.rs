@@ -7,7 +7,7 @@ mod owner;
 mod restarts;
 mod rounds;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::prompts::*;
 use super::*;
@@ -138,22 +138,26 @@ fn transcript(issue: u64, name: &str) -> PathBuf {
     crate::transcript::path("data".as_ref(), issue, name)
 }
 
+/// Says what a session does, once it starts.
+type Said = Box<dyn FnOnce() -> Script + Send>;
+
 /// What the sessions do: what a test says for an issue's step, else the step's work.
 struct Sessions {
     github: Arc<FakeGithub>,
     /// By issue and step; `talk` for a session that only answers.
-    said: Mutex<HashMap<(u64, String), VecDeque<Script>>>,
+    said: Mutex<HashMap<(u64, String), VecDeque<Said>>>,
 }
 
 impl Sessions {
     fn answer(&self, call: &Call) -> Script {
         let (number, step) = whose(call);
-        let mut said = self.said.lock().unwrap();
-        if let Some(script) = said
-            .get_mut(&(number, step.clone()))
-            .and_then(VecDeque::pop_front)
-        {
-            return script;
+        let said = {
+            let mut said = self.said.lock().unwrap();
+            let of_step = said.get_mut(&(number, step.clone()));
+            of_step.and_then(VecDeque::pop_front)
+        };
+        if let Some(said) = said {
+            return said();
         }
         let session = format!("{step}-{number}");
         let github = Arc::clone(&self.github);
@@ -163,7 +167,9 @@ impl Sessions {
                 let work = move || implement(&github, number, &prompt);
                 Script::Then(completed(&session), Box::new(work))
             }
-            "ci" => Script::Then(completed(&session), Box::new(move || fix(&github, number))),
+            "ci" | "gate" => {
+                Script::Then(completed(&session), Box::new(move || fix(&github, number)))
+            }
             _ => Script::Outcome(completed(&session)),
         }
     }
@@ -229,6 +235,26 @@ fn fix(github: &FakeGithub, number: u64) {
     github.push(&head_branch, &format!("{head_commit}+fix"));
 }
 
+/// The names of the run logs that the worlds of this test run have had.
+static LOGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Two worlds with one name share a run log while both are there, and each finds the other's
+/// steps in it. So a name is good for one world, also after that one is gone.
+fn claim_log(log: &str) {
+    let is_new = LOGS.lock().unwrap().insert(log.to_owned());
+    assert!(
+        is_new,
+        "the run log `{log}` belongs to another world of this test run: give this one its own name"
+    );
+}
+
+#[test]
+#[should_panic(expected = "the run log `claimed-twice` belongs to another world")]
+fn a_second_world_with_the_same_run_log_is_refused() {
+    let _first = World::new("claimed-twice", Vec::new());
+    World::new("claimed-twice", Vec::new());
+}
+
 /// A project with its GitHub, its PC and its run log, and the driver on them.
 struct World {
     github: Arc<FakeGithub>,
@@ -245,8 +271,10 @@ struct World {
 
 impl World {
     /// These issues are in M1, nothing is on, and every PR's checks pass. `log` names the run
-    /// log: each test has its own.
+    /// log: each world has its own, and a second one with the same name panics. What a restart
+    /// finds is a matter of one world: [`World::start`] and [`World::restart`] open its log again.
     fn new(log: &str, issues: Vec<Issue>) -> Self {
+        claim_log(log);
         let github = Arc::new(FakeGithub::with("M1", issues));
         github.run_checks(Some(CiStatus::Success));
         let sessions = Arc::new(Sessions {
@@ -270,6 +298,7 @@ impl World {
                 plugin_dir: PathBuf::from("plugin"),
                 data_dir: PathBuf::from("data"),
                 no_checks_grace: Duration::from_millis(200),
+                changes_within: Duration::from_secs(60),
                 claude_again: Duration::from_millis(20),
                 settings: watch::channel(ProjectSettings::default()).1,
             },
@@ -284,11 +313,40 @@ impl World {
         self
     }
 
+    /// The project has a gate command.
+    fn gated(mut self) -> Self {
+        let settings = ProjectSettings {
+            gate: Some("ctest".to_owned()),
+            ..ProjectSettings::default()
+        };
+        self.config.settings = watch::channel(settings).1;
+        self
+    }
+
+    /// The commits the gate ran on.
+    fn gate_heads(&self) -> Vec<String> {
+        let gates = self.workspace.gates().into_iter();
+        gates.map(|gate| gate.head).collect()
+    }
+
+    /// Waits until the gate has begun so often.
+    async fn until_gates(&self, count: usize) {
+        self.eventually(&format!("run {count} of the gate"), || {
+            self.workspace.gates().len() >= count
+        })
+        .await;
+    }
+
     /// The next session of the issue's step does this.
     fn say(&self, issue: u64, step: &str, script: Script) {
+        self.say_then(issue, step, move || script);
+    }
+
+    /// The same, but `script` is asked only once the session starts: for one that names a time.
+    fn say_then(&self, issue: u64, step: &str, script: impl FnOnce() -> Script + Send + 'static) {
         let mut said = self.sessions.said.lock().unwrap();
         let of_step = said.entry((issue, step.to_owned())).or_default();
-        of_step.push_back(script);
+        of_step.push_back(Box::new(script));
     }
 
     /// The same, for a session that ends well after it did `work` on GitHub.
@@ -513,12 +571,8 @@ impl World {
     /// Waits until the M1's PR waits for the owner's merge.
     async fn until_ready(&self) {
         self.until("the round to be ready", |state| {
-            let read = state.snapshot.as_ref();
             let round = state.kept.round("M1");
-            round
-                .zip(read)
-                .is_some_and(|(round, read)| round.is_ready(read))
-                && state.running.is_empty()
+            round.is_some_and(|round| state.is_ready(round)) && state.running.is_empty()
         })
         .await;
     }
@@ -587,6 +641,15 @@ impl World {
         self.until_session(issue, step).await;
         self.act(Act::Stop { issue }).await;
         self.until_ended(issue, Outcome::Killed).await;
+    }
+
+    /// Waits until the issue's run says that it waits for this.
+    async fn until_waits(&self, issue: u64, why: &str) {
+        self.until(&format!("#{issue} to say: {why}"), |state| {
+            let mut running = state.running.iter();
+            running.any(|on| on.issue == issue && on.now.as_deref() == Some(why))
+        })
+        .await;
     }
 
     /// Waits until the issue's run waits for CI.
@@ -700,8 +763,13 @@ fn ask(github: &FakeGithub, number: u64) {
 }
 
 fn run_m1() -> Act {
+    run("M1")
+}
+
+fn run(milestone: &str) -> Act {
     Act::Run {
-        milestone: "M1".to_owned(),
+        milestone: milestone.to_owned(),
+        anyway: false,
     }
 }
 

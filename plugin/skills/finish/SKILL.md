@@ -90,6 +90,8 @@ or a changed rule also has to fit. When both cannot be true, `git merge --abort`
   branch has too is not yours: look for an issue (`gh issue list --search`), else create one without
   a milestone, and name it in **Tested**.
 - A failure you cannot fix: ask the owner, with what fails, what you tried and the options.
+- **When the prompt names a gate command,** afterhours runs it after your session and writes its
+  result into the block. Name under **Tested** only what you ran yourself.
 
 ## 4. Write it down
 

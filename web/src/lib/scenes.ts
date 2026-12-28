@@ -63,6 +63,7 @@ const TITLES: Record<number, string> = {
   391: 'Let a submit wait on other queues',
   1036: 'Stage uploads from the jobs that prepare them',
   1037: 'Upload assets on the transfer queue',
+  1038: 'Warm the pipeline cache while assets load',
   1009: "Carry the wheel, typed text and the clipboard in the UI's input",
   1010: 'Feed the wheel, typed text and the clipboard to canvases',
   1011: 'Add a `ScrollContainer`',
@@ -143,6 +144,7 @@ export function pr(number: number, over: Partial<Pr> = {}): Pr {
     before_merging: [],
     summary: 'Does what the issue asks for and adds a test for it.',
     decided: [],
+    changed_checks: [],
     try_it: null,
     ...over,
   };
@@ -161,7 +163,7 @@ export function project(id: string, name: string, over: Partial<Project> = {}): 
     read_at: null,
     milestones: [],
     loose: [],
-    settings: { prepare: null, implement: null },
+    settings: { prepare: null, implement: null, gate: null, checks: ['.github/**', '.claude/**'], tests: [] },
     ...over,
   };
 }
@@ -207,7 +209,7 @@ function steps(until: number, runs: boolean, ...list: [Step, number, StepView['o
       started_at,
       ended_at: isRunning ? null : start,
       outcome: isRunning ? null : (outcome ?? 'done'),
-      transcript: hasSession ? `${step}-${attempt}.jsonl` : null,
+      transcript: hasSession ? `${step}-${attempt}.${step === 'gate' ? 'log' : 'jsonl'}` : null,
       note: hasSession || isRunning ? null : CI_PASSED,
     };
   });
@@ -335,6 +337,7 @@ export function transcript(issue: number, file: string, of: IssueRow | null): Tr
     }
   }
   const step = file.split('-')[0];
+  if (file.endsWith('.log') && file !== 'setup.log') return [entry('plain', 'Test project C:/Workspace/repos/aegis-engine/build'), entry('plain', '100% tests passed, 0 tests failed out of 812')];
   if (file === 'setup.log') return [entry('plain', 'npm ci'), entry('plain', 'added 212 packages in 9 s')];
   if (of?.status === 'question' || of?.question) {
     const words = of.question ?? CAPSULE_QUESTION;
@@ -450,7 +453,7 @@ export function scene(name: string, now: number): Scene {
   const { state } = world;
   const M56 = 'M56: Characters move like a player';
   const later = () => [
-    milestone('M55: Loading spares the frame loop', [row(1035), decision(999), decision(391), decision(1036), decision(1037)]),
+    milestone('M55: Loading spares the frame loop', [row(1035), decision(999), decision(391), decision(1036), decision(1037), waiting(1038, 'Waits for #1037')]),
     milestone('M57: A game runs its own flow', [1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060].map((number) => row(number))),
   ];
   const loose = (count: number) =>
@@ -556,13 +559,17 @@ export function scene(name: string, now: number): Scene {
         { issue: 1026, text: 'Enter makes a new line in the inspector, Ctrl+Enter ends the edit.', undo: '`StringEditor::handleKey`' },
         { issue: 1025, text: 'Play mode leaves Ctrl+C and Ctrl+V to the game.', undo: 'the list in `EditorShortcuts::inPlayMode`' },
       ],
+      changed_checks: [
+        { issue: 1016, commits: [], files: [{ path: 'tests/render_passes/snapshots/controls.txt', what: '+4 −1' }, { path: 'tests/ui/controls.test.cpp', what: '−7' }], more: 0 },
+        { issue: null, commits: ['ca8bbd8'], files: [{ path: 'tests/device/main.cpp', what: '+12 −0' }], more: 0 },
+      ],
       before_merging,
       try_it: 'Scroll the settings, open *Quality*, type a name and press Enter.\n\n```\nExamples.exe --scene scenes/controls.scene\n```',
     });
     return milestone('M53: UI for tools', tools.map((number, index) => landed(number, time(23, 30) + index * 25 * MIN, { into: 'milestone/m53-ui-for-tools' })), {
       phase: 'ready',
       pr: own,
-      own: { ...row(1042, 'UI for tools'), url: own.url, status: 'idle', since: at, pr: own, steps: steps(at, false, ['finish', 31], ['ci', 14]) },
+      own: { ...row(1042, 'UI for tools'), url: own.url, status: 'idle', since: at, pr: own, steps: steps(at, false, ['finish', 31], ['gate', 12], ['ci', 14]) },
       history: [moment(time(4, 3), 'started', 1042), moment(at, 'ready')],
     });
   };

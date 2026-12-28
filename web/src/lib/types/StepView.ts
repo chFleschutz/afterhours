@@ -7,7 +7,7 @@ import type { StepOutcome } from "./StepOutcome";
  */
 export type StepView = { step: Step, attempt: number, started_at: number, ended_at: number | null, outcome: StepOutcome | null, 
 /**
- * Names the transcript for `follow`, when a session ran.
+ * Names the transcript for `follow`, when a session ran, or the output of a command.
  */
 transcript: string | null, 
 /**

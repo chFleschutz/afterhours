@@ -30,6 +30,7 @@ pub fn step_name(step: Step) -> &'static str {
         Step::Review => "review",
         Step::Ci => "ci",
         Step::Finish => "finish",
+        Step::Gate => "gate",
     }
 }
 
@@ -38,19 +39,34 @@ pub fn name(step: Step, attempt: u32) -> String {
     format!("{}-{attempt}.jsonl", step_name(step))
 }
 
-/// Whether `file` is a name afterhours gives: [`SETUP`] or one of [`name`]'s. Only such files
-/// are read for the window, so nothing else on the PC can be.
+/// The name of the file with the output of the gate command, such as `gate-1.log`. The session
+/// that fixes what it found has the [`name`] of the same attempt.
+pub fn gate_log(attempt: u32) -> String {
+    format!("{}-{attempt}.log", step_name(Step::Gate))
+}
+
+/// Whether `file` is what a command wrote, not a session.
+pub fn is_log(file: &str) -> bool {
+    file.ends_with(".log")
+}
+
+/// Whether `file` is a name afterhours gives: [`SETUP`], a [`gate_log`] or one of [`name`]'s. Only
+/// such files are read for the window, so nothing else on the PC can be.
 pub fn is_name(file: &str) -> bool {
     if file == SETUP {
         return true;
     }
-    let stem = file.strip_suffix(".jsonl");
+    let (stem, steps): (_, &[&str]) = match file.strip_suffix(".log") {
+        Some(stem) => (Some(stem), &["gate"]),
+        None => (
+            file.strip_suffix(".jsonl"),
+            &["implement", "review", "ci", "finish", "gate"],
+        ),
+    };
     let Some((step, attempt)) = stem.and_then(|stem| stem.rsplit_once('-')) else {
         return false;
     };
-    matches!(step, "implement" | "review" | "ci" | "finish")
-        && !attempt.is_empty()
-        && attempt.chars().all(|c| c.is_ascii_digit())
+    steps.contains(&step) && !attempt.is_empty() && attempt.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Where the issue's file `name` is: `<data_dir>/transcripts/<issue>/<name>`.
@@ -82,6 +98,27 @@ pub fn entries(jsonl: &str) -> Vec<TranscriptEntry> {
         }
     }
     out
+}
+
+fn plain(text: &str) -> Vec<TranscriptEntry> {
+    let lines = text.lines().filter(|line| !line.trim().is_empty());
+    lines
+        .map(|line| entry(TranscriptKind::Plain, line.trim_end()))
+        .collect()
+}
+
+/// The last `lines` lines of the file, without more of its end than a prompt can take.
+pub async fn tail(path: &Path, lines: usize) -> std::io::Result<String> {
+    const MOST: u64 = 40_000;
+    let mut file = tokio::fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    file.seek(std::io::SeekFrom::Start(length.saturating_sub(MOST)))
+        .await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
 }
 
 fn entry(kind: TranscriptKind, text: impl Into<String>) -> TranscriptEntry {
@@ -235,7 +272,12 @@ pub async fn read_page(path: &Path, after: u64) -> std::io::Result<TranscriptPag
         .iter()
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |last| last + 1);
-    let mut entries = entries(&String::from_utf8_lossy(&bytes[..complete]));
+    let text = String::from_utf8_lossy(&bytes[..complete]);
+    let mut entries = match path.extension() {
+        // What a command wrote is no stream of a session's, whatever it looks like.
+        Some(end) if end == "log" => plain(&text),
+        _ => entries(&text),
+    };
     let truncated = entries.len() > MAX_ENTRIES;
     if truncated {
         entries.drain(..entries.len() - MAX_ENTRIES);
@@ -281,10 +323,16 @@ mod tests {
 
     #[test]
     fn only_the_names_afterhours_gives_are_read() {
-        for step in [Step::Implement, Step::Review, Step::Ci, Step::Finish] {
+        for step in [
+            Step::Implement,
+            Step::Review,
+            Step::Ci,
+            Step::Finish,
+            Step::Gate,
+        ] {
             assert!(is_name(&name(step, 1)) && is_name(&name(step, 10)));
         }
-        assert!(is_name(SETUP));
+        assert!(is_name(SETUP) && is_name(&gate_log(1)) && is_name(&gate_log(12)));
         for bad in [
             "",
             "implement-.jsonl",
@@ -297,9 +345,36 @@ mod tests {
             "ci-1a.jsonl",
             "ci-\u{661}.jsonl",
             "Setup.log",
+            "ci-1.log",
+            "gate-.log",
+            "../gate-1.log",
+            "gate-1.log.jsonl",
         ] {
             assert!(!is_name(bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn what_the_gate_wrote_shows_as_it_is_and_its_end_goes_to_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(gate_log(1));
+        let mut text = String::new();
+        for line in 1..=300 {
+            let _ = writeln!(text, "{{\"line\":{line}}}");
+        }
+        std::fs::write(&file, text).unwrap();
+        let page = read_page(&file, 0).await.unwrap();
+        assert_eq!(page.entries.len(), 300);
+        assert_eq!(
+            page.entries[0],
+            entry(TranscriptKind::Plain, "{\"line\":1}")
+        );
+        let end = tail(&file, 200).await.unwrap();
+        assert_eq!(end.lines().count(), 200);
+        assert!(end.starts_with("{\"line\":101}") && end.ends_with("{\"line\":300}"));
+        // One line without an end, as a progress bar writes it.
+        std::fs::write(&file, "x".repeat(100_000)).unwrap();
+        assert_eq!(tail(&file, 200).await.unwrap().len(), 40_000);
     }
 
     /// The page passes over what hooks say.

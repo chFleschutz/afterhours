@@ -35,5 +35,5 @@ export const TURN_MARK: Record<TurnKind, Mark> = {
 
 /** Which third of the ring a step is; a milestone's last tests come after all reviews. */
 export function third(step: Step | null): number {
-  return step === 'ci' ? 2 : step === 'review' || step === 'finish' ? 1 : 0;
+  return step === 'ci' ? 2 : step === 'review' || step === 'finish' || step === 'gate' ? 1 : 0;
 }

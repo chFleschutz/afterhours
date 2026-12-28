@@ -6,6 +6,6 @@ import type { ActErrorKind } from "./ActErrorKind";
  */
 export type ActError = { kind: ActErrorKind, 
 /**
- * One sentence for the owner.
+ * For the owner: a sentence, or several with a line for each.
  */
 text: string, };

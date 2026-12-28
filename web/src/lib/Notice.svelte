@@ -37,6 +37,8 @@
   }
   p {
     flex: 1 1 260px;
+    /* A question may have several lines. */
+    white-space: pre-line;
     overflow-wrap: anywhere;
   }
 </style>

@@ -272,7 +272,7 @@ impl Play {
     fn carry_out(&self, project: &mut Project, act: Act) -> Result<(), ActError> {
         let gone = || rejected("It is not there any more.");
         match act {
-            Act::Run { milestone } => {
+            Act::Run { milestone, .. } => {
                 find(project, &milestone).ok_or_else(gone)?.phase = Phase::Working;
                 project.activity = Activity::Working;
             }
@@ -423,7 +423,7 @@ impl Play {
         match step {
             Step::Implement => self.begin(row, Step::Review),
             Step::Review => self.begin(row, Step::Ci),
-            Step::Ci | Step::Finish => {
+            Step::Ci | Step::Finish | Step::Gate => {
                 row.pr = Some(pull_request(row.number + 100, Checks::Passed));
                 row.status = Status::Landed;
             }
@@ -704,6 +704,7 @@ fn pull_request(number: u64, checks: Checks) -> Pr {
             text: "The limit is a constant and no setting.".into(),
             undo: Some("`MAX_SLOPE` in `queries.cppm`".into()),
         }],
+        changed_checks: Vec::new(),
         try_it: Some("Start the sample `character` and walk up the ramp.".into()),
     }
 }

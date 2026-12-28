@@ -27,9 +27,10 @@ const NOW: Record<Step, string[]> = {
   review: ['Bash gh pr diff', 'Read queries.cppm', 'Edit character.test.cpp', 'Bash ctest', 'Bash git push'],
   ci: ['Waits for CI'],
   finish: ['Bash git merge origin/main', 'Bash ctest -L gpu', 'Read controls.scene', 'Bash gh pr edit'],
+  gate: ['Waits for a place'],
 };
 
-const NEXT: Partial<Record<Step, Step>> = { implement: 'review', review: 'ci', finish: 'ci' };
+const NEXT: Partial<Record<Step, Step>> = { implement: 'review', review: 'ci', finish: 'ci', gate: 'ci' };
 
 const seconds = () => Date.now() / 1000;
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -172,6 +173,14 @@ export function fake(): Core {
         if (!milestone) return rejected('This milestone is not on GitHub any more.');
         if (milestone.refused) return rejected(milestone.refused);
         if (milestone.phase === 'off') {
+          const about = milestone.issues.flatMap(({ number, status }) => {
+            const waits = milestone.issues.filter((other) => other.reason === `Waits for #${number}`).map((other) => `#${other.number}`);
+            if (status !== 'decision' || waits.length === 0) return [];
+            return `#${number} needs a decision from you, and ${waits.join(', ')} ${waits.length === 1 ? 'waits' : 'wait'} for it.`;
+          });
+          if (!act.anyway && about.length > 0) {
+            return { kind: 'confirm', text: [`Before ${milestone.code ?? milestone.name} runs:`, ...about].join('\n') };
+          }
           milestone.phase = 'working';
           milestone.history.push({ at: seconds(), kind: 'started', issue: null, size: null });
         }

@@ -11,12 +11,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use crate::changes::Changed;
 use crate::github::{CiStatus, Issue, MergeState, PrState, PullRequest, Remark, Snapshot};
 use crate::landing::{self, Landing};
 use crate::model::{
-    Action, Activity, Checks, Finding, Fix, IssueRow, Milestone, Moment, MomentKind, Phase, Pr,
-    Problem, ProblemKind, Project, ProjectSettings, Status, Step, StepOutcome, StepView, Subject,
-    TalkView, Turn, TurnKind, Work,
+    Action, Activity, ChangedChecks, ChangedFile, Checks, Finding, Fix, IssueRow, Milestone,
+    Moment, MomentKind, Phase, Pr, Problem, ProblemKind, Project, ProjectSettings, Status, Step,
+    StepOutcome, StepView, Subject, TalkView, Turn, TurnKind, Work,
 };
 use crate::picker::{self, Busy, Held, IDEA, NEEDS_DESIGN, Scene, open_pr};
 use crate::state::{
@@ -327,20 +328,10 @@ fn busy(state: &DriverState) -> Vec<Busy> {
 
 // --- Titles ---
 
-/// The code a title begins with, such as `M54`: one to three capitals and a number.
-fn code_of(title: &str) -> Option<(&str, &str)> {
-    let letters = title.chars().take_while(char::is_ascii_uppercase).count();
-    let digits = title.chars().skip(letters);
-    let digits = digits.take_while(char::is_ascii_digit).count();
-    let (code, rest) = title.split_at(letters + digits);
-    let ends = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-    ((1..=3).contains(&letters) && digits > 0 && ends).then_some((code, rest))
-}
-
 /// `M54: Physics`, `M54 Physics` and `M54 - Physics` are the code `M54` and `Physics`.
 fn milestone_title(title: &str) -> (Option<&str>, &str) {
     let title = title.trim();
-    match code_of(title) {
+    match picker::code_of(title) {
         Some((code, rest)) => (Some(code), without_mark(rest)),
         None => (None, title),
     }
@@ -348,7 +339,7 @@ fn milestone_title(title: &str) -> (Option<&str>, &str) {
 
 /// An issue's title without a code. Only a colon says that it is one: `B2 is not a map` is not.
 fn issue_title(title: &str) -> &str {
-    match code_of(title.trim()) {
+    match picker::code_of(title.trim()) {
         Some((_, rest)) if rest.starts_with(':') => plain(without_mark(rest), title),
         _ => title,
     }
@@ -706,7 +697,7 @@ impl<'a> Eye<'a> {
         // One that was no draft when its own work ended would look ready.
         let asks = round.pr_in(self.snapshot);
         let asks = asks.and_then(|pr| self.item(pr.number, &[ItemKind::Look]));
-        round.is_ready(self.snapshot) && !self.own_runs(&entry) && !begins && asks.is_none()
+        self.state.is_ready(round) && !self.own_runs(&entry) && !begins && asks.is_none()
     }
 
     /// The project is not paused: what can start does.
@@ -832,7 +823,7 @@ impl<'a> Eye<'a> {
             (Some(_), _) => vec![Action::Ask, Action::Stop],
             (None, Some(running)) => {
                 let session = running.transcript.as_deref();
-                match session.is_some_and(|name| name != transcript::SETUP) {
+                match session.is_some_and(|name| !transcript::is_log(name)) {
                     true => vec![Action::Tell, Action::Stop],
                     false => vec![Action::Stop],
                 }
@@ -1172,6 +1163,8 @@ impl<'a> Eye<'a> {
         decided.append(&mut view.decided);
         view.decided = decided;
         view.before_merging = landing::before_merging(pr, &self.landings(round));
+        let changed = self.state.changed_checks(&round.branch).into_iter();
+        view.changed_checks = changed.map(changed_view).collect();
         view
     }
 
@@ -1372,6 +1365,19 @@ fn said_on(issue: &Issue, owner: &str) -> impl Iterator<Item = Finding> {
     })
 }
 
+fn changed_view(changed: Changed) -> ChangedChecks {
+    let files = changed.files.into_iter().map(|file| ChangedFile {
+        path: file.path,
+        what: file.what,
+    });
+    ChangedChecks {
+        issue: changed.issue,
+        commits: changed.commits,
+        files: files.collect(),
+        more: number(changed.more),
+    }
+}
+
 fn pr_view(pr: &PullRequest, owner: &str) -> Pr {
     let facts = landing::pr_facts(&pr.body);
     Pr {
@@ -1396,6 +1402,7 @@ fn pr_view(pr: &PullRequest, owner: &str) -> Pr {
         before_merging: landing::before_merging(pr, &[]),
         summary: facts.summary,
         decided: facts.decided,
+        changed_checks: Vec::new(),
         try_it: facts.try_it,
     }
 }
@@ -1416,6 +1423,12 @@ fn step_views(
             (None, Some(_), _) => Some(name()),
             // Without a session a CI step only waited.
             (None, None, _) if step.step == Step::Ci => None,
+            // It ran, if only for a while, unless it could not begin.
+            (None, None, outcome) if step.step == Step::Gate => step
+                .gate
+                .as_ref()
+                .filter(|gate| gate.took.is_some() || outcome != Some(Outcome::Failed))
+                .map(|_| transcript::gate_log(step.attempt)),
             // A restart cut it off before its session's id was known.
             (None, None, None) => Some(name()),
             // It failed before its session: what the worktree's preparation wrote may say why.
@@ -1465,6 +1478,8 @@ fn without_session(step: &StepRecord, last: bool, pr: Option<&PullRequest>) -> S
             "No session was needed here. The work went on in the next step."
         }
         (Step::Ci, Some(Outcome::Done), _) => "No session was needed.",
+        (Step::Gate, None | Some(Outcome::Killed), _) => "It ended before the gate ran.",
+        (Step::Gate, _, _) => "The gate did not run.",
         _ => "No session ran in this step.",
     };
     text.to_owned()
@@ -1475,6 +1490,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::changes::{ChangeKind, Commit, FileChange};
     use crate::github::fake::{green_pr, issue, level, snapshot};
     use crate::github::{self, Relation};
     use crate::model::{Before, Decision};
@@ -1482,6 +1498,7 @@ mod tests {
     use crate::state::{
         Found, Kept, Read, ReadError, STOPPED_WITH_QUESTION, Said, Steps, Switch, Talk, apply_read,
     };
+    use crate::store::GateRun;
 
     const OWNER: &str = "owner";
     const TITLE: &str = "M1: Physics";
@@ -1535,6 +1552,7 @@ mod tests {
             number: 1,
             title: TITLE.to_owned(),
             url: "https://github.com/o/r/milestone/1".to_owned(),
+            description: String::new(),
             open_issues: number(read.issues.len()),
             closed_issues: 0,
             due: None,
@@ -1629,6 +1647,7 @@ mod tests {
                 ended_at: outcome.map(|_| at + 5),
                 outcome,
                 talked_to: None,
+                gate: None,
             };
             change(&mut record);
             steps.push(record);
@@ -1728,6 +1747,7 @@ mod tests {
                 snapshot: self.read.clone(),
                 asked: rounds.map(|round| round.branch.clone()).collect(),
                 steps: Arc::new(self.steps.clone()),
+                commits: Arc::clone(&self.state.commits),
             };
             let read = Read {
                 result: Ok(found),
@@ -1966,7 +1986,11 @@ mod tests {
         assert_eq!((row.step, row.since), (Some(Step::Implement), Some(8_000)));
         let tell = [Action::Tell, Action::Stop, Action::OpenWorktree];
         assert_eq!(row.actions, tell);
-        for (step, transcript) in [(Step::Ci, None), (Step::Implement, Some(transcript::SETUP))] {
+        for (step, transcript) in [
+            (Step::Ci, None),
+            (Step::Implement, Some(transcript::SETUP)),
+            (Step::Gate, Some("gate-1.log")),
+        ] {
             let stop = [Action::Stop, Action::OpenWorktree];
             assert_eq!(world(step, transcript).actions(1), stop, "{step:?}");
         }
@@ -2720,6 +2744,7 @@ mod tests {
                 text: "Meters.".to_owned(),
                 undo: Some("`units.rs`".to_owned()),
             }],
+            changed_checks: Vec::new(),
             try_it: Some("Run it.".to_owned()),
         };
         assert_eq!(row.pr, Some(expected));
@@ -2752,6 +2777,42 @@ mod tests {
                 (None, "the finish session's")
             ]
         );
+    }
+
+    #[test]
+    fn a_milestones_pr_has_the_checks_that_its_commits_changed() {
+        let commit = |sha: &str, removed| Commit {
+            sha: sha.to_owned(),
+            parent: "p".to_owned(),
+            files: vec![FileChange {
+                path: "tests/a.rs".to_owned(),
+                kind: ChangeKind::Changed,
+                lines: Some((0, removed)),
+            }],
+        };
+        let world = world(vec![mine(1)])
+            .landed(1, 700)
+            .change(|world| {
+                world.read.prs[0].merge_commit = Some("m1".to_owned());
+                let commits = vec![commit("m1", 7), commit("0123456789", 2)];
+                world.state.commits = Arc::new([(ROUND.to_owned(), commits)].into());
+                world.state.watched.tests = vec!["tests/**".to_owned()];
+            })
+            .round_pr(|_| {});
+        let line = |issue, commits: &[&str], what: &str| ChangedChecks {
+            issue,
+            commits: commits.iter().map(|sha| (*sha).to_owned()).collect(),
+            files: vec![ChangedFile {
+                path: "tests/a.rs".to_owned(),
+                what: what.to_owned(),
+            }],
+            more: 0,
+        };
+        let expected = [line(Some(1), &[], "−7"), line(None, &["0123456"], "−2")];
+        assert_eq!(world.milestone().pr.unwrap().changed_checks, expected);
+        assert_eq!(world.row(1).pr.unwrap().changed_checks, []);
+        let off = world.change(|world| world.state.watched.tests.clear());
+        assert_eq!(off.milestone().pr.unwrap().changed_checks, []);
     }
 
     #[test]
@@ -2876,6 +2937,43 @@ mod tests {
         let step = &fixes.row(1).steps[1];
         assert_eq!((step.attempt, step.started_at), (2, 220));
         assert_eq!(step.outcome, Some(StepOutcome::Done));
+    }
+
+    #[test]
+    fn a_step_of_the_gate_shows_its_output_until_a_session_fixes_it() {
+        let ran = |took, exit_code| GateRun {
+            command: "ctest".to_owned(),
+            head: "r0".to_owned(),
+            took,
+            exit_code,
+        };
+        let shows = |outcome, gate: Option<GateRun>, session: Option<&str>| {
+            let world = world(vec![mine(1)]).step(1, Step::Gate, outcome, |step| {
+                step.gate = gate;
+                step.session_id = session.map(str::to_owned);
+            });
+            let step = world.row(1).steps.remove(0);
+            (step.transcript, step.note)
+        };
+        let file = |name: &str| (Some(name.to_owned()), None);
+        let note = |text: &str| (None, Some(text.to_owned()));
+        let done = Some(Outcome::Done);
+        let failed = Some(Outcome::Failed);
+        let killed = Some(Outcome::Killed);
+        let passed = Some(ran(Some(9), Some(0)));
+        let red = Some(ran(Some(9), Some(1)));
+        let cut = Some(ran(None, None));
+        assert_eq!(shows(done, passed, None), file("gate-1.log"));
+        assert_eq!(shows(failed, red.clone(), None), file("gate-1.log"));
+        assert_eq!(shows(done, red, Some("s")), file("gate-1.jsonl"));
+        for outcome in [None, killed] {
+            assert_eq!(shows(outcome, cut.clone(), None), file("gate-1.log"));
+            let before = note("It ended before the gate ran.");
+            assert_eq!(shows(outcome, None, None), before);
+        }
+        // The worktree was not as it is on GitHub.
+        assert_eq!(shows(failed, cut, None), note("The gate did not run."));
+        assert_eq!(shows(failed, None, None), note("The gate did not run."));
     }
 
     #[test]
@@ -3017,7 +3115,9 @@ mod tests {
         let mut back = failed.change(|world| {
             for issue in [1, 2] {
                 let on = Some(the_milestone());
-                apply(&mut world.state, Order::GivenBack { issue, on }, NOW).unwrap();
+                let words = false;
+                let back = Order::GivenBack { issue, on, words };
+                apply(&mut world.state, back, NOW).unwrap();
             }
             for issue in &mut world.read.issues {
                 issue.assignees.clear();

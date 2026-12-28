@@ -44,8 +44,8 @@ type After = {
   settles?: boolean;
   /** Where to go when it ended no turn. */
   then?: () => Place | null;
-  /** The same act once more, although the app had something to say about it. */
-  confirm?: () => void;
+  /** The same act once more, although the app had something to say about it, and its button. */
+  confirm?: NonNullable<Notice['again']>;
 };
 
 /** What the window shows and what the owner does in it. */
@@ -73,6 +73,11 @@ export class App {
   #expected: string | null = null;
   /** When the pane last changed without the owner choosing what it shows. */
   #broughtAt = -Infinity;
+
+  /** The app asked back, and the button beside its question is the one to press. */
+  get isAsked(): boolean {
+    return this.notice?.kind === 'confirm' && this.notice.at === keyOf(this.place);
+  }
 
   get core(): Core {
     return this.#core;
@@ -191,7 +196,7 @@ export class App {
     }
     const isHere = same(from, this.place);
     if (error) {
-      const again = error.kind === 'confirm' && after.confirm ? { label: 'Merge anyway', does: after.confirm } : undefined;
+      const again = error.kind === 'confirm' ? after.confirm : undefined;
       if (isHere) this.notice = { at: keyOf(from), text: error.text, kind: error.kind, again };
       else this.say(error.text);
       return false;

@@ -9,15 +9,16 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::job::{
-    CiNext, CiWait, Job, Stage, Start, ci_next, ci_waits, claude_problem, implement_outcome,
-    lacks_only_its_pr, start_of,
+    CiNext, CiWait, Job, MAX_FIX_CI, Stage, Start, ci_next, ci_waits, claude_problem, gate_tries,
+    implement_outcome, lacks_only_its_pr, start_of,
 };
 use super::prompts::{
     CONNECTED_PROMPT, LIMIT_RESET_PROMPT, LIVE_INTRO, NO_CONVERSATION, Tried, conflict_prompt,
-    finish_prompt, fix_ci_prompt, gave_up_comment, implement_again, implement_prompt, left_pr_body,
-    marked_at_the_end, not_reviewed, question_of, recover_prompt, review_prompt, with_intro,
+    finish_prompt, fix_ci_prompt, gate_prompt, gave_up_comment, implement_again, implement_prompt,
+    left_pr_body, marked_at_the_end, not_reviewed, question_of, recover_prompt, review_prompt,
+    with_intro,
 };
-use super::worker::{Worker, round_text, scene};
+use super::worker::{RoundText, Worker, round_text, scene};
 use super::{Listener, is_away, with_store};
 use crate::clock::now_unix;
 use crate::github::{CiStatus, Github, Issue, MergeState, NewPr, PrState, PullRequest};
@@ -27,10 +28,10 @@ use crate::model::{Problem, Step};
 use crate::picker::{NEEDS_DESIGN, open_pr};
 use crate::runner::{self, Contract, End, Feed, Inbox, KillSignal, News, RunSpec, Runner};
 use crate::state::{DriverState, Ending, Event, last_steps};
-use crate::store::{NewStep, Outcome, Store};
+use crate::store::{GateRun, NewStep, Outcome, StepRecord, Store, gate_passed};
 use crate::tools;
 use crate::transcript;
-use crate::worktree::{BranchState, Prepared, Workspace};
+use crate::worktree::{BranchState, Gate, GateEnd, Prepared, Workspace};
 
 /// How often a PR is brought up to date or its checks are waited for before it lands, for each
 /// issue that runs at the same time: every landing puts the others behind.
@@ -52,6 +53,8 @@ const MAX_SILENT: u32 = 3;
 /// How often a session may find that Claude does not work although others got through to their
 /// end meanwhile. Then it is not Claude.
 const MAX_ALONE: u32 = 3;
+/// How much of what the gate wrote the session that fixes it is told right away, in lines.
+const GATE_END: usize = 200;
 /// Why an implement step failed whose session was only waiting when its time was up.
 pub(super) const HUNG: &str = "Its session waited until its time was up for something it had \
      started, and left no PR and no question";
@@ -89,6 +92,15 @@ struct CiRound {
     was_draft: bool,
 }
 
+/// How the gate of a round's own work begins.
+#[derive(Default)]
+struct GateRound {
+    /// The row of the first gate step, when it has one already.
+    row: Option<(i64, u32)>,
+    /// The session to go on with before the first run.
+    fix: Option<Start>,
+}
+
 /// How the wait for CI ended when nothing is wrong with the issue.
 enum Through {
     /// CI passed on this head. Without `checks` the repository runs none on such a PR.
@@ -97,6 +109,8 @@ enum Through {
     Merged,
     /// The PR conflicts with its base: GitHub runs no checks before that is resolved.
     Conflict,
+    /// The PR of a round has a head on which the gate has not passed.
+    Moved,
 }
 
 /// What became of a round's PR once its text was written.
@@ -211,15 +225,26 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
         };
         run.pr = Some(pr);
         if run.own.is_some() {
+            let mut gate = GateRound::default();
             let mut round = CiRound::default();
-            if job.begin == Stage::Finish {
-                let start = start_of(&job, finish_prompt(pr, job.handed_back));
-                let comments = job.issue.comment_count;
-                self.finish(run, pr, comments, row.take(), start).await?;
-            } else {
-                round = first_round(row, start_of(&job, fix_ci_prompt(pr, false)));
+            match job.begin {
+                Stage::Finish => {
+                    let command = self.gate_command();
+                    let fresh = finish_prompt(pr, job.handed_back, command.as_deref());
+                    let comments = job.issue.comment_count;
+                    self.finish(run, pr, comments, row.take(), start_of(&job, fresh))
+                        .await?;
+                }
+                Stage::Gate => {
+                    if job.session.is_some() {
+                        let fresh = self.gate_fix(run, row).await;
+                        gate.fix = Some(start_of(&job, fresh));
+                    }
+                    gate.row = row;
+                }
+                _ => round = first_round(row, start_of(&job, fix_ci_prompt(pr, false))),
             }
-            return self.make_ready(run, pr, round).await;
+            return self.make_ready(run, pr, gate, round).await;
         }
         if job.begin <= Stage::Review {
             let fresh = review_prompt(pr, job.handed_back);
@@ -636,11 +661,27 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 
     /// Brings a round's PR from the end of its session to where the owner can merge it: its
-    /// text is up to date, it is no draft and CI passes on it. While issues are missing it stays a
-    /// draft, and the owner has to take it as it is.
-    async fn make_ready(&self, run: &Run, pr: u64, mut round: CiRound) -> Result<Ending, Ending> {
+    /// text is up to date, the project's gate passed on it, it is no draft and CI passes on it.
+    /// While issues are missing it stays a draft, and the owner has to take it as it is.
+    async fn make_ready(
+        &self,
+        run: &Run,
+        pr: u64,
+        mut gate: GateRound,
+        mut round: CiRound,
+    ) -> Result<Ending, Ending> {
         let mut resolved = false;
         loop {
+            if self.is_gated(run)
+                && let Some(start) = round.fix.take()
+            {
+                // The gate runs on what this session pushes.
+                let (row, attempt) = self.row(run, Step::Ci, round.row.take()).await?;
+                self.fix_ci(run, pr, row, attempt, start, None).await?;
+            }
+            if self.is_gated(run) || gate.row.is_some() {
+                self.pass_gate(run, pr, &mut gate, &mut round).await?;
+            }
             // Also after a restart: it may have come right before this.
             round.was_draft = match self.refresh(run, pr).await? {
                 Refreshed::Ready { was_draft } => was_draft,
@@ -660,9 +701,13 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         round.fix = Some(Start::Fresh(conflict_prompt(pr)));
                         continue;
                     };
-                    if let Some((row, _)) = round.row.take() {
-                        // It would look as if the checks had passed.
-                        self.log(move |store| store.drop_step(row)).await;
+                    self.drop_row(round.row.take()).await;
+                    if self.is_gated(run) {
+                        let state = self.read(run).await?;
+                        if gate_passed(steps_in(&state, pr), &head) != Some(true) {
+                            // Somebody pushed meanwhile.
+                            continue;
+                        }
                     }
                     let branch = run.branch.clone();
                     if goes_on {
@@ -677,6 +722,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             };
             match self.ci(run, pr, std::mem::take(&mut round)).await? {
                 Through::Passed { .. } | Through::Merged => return Ok(Ending::Done),
+                Through::Moved => {}
                 Through::Conflict if resolved => return Err(self.unresolved(run, pr).await),
                 Through::Conflict => {
                     tracing::info!(pr, "the round's PR conflicts");
@@ -702,19 +748,236 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 MergeState::Dirty if waited => return Ok(None),
                 // Right after a push GitHub may still speak of the commit before.
                 MergeState::Dirty | MergeState::Unknown if !waited => {}
-                _ => {
-                    let read = state.snapshot.as_ref();
-                    let branch = read.and_then(|read| read.branches.get(&run.branch));
-                    let head = branch.map(|branch| branch.head.clone());
-                    return Ok(Some(head.unwrap_or(found.head_commit)));
-                }
+                _ => return Ok(Some(head_of(&state, run, &found))),
             }
             self.wait(run, moment).await?;
         }
     }
 
-    /// Writes what is in the round into its PR, and makes that ready unless issues are missing.
-    async fn refresh(&self, run: &Run, pr: u64) -> Result<Refreshed, Ending> {
+    // --- The gate ---
+
+    fn gate_command(&self) -> Option<String> {
+        self.config.settings.borrow().gate.clone()
+    }
+
+    /// Whether the gate has to pass on what this run leads to.
+    fn is_gated(&self, run: &Run) -> bool {
+        run.own.is_some() && self.gate_command().is_some()
+    }
+
+    /// Runs the project's gate on the head of the round's PR, unless it passed there. After a
+    /// failure a session gets to fix it, at most [`MAX_FIX_CI`] times in one own work. Each run,
+    /// with the session after it, is one step.
+    async fn pass_gate(
+        &self,
+        run: &Run,
+        pr: u64,
+        gate: &mut GateRound,
+        round: &mut CiRound,
+    ) -> Result<(), Ending> {
+        loop {
+            if let Some(start) = gate.fix.take() {
+                let on = self.row(run, Step::Gate, gate.row.take()).await?;
+                self.fix_gate(run, pr, on, start).await?;
+                continue;
+            }
+            let state = match self.read(run).await {
+                Ok(state) => state,
+                Err(ending) => return Err(self.ended_early(gate.row.take(), ending).await),
+            };
+            let Some(found) = open_in(&state, pr) else {
+                let ending = closed_meanwhile(run);
+                return Err(self.ended_early(gate.row.take(), ending).await);
+            };
+            let head = head_of(&state, run, &found);
+            let passed = gate_passed(steps_in(&state, pr), &head) == Some(true);
+            let Some(command) = self.gate_command().filter(|_| !passed) else {
+                self.drop_row(gate.row.take()).await;
+                return Ok(());
+            };
+            // It would stand before the gate, as a wait that never was.
+            self.drop_row(round.row.take()).await;
+            let on = self.row(run, Step::Gate, gate.row.take()).await?;
+            let ended = self.run_gate(run, on, command, head).await?;
+            tracing::info!(
+                pr,
+                passed = ended.passed(),
+                took = ended.took,
+                "ran the gate"
+            );
+            if ended.passed() {
+                self.end_row(on.0, Outcome::Done).await;
+                return Ok(());
+            }
+            // The owner reads there what failed, also while a session is at it.
+            if let Err(ending) = self.write_round(run, pr).await {
+                return Err(self.ended_early(Some(on), ending).await);
+            }
+            let steps = with_store(&self.store, move |store| store.steps_for_issue(pr)).await;
+            if gate_tries(&steps.map_err(log_failed)?, on.0) >= MAX_FIX_CI {
+                self.end_row(on.0, Outcome::Failed).await;
+                let why = ended.failure();
+                return Err(Ending::Failed(format!("The gate failed ({why})")));
+            }
+            let start = Start::Fresh(self.gate_fix(run, Some(on)).await);
+            self.fix_gate(run, pr, on, start).await?;
+        }
+    }
+
+    /// One run of the gate `command` on commit `head`, which its step `row` records. `Err`, with
+    /// the row ended, when it did not get to its end.
+    async fn run_gate(
+        &self,
+        run: &Run,
+        (row, attempt): (i64, u32),
+        command: String,
+        head: String,
+    ) -> Result<GateRun, Ending> {
+        let gate = Gate {
+            pr: run.number,
+            attempt,
+            branch: run.branch.clone(),
+            head: head.clone(),
+            command: command.clone(),
+        };
+        let mut this = GateRun {
+            command,
+            head,
+            took: None,
+            exit_code: None,
+        };
+        self.publish(Event::Step {
+            issue: run.number,
+            step: Step::Gate,
+            at: now_unix(),
+            transcript: Some(transcript::gate_log(attempt)),
+            now: None,
+        })
+        .await;
+        let fail = async |why: String| {
+            self.end_row(row, Outcome::Failed).await;
+            Err(Ending::Failed(why))
+        };
+        let mut fetches = 0;
+        let why = loop {
+            let Some(place) = self.place(run).await else {
+                return Err(self.ended_early(Some((row, attempt)), Ending::Killed).await);
+            };
+            let began = this.clone();
+            self.log(move |store| store.set_gate(row, &began)).await;
+            let started = Instant::now();
+            let ended = self.workspace.run_gate(&gate, run.kill.clone()).await;
+            drop(place);
+            let why = match ended {
+                Ok(GateEnd::Killed) => {
+                    return Err(self.ended_early(Some((row, attempt)), Ending::Killed).await);
+                }
+                Ok(GateEnd::Refused(why)) => {
+                    return fail(format!("{why}, so the gate did not run")).await;
+                }
+                Ok(end) => {
+                    this.took = Some(started.elapsed().as_secs());
+                    this.exit_code = match end {
+                        GateEnd::Exited(code) => Some(code),
+                        _ => None,
+                    };
+                    let ended = this.clone();
+                    let kept = move |store: &mut Store| store.set_gate(row, &ended);
+                    // Without its result it would run again and again.
+                    match with_store(&self.store, kept).await {
+                        Ok(()) => return Ok(this),
+                        Err(error) => return Err(log_failed(error)),
+                    }
+                }
+                Err(error) if !self.workspace.is_there() => {
+                    tracing::warn!(pr = run.number, "cannot run the gate: {error:#}");
+                    "Waits for the project's folder"
+                }
+                Err(error) => {
+                    tracing::warn!(pr = run.number, "cannot run the gate: {error:#}");
+                    // Git needs the network to bring the worktree up to date.
+                    let look = self.sight.look().await;
+                    if !look.is_err_and(|error| is_away(&error)) {
+                        fetches += 1;
+                        if !is_fetch(&error) || fetches >= MAX_FETCHES {
+                            break format!("The gate did not run: {error:#}");
+                        }
+                    }
+                    "Waits for GitHub"
+                }
+            };
+            if let Err(ending) = self.pause(run, why).await {
+                return Err(self.ended_early(Some((row, attempt)), ending).await);
+            }
+        };
+        fail(why).await
+    }
+
+    /// What the session is told that fixes what the gate found in step `row`.
+    async fn gate_fix(&self, run: &Run, row: Option<(i64, u32)>) -> String {
+        let number = run.number;
+        let steps = with_store(&self.store, move |store| store.steps_for_issue(number)).await;
+        let steps = steps.unwrap_or_default();
+        let step = steps
+            .iter()
+            .find(|step| Some(step.id) == row.map(|(id, _)| id));
+        let Some((step, gate)) = step.and_then(|step| Some((step, step.gate.as_ref()?))) else {
+            return fix_ci_prompt(number, false);
+        };
+        let name = transcript::gate_log(step.attempt);
+        let log = transcript::path(&self.config.data_dir, number, &name);
+        let end = transcript::tail(&log, GATE_END).await;
+        let end = end.unwrap_or_else(|error| format!("(it cannot be read: {error})"));
+        gate_prompt(number, gate, &log, &end)
+    }
+
+    /// The session that fixes what the gate found, in the same step. One that leaves the PR's
+    /// head where it was pushed no fix, which ends the own work.
+    async fn fix_gate(
+        &self,
+        run: &Run,
+        pr: u64,
+        (row, attempt): (i64, u32),
+        start: Start,
+    ) -> Result<(), Ending> {
+        let outcome = self.session(run, Step::Gate, row, attempt, start).await?;
+        if let Some(error) = self.session_error(row, Step::Gate, &outcome).await? {
+            self.end_row(row, Outcome::Failed).await;
+            return Err(Ending::Failed(format!(
+                "The session that fixes the gate failed: {error}"
+            )));
+        }
+        let after = match self.read(run).await {
+            Ok(after) => after,
+            Err(ending) => return Err(self.ended_early(Some((row, attempt)), ending).await),
+        };
+        let step = steps_in(&after, pr).iter().find(|step| step.id == row);
+        if let Some(gate) = step.and_then(|step| step.gate.as_ref())
+            && let Some(found) = open_in(&after, pr)
+            && head_of(&after, run, &found) == gate.head
+        {
+            self.end_row(row, Outcome::Failed).await;
+            return Err(Ending::Failed(format!(
+                "The gate failed ({}), and the session found no fix: see the PR's comments",
+                gate.failure()
+            )));
+        }
+        self.end_row(row, Outcome::Done).await;
+        Ok(())
+    }
+
+    /// Forgets a step in which nothing happened: it would look as if it had passed.
+    async fn drop_row(&self, row: Option<(i64, u32)>) {
+        if let Some((row, _)) = row {
+            self.log(move |store| store.drop_step(row)).await;
+        }
+    }
+
+    // --- A round's PR ---
+
+    /// Writes what is in the round into its PR.
+    async fn write_round(&self, run: &Run, pr: u64) -> Result<(PullRequest, RoundText), Ending> {
+        self.note_commits(&run.branch, run.kill.clone()).await;
         let state = self.read(run).await?;
         let Some(found) = open_in(&state, pr) else {
             return Err(closed_meanwhile(run));
@@ -728,6 +991,12 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             self.insist(run, "GitHub did not take the PR's new text", write)
                 .await?;
         }
+        Ok((found, text))
+    }
+
+    /// Writes what is in the round into its PR, and makes that ready unless issues are missing.
+    async fn refresh(&self, run: &Run, pr: u64) -> Result<Refreshed, Ending> {
+        let (found, text) = self.write_round(run, pr).await?;
         if let Some(partial) = text.waits {
             return Ok(Refreshed::Partial {
                 reason: partial.reason(),
@@ -746,12 +1015,16 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
 
     /// CI: wait for CI on the PR's head commit; red starts a fix-ci session, at most
     /// [`super::job::MAX_FIX_CI`] times, counted from the run log, so a restart gives no new
-    /// ones. Each wait (with its fix-ci session) is one step.
+    /// ones. Each wait (with its fix-ci session) is one step. With a gate, a round's PR goes back
+    /// to it after each such session.
     async fn ci(&self, run: &Run, pr: u64, mut round: CiRound) -> Result<Through, Ending> {
         loop {
             let (row, attempt) = self.row(run, Step::Ci, round.row.take()).await?;
             if let Some(start) = round.fix.take() {
                 self.fix_ci(run, pr, row, attempt, start, None).await?;
+                if self.is_gated(run) {
+                    return Ok(Through::Moved);
+                }
                 continue;
             }
             self.publish(Event::Step {
@@ -769,8 +1042,17 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 .await;
             let number = run.number;
             let steps = with_store(&self.store, move |store| store.steps_for_issue(number)).await;
-            let waits = ci_waits(&steps.map_err(log_failed)?, row);
-            match ci_next(wait, waits) {
+            let steps = steps.map_err(log_failed)?;
+            match ci_next(wait, ci_waits(&steps, row)) {
+                CiNext::Passed { head, .. }
+                    if self.is_gated(run) && gate_passed(&steps, &head) != Some(true) =>
+                {
+                    // Somebody pushed, or GitHub still speaks of the commit before.
+                    self.drop_row(Some((row, attempt))).await;
+                    let moment = self.config.interval.min(self.config.no_checks_grace);
+                    self.wait(run, moment).await?;
+                    return Ok(Through::Moved);
+                }
                 CiNext::Passed { head, checks } => {
                     if let Some(branch) = &run.own {
                         // Before the end of the step: a restart in between waits for CI again.
@@ -803,6 +1085,9 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     let start = Start::Fresh(fix_ci_prompt(pr, false));
                     self.fix_ci(run, pr, row, attempt, start, Some(&head))
                         .await?;
+                    if self.is_gated(run) {
+                        return Ok(Through::Moved);
+                    }
                 }
             }
         }
@@ -1121,7 +1406,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     head,
                     checks: false,
                 } => waited = Some(head),
-                Through::Passed { .. } | Through::Merged | Through::Conflict => {}
+                Through::Passed { .. } | Through::Merged | Through::Conflict | Through::Moved => {}
             }
         }
     }
@@ -1670,6 +1955,17 @@ fn closed_meanwhile(run: &Run) -> Ending {
 fn open_in(state: &DriverState, number: u64) -> Option<PullRequest> {
     let pr = state.snapshot.as_ref()?.pr(number)?;
     (pr.state == PrState::Open).then(|| pr.clone())
+}
+
+/// The head of the round's branch, which GitHub knows before that of its PR.
+fn head_of(state: &DriverState, run: &Run, pr: &PullRequest) -> String {
+    let read = state.snapshot.as_ref();
+    let branch = read.and_then(|read| read.branches.get(&run.branch));
+    branch.map_or_else(|| pr.head_commit.clone(), |branch| branch.head.clone())
+}
+
+fn steps_in(state: &DriverState, number: u64) -> &[StepRecord] {
+    state.steps.get(&number).map_or(&[], Vec::as_slice)
 }
 
 /// When a usage limit that said `resets_at` is worth another try.

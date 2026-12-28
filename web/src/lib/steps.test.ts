@@ -25,6 +25,12 @@ test("a milestone's own work begins with its last tests and shows what else it d
   ]);
 });
 
+test('the gate of a milestone comes before its checks', () => {
+  const kinds = (steps: StepView[]) => tabs(steps, true).map(({ step }) => step);
+  expect(kinds([run('finish'), run('ci'), run('gate')])).toEqual(['finish', 'gate', 'ci']);
+  expect(kinds([run('finish')])).toEqual(['finish', 'ci']);
+});
+
 test('the runs of a step are added up, one that runs up to now', () => {
   expect(spent([run('ci'), run('ci', 2, { started_at: 200, ended_at: null })], 230)).toBe(90);
   expect(spent([run('ci', 1, { started_at: 200, ended_at: null })], 190)).toBe(0);

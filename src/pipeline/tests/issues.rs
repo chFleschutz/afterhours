@@ -369,7 +369,10 @@ async fn an_issue_that_closes_before_the_driver_opens_its_pr_gets_none() {
     world.leaves(1);
     world.run().await;
     world.until_ended(1, Outcome::Done).await;
-    assert!(world.opened().is_empty() && world.reasons().is_empty());
+    assert!(world.opened().is_empty());
+    // Its worktree is kept, which the driver says a little later.
+    let mut reasons = world.reasons().into_iter();
+    assert!(reasons.all(|reason| reason == "Its branch has commits"));
 }
 
 #[tokio::test]
@@ -794,6 +797,8 @@ async fn the_idle_driver_wakes_when_github_changes() {
 
 // The usage limit, and claude that cannot work.
 
+/// The usage limit resets so many seconds from now. The driver takes a reset that has passed for
+/// a limit that is still on, so a test that waits for one asks for this when the session starts.
 fn limit(session: &str, seconds: u64) -> Script {
     let resets_at = Some(now_unix() + seconds);
     Script::Outcome(ends(session, End::UsageLimit { resets_at }))
@@ -802,15 +807,9 @@ fn limit(session: &str, seconds: u64) -> Script {
 #[tokio::test]
 async fn a_usage_limit_waits_for_the_reset_and_goes_on_in_the_same_session() {
     let mut world = World::new("issue-limit", vec![issue(1)]);
-    world.say(1, "implement", limit("s1", 2));
+    world.say_then(1, "implement", || limit("s1", 2));
     world.run().await;
-    let waits = "Waits for Claude's limit";
-    world
-        .until("the limit to show", |state| {
-            let mut running = state.running.iter();
-            running.any(|on| on.now.as_deref() == Some(waits))
-        })
-        .await;
+    world.until_waits(1, "Waits for Claude's limit").await;
     world.until_landed(1).await;
     let calls = world.calls_of(1, "implement");
     assert_eq!(calls[1].resume.as_deref(), Some("s1"));
@@ -824,7 +823,7 @@ async fn a_usage_limit_waits_for_the_reset_and_goes_on_in_the_same_session() {
 #[tokio::test]
 async fn an_implement_session_has_a_contract_in_every_turn_and_no_other_session_has_one() {
     let mut world = World::new("issue-contract", vec![issue(1)]);
-    world.say(1, "implement", limit("s1", 1));
+    world.say(1, "implement", limit("s1", 3600));
     let lost = failed(Some("s1"), "API Error: 500 Internal server error.");
     world.say(1, "implement", Script::Outcome(lost));
     world.leaves(1);
@@ -834,6 +833,8 @@ async fn an_implement_session_has_a_contract_in_every_turn_and_no_other_session_
         fix(github, 1);
     });
     world.run().await;
+    world.until_waits(1, "Waits for Claude's limit").await;
+    world.machine.try_anew();
     world.until_ready().await;
     // The round's PR, with the number the fake gives it.
     const PR: u64 = 102;
@@ -1008,7 +1009,7 @@ async fn a_session_that_never_says_a_word_fails_in_the_end() {
 
 #[tokio::test]
 async fn a_session_that_worked_and_broke_has_failed() {
-    let mut world = World::new("issue-broke", vec![issue(1)]);
+    let mut world = World::new("issue-worked-and-broke", vec![issue(1)]);
     let broke = failed(Some("s1"), "exit code 1");
     world.say(1, "implement", Script::Outcome(broke));
     world.run().await;
@@ -1821,6 +1822,24 @@ async fn a_lost_sign_in_to_github_is_no_failure() {
     world.until_landed(1).await;
     world.until_landed(2).await;
     assert_eq!(world.state().kept.failures, 0);
+}
+
+#[tokio::test]
+async fn a_landing_that_fails_again_and_again_holds_up_no_other_issue() {
+    let mut world = World::new("land-again", vec![issue(1), with_pr(2), with_pr(3)]);
+    world.on();
+    world.went_through(2);
+    world.went_through(3);
+    world
+        .github
+        .fail_merges("GitHub answered 401 Unauthorized: Bad credentials");
+    // So a read of the poller ends during every try to land one of them.
+    world.github.slow_reads(Duration::from_millis(50));
+    world.start().await;
+    world.until_session(1, "implement").await;
+    world.github.allow_merges();
+    world.until_landed(2).await;
+    world.until_landed(3).await;
 }
 
 #[tokio::test]

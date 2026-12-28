@@ -16,7 +16,7 @@ use crate::store::{Outcome, StepRecord};
 use crate::worktree::BranchState;
 use crate::{tools, worktree};
 
-/// Fix-ci sessions per issue before red CI ends it.
+/// Fix-ci sessions per issue before red CI ends it, and those of one own work before its gate does.
 pub const MAX_FIX_CI: u32 = 3;
 
 /// Where an issue's run begins.
@@ -26,6 +26,8 @@ pub enum Stage {
     Review,
     /// The last session on a round's PR.
     Finish,
+    /// The project's gate command on a round's branch.
+    Gate,
     Ci,
     /// Only the landing is left; the branch may have to be updated and CI to pass again.
     Land,
@@ -38,6 +40,7 @@ impl Stage {
             Self::Implement => Step::Implement,
             Self::Review => Step::Review,
             Self::Finish => Step::Finish,
+            Self::Gate => Step::Gate,
             Self::Ci | Self::Land => Step::Ci,
         }
     }
@@ -49,6 +52,7 @@ impl From<Step> for Stage {
             Step::Implement => Self::Implement,
             Step::Review => Self::Review,
             Step::Finish => Self::Finish,
+            Step::Gate => Self::Gate,
             Step::Ci => Self::Ci,
         }
     }
@@ -221,6 +225,15 @@ pub fn land_job(issue: &Issue, entry: Entry, pr: &PullRequest, asked: bool) -> J
     }
 }
 
+/// Where a round's own work begins. `past_gate`: nothing is left for the gate on the PR's head.
+pub fn own_begin(due: Due, past_gate: bool) -> Stage {
+    match due {
+        Due::Finish => Stage::Finish,
+        Due::Ci if past_gate => Stage::Ci,
+        Due::Ci => Stage::Gate,
+    }
+}
+
 /// The job for a round's own work on `pr`, whose steps are `log`, the oldest first. `issue` is
 /// that work as an issue. After the owner asked for changes (`handed_back`) the session that
 /// knows the milestone goes on.
@@ -228,7 +241,7 @@ pub fn own_job(
     issue: &Issue,
     entry: Entry,
     pr: &PullRequest,
-    due: Due,
+    begin: Stage,
     log: &[StepRecord],
     handed_back: bool,
     session_id: impl Fn(&StepRecord) -> Option<String>,
@@ -250,15 +263,7 @@ pub fn own_job(
         own: true,
         session,
         handed_back,
-        ..pr_job(
-            issue,
-            entry,
-            pr,
-            match due {
-                Due::Finish => Stage::Finish,
-                Due::Ci => Stage::Ci,
-            },
-        )
+        ..pr_job(issue, entry, pr, begin)
     }
 }
 
@@ -293,7 +298,7 @@ pub fn resume_job(
     let begin = match step.step {
         step if interrupted => step.into(),
         Step::Implement => Stage::Review,
-        Step::Review | Step::Ci | Step::Finish => Stage::Ci,
+        Step::Review | Step::Ci | Step::Finish | Step::Gate => Stage::Ci,
     };
     let branch = step.branch.clone();
     let branch = branch.unwrap_or_else(|| worktree::branch_name(issue));
@@ -342,7 +347,7 @@ pub fn follows(previous: &StepRecord, step: &StepRecord) -> bool {
         && match step.step {
             Step::Implement | Step::Finish => false,
             Step::Review => previous.step == Step::Implement,
-            Step::Ci => true,
+            Step::Ci | Step::Gate => true,
         }
 }
 
@@ -459,13 +464,15 @@ pub fn ci_next(wait: CiWait, waits: u32) -> CiNext {
 /// Which CI wait of its round step `id` is, counted from the run log (`steps`, oldest
 /// first): the CI steps right before it that ended done, each with its fix-ci session,
 /// belong to the same round. So a restart gives no new fix-ci sessions, but an issue handed
-/// back after its CI failed or was stopped gets a full round.
+/// back after its CI failed or was stopped gets a full round. The gate's steps between them count
+/// for nothing.
 pub fn ci_waits(steps: &[StepRecord], id: i64) -> u32 {
     let before = steps
         .iter()
         .rev()
         .skip_while(|step| step.id != id)
         .skip(1)
+        .filter(|step| !(step.step == Step::Gate && step.outcome == Some(Outcome::Done)))
         .take_while(|step| {
             step.step == Step::Ci
                 && step.outcome == Some(Outcome::Done)
@@ -473,6 +480,23 @@ pub fn ci_waits(steps: &[StepRecord], id: i64) -> u32 {
         })
         .count();
     u32::try_from(before).unwrap_or(u32::MAX - 1) + 1
+}
+
+/// How many sessions of one own work tried to fix the gate before its step `id`, counted from the
+/// run log as [`ci_waits`] does. It began with a finish session, after CI passed, or with a step
+/// that had failed: the owner's Continue gives that one new sessions.
+pub fn gate_tries(steps: &[StepRecord], id: i64) -> u32 {
+    let before = steps.iter().rev().skip_while(|step| step.id != id).skip(1);
+    let own = before.take_while(|step| {
+        let on = match step.step {
+            Step::Gate => true,
+            Step::Ci => step.session_id.is_some(),
+            _ => false,
+        };
+        on && step.outcome == Some(Outcome::Done)
+    });
+    let tries = own.filter(|step| step.step == Step::Gate && step.session_id.is_some());
+    u32::try_from(tries.count()).unwrap_or(u32::MAX)
 }
 
 /// How the messages of Claude Code begin that say that its sign-in does not work. Its error
@@ -601,6 +625,7 @@ mod tests {
             ended_at: None,
             outcome,
             talked_to: None,
+            gate: None,
         }
     }
 
@@ -834,26 +859,58 @@ mod tests {
     fn the_own_work_goes_on_in_the_session_that_knows_the_milestone() {
         let pr = green_pr(50);
         let work = issue(50, "owner");
-        let job = |log: &[StepRecord], due, back| own_job(&work, m1(), &pr, due, log, back, own);
+        let job =
+            |log: &[StepRecord], begin, back| own_job(&work, m1(), &pr, begin, log, back, own);
         let done = Some(Outcome::Done);
         let finish = with_session(record(1, Step::Finish, done), "s-finish");
         let fix = with_session(record(2, Step::Ci, done), "s-fix");
         let log = [finish.clone(), fix];
-        let first = job(&log, Due::Finish, false);
+        let first = job(&log, Stage::Finish, false);
         assert_eq!((first.session.clone(), first.begin), (None, Stage::Finish));
         assert!(first.own && !first.claim);
-        let back = job(&log, Due::Finish, true);
+        let back = job(&log, Stage::Finish, true);
         assert_eq!(back.session, Some(("s-finish".to_owned(), None)));
         // One that broke starts again, and a talk comes before all.
         let mut broken = StepRecord {
             outcome: Some(Outcome::Failed),
             ..finish
         };
-        assert_eq!(job(&[broken.clone()], Due::Finish, true).session, None);
+        assert_eq!(job(&[broken.clone()], Stage::Finish, true).session, None);
         broken.talked_to = Some("s-talk".to_owned());
-        let talked = job(&[broken], Due::Finish, true);
+        let talked = job(&[broken], Stage::Finish, true);
         assert_eq!(talked.session, Some(("s-talk".to_owned(), None)));
-        assert_eq!(job(&log, Due::Ci, false).begin, Stage::Ci);
+        // The gate comes before CI, unless it passed there.
+        assert_eq!(own_begin(Due::Finish, false), Stage::Finish);
+        assert_eq!(own_begin(Due::Ci, true), Stage::Ci);
+        assert_eq!(own_begin(Due::Ci, false), Stage::Gate);
+    }
+
+    #[test]
+    fn the_gate_and_the_checks_count_their_sessions_apart() {
+        let done = Some(Outcome::Done);
+        let fixed = |id, step| with_session(record(id, step, done), "s");
+        let passed = |id, step| record(id, step, done);
+        let mut steps = vec![
+            // An own work before this one, which got through.
+            fixed(1, Step::Gate),
+            passed(2, Step::Gate),
+            passed(3, Step::Ci),
+            // This one begins with the gate: the driver only brought the branch up to date.
+            fixed(4, Step::Gate),
+            passed(5, Step::Gate),
+            fixed(6, Step::Ci),
+            fixed(7, Step::Gate),
+            passed(8, Step::Gate),
+        ];
+        steps.push(record(9, Step::Ci, None));
+        assert_eq!(ci_waits(&steps, 9), 2);
+        steps[8] = record(9, Step::Gate, None);
+        assert_eq!(gate_tries(&steps, 9), 2);
+        // A finish session begins a new one, and so does what the owner handed back.
+        steps[3] = fixed(4, Step::Finish);
+        assert_eq!(gate_tries(&steps, 9), 1);
+        steps[6].outcome = Some(Outcome::Failed);
+        assert_eq!(gate_tries(&steps, 9), 0);
     }
 
     #[test]

@@ -6,13 +6,14 @@
 //! One [`Store`] holds one connection. The driver calls it through `spawn_blocking`, so a slow
 //! disk never stalls the async runtime.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, Transaction, params};
 
+use crate::changes::{ChangeKind, Commit, Commits, FileChange, Line};
 use crate::model::Step;
 use crate::state::{
     Approval, Entry, Item, ItemKind, Kept, NoChecks, Round, RunState, Said, Steps, Switch,
@@ -146,6 +147,31 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE approvals ADD COLUMN threads INTEGER NOT NULL DEFAULT 0;",
     // 7: the owner takes a round as it is, though issues of its milestone are missing.
     "ALTER TABLE rounds ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0;",
+    // 8: the runs of the project's gate command, each in its step's row.
+    "ALTER TABLE steps ADD COLUMN gate_command TEXT;
+     ALTER TABLE steps ADD COLUMN gate_head TEXT;
+     ALTER TABLE steps ADD COLUMN gate_seconds INTEGER;
+     ALTER TABLE steps ADD COLUMN gate_exit_code INTEGER;",
+    // 9: what each commit on a round's own line changed. One without changes is kept too: it is
+    // read already.
+    "CREATE TABLE commits (
+         id     INTEGER PRIMARY KEY,
+         branch TEXT    NOT NULL,
+         sha    TEXT    NOT NULL,
+         parent TEXT    NOT NULL,
+         UNIQUE (branch, sha)
+     );
+     CREATE TABLE changes (
+         id        INTEGER PRIMARY KEY,
+         commit_id INTEGER NOT NULL REFERENCES commits(id),
+         path      TEXT    NOT NULL,
+         kind      TEXT    NOT NULL,
+         added     INTEGER,
+         removed   INTEGER
+     );
+     CREATE INDEX changes_commit ON changes (commit_id);",
+    // 10: the owner let a round's own work go on and wrote nothing.
+    "ALTER TABLE rounds ADD COLUMN without_words INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version a fully migrated database has.
@@ -194,6 +220,49 @@ pub struct StepRecord {
     pub outcome: Option<Outcome>,
     /// The session the owner talked to after this step, while no newer one ran.
     pub talked_to: Option<String>,
+    /// Of a [`Step::Gate`], once its command began.
+    pub gate: Option<GateRun>,
+}
+
+/// One run of the project's gate command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRun {
+    /// The command as it was then: the owner may set another one.
+    pub command: String,
+    /// The commit it ran on.
+    pub head: String,
+    /// How long it ran, in seconds; `None` until it is over. The step's own times have the wait
+    /// for a place and the session that follows in them.
+    pub took: Option<u64>,
+    /// `None` when it ran out of time, or is not over.
+    pub exit_code: Option<i32>,
+}
+
+impl GateRun {
+    pub fn passed(&self) -> bool {
+        self.took.is_some() && self.exit_code == Some(0)
+    }
+
+    /// How it failed, in words that go after "failed".
+    pub fn failure(&self) -> String {
+        match self.exit_code {
+            Some(code) => format!("exit code {code}"),
+            None => "it ran out of time".to_owned(),
+        }
+    }
+}
+
+/// The newest result of the gate in `steps`, the oldest first, also while a session fixes it.
+pub fn last_gate(steps: &[StepRecord]) -> Option<&GateRun> {
+    let mut runs = steps.iter().rev().filter_map(|step| step.gate.as_ref());
+    runs.find(|run| run.took.is_some())
+}
+
+/// Whether the gate passed on commit `head`, by its newest result there. `None` when it has none.
+pub fn gate_passed(steps: &[StepRecord], head: &str) -> Option<bool> {
+    let mut runs = steps.iter().rev().filter_map(|step| step.gate.as_ref());
+    let run = runs.find(|run| run.took.is_some() && run.head == head)?;
+    Some(run.passed())
 }
 
 /// The run log.
@@ -302,7 +371,7 @@ impl Store {
     pub fn rounds(&self) -> anyhow::Result<Vec<Round>> {
         let mut statement = self.conn.prepare(
             "SELECT milestone, branch, pr, finished_head, changes_asked, updated, created_at,
-                 merged_at, discarded_at, tidied, accepted FROM rounds ORDER BY id",
+                 merged_at, discarded_at, tidied, accepted, without_words FROM rounds ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             let times: [Option<i64>; 4] = [row.get(2)?, row.get(6)?, row.get(7)?, row.get(8)?];
@@ -312,6 +381,7 @@ impl Store {
                 updated: row.get(5)?,
                 tidied: row.get(9)?,
                 accepted: row.get(10)?,
+                without_words: row.get(11)?,
                 ..Round::new(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?, 0)
             };
             Ok((round, times))
@@ -433,6 +503,16 @@ impl Store {
         self.conn
             .execute("DELETE FROM messages WHERE id = ?1 AND step IS NULL", [id])?;
         Ok(())
+    }
+
+    /// Whether words of the owner wait for the issue's next session.
+    pub fn has_message(&self, issue: u64) -> anyhow::Result<bool> {
+        let waits = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE issue = ?1 AND step IS NULL)",
+            [to_sql_u64(issue)?],
+            |row| row.get(0),
+        )?;
+        Ok(waits)
     }
 
     /// The messages for an issue's session in step row `step`, oldest first: those no session
@@ -606,6 +686,23 @@ impl Store {
         expect_one(changed, step_id)
     }
 
+    /// Records what the gate command of this step ran on, and how it went once it is over.
+    pub fn set_gate(&mut self, step_id: i64, run: &GateRun) -> anyhow::Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE steps SET gate_command = ?2, gate_head = ?3, gate_seconds = ?4,
+                 gate_exit_code = ?5
+             WHERE id = ?1",
+            params![
+                step_id,
+                run.command,
+                run.head,
+                run.took.map(to_sql_u64).transpose()?,
+                run.exit_code,
+            ],
+        )?;
+        expect_one(changed, step_id)
+    }
+
     /// Records how and when a step ended.
     pub fn end_step(
         &mut self,
@@ -649,6 +746,84 @@ impl Store {
         }
         Ok(steps)
     }
+
+    // --- What the commits of the rounds changed ---
+
+    /// The commits on these branches that are known, the oldest first.
+    pub fn commits(&self, branches: &BTreeSet<String>) -> anyhow::Result<Commits> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, sha, parent FROM commits WHERE branch = ?1 ORDER BY id")?;
+        let mut changes = self.conn.prepare(
+            "SELECT path, kind, added, removed FROM changes WHERE commit_id = ?1 ORDER BY id",
+        )?;
+        let mut commits = Commits::new();
+        for branch in branches {
+            let rows = statement.query_map([branch], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut known = Vec::new();
+            for row in rows {
+                let (id, sha, parent) = row?;
+                let files = changes.query_map([id], |row| {
+                    let lines = row.get::<_, Option<u32>>(2)?.zip(row.get(3)?);
+                    Ok((row.get(0)?, row.get::<_, String>(1)?, lines))
+                })?;
+                let files = files.map(|row| {
+                    let (path, kind, lines) = row?;
+                    let kind = parse_change(&kind)?;
+                    anyhow::Ok(FileChange { path, kind, lines })
+                });
+                let files = files.collect::<Result<_, _>>()?;
+                known.push(Commit { sha, parent, files });
+            }
+            if !known.is_empty() {
+                commits.insert(branch.clone(), known);
+            }
+        }
+        Ok(commits)
+    }
+
+    /// Keeps the `new` ones of the commits that are on `branch` now, and forgets those that no
+    /// longer are: somebody wrote its history anew. A branch with nothing of its own merged, and
+    /// what it had stays.
+    pub fn keep_commits(&mut self, branch: &str, line: &Line) -> anyhow::Result<()> {
+        if line.commits.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let known: Vec<(i64, String)> = {
+            let mut statement = tx.prepare("SELECT id, sha FROM commits WHERE branch = ?1")?;
+            let rows = statement.query_map([branch], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let now: BTreeSet<&String> = line.commits.iter().collect();
+        for (id, _) in known.iter().filter(|(_, sha)| !now.contains(sha)) {
+            tx.execute("DELETE FROM changes WHERE commit_id = ?1", [id])?;
+            tx.execute("DELETE FROM commits WHERE id = ?1", [id])?;
+        }
+        for commit in &line.new {
+            // Two that write the same PR may both have read it.
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO commits (branch, sha, parent) VALUES (?1, ?2, ?3)",
+                params![branch, commit.sha, commit.parent],
+            )?;
+            if added == 0 {
+                continue;
+            }
+            let id = tx.last_insert_rowid();
+            for file in &commit.files {
+                let (added, removed) = file.lines.unzip();
+                tx.execute(
+                    "INSERT INTO changes (commit_id, path, kind, added, removed)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, file.path, change_name(file.kind), added, removed],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn schema_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -679,11 +854,11 @@ fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
     let number = |value: Option<u64>| value.map(to_sql_u64).transpose();
     tx.execute(
         "INSERT INTO rounds (milestone, branch, pr, finished_head, changes_asked, updated,
-             created_at, merged_at, discarded_at, tidied, accepted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             created_at, merged_at, discarded_at, tidied, accepted, without_words)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT (branch) DO UPDATE SET milestone = ?1, pr = ?3, finished_head = ?4,
              changes_asked = ?5, updated = ?6, merged_at = ?8, discarded_at = ?9, tidied = ?10,
-             accepted = ?11",
+             accepted = ?11, without_words = ?12",
         params![
             round.milestone,
             round.branch,
@@ -696,6 +871,7 @@ fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
             number(round.discarded_at)?,
             round.tidied,
             round.accepted,
+            round.without_words,
         ],
     )?;
     Ok(())
@@ -807,7 +983,8 @@ fn sync_items(tx: &Transaction, items: &[Item]) -> anyhow::Result<()> {
 }
 
 const STEP_COLUMNS: &str = "SELECT id, issue, step, attempt, session_id, worktree, branch, \
-                            started_at, ended_at, outcome, talked_to FROM steps";
+                            started_at, ended_at, outcome, talked_to, gate_command, gate_head, \
+                            gate_seconds, gate_exit_code FROM steps";
 
 /// A `steps` row before its text columns are parsed.
 struct RawStep {
@@ -822,6 +999,10 @@ struct RawStep {
     ended_at: Option<i64>,
     outcome: Option<String>,
     talked_to: Option<String>,
+    gate_command: Option<String>,
+    gate_head: Option<String>,
+    gate_seconds: Option<i64>,
+    gate_exit_code: Option<i32>,
 }
 
 impl RawStep {
@@ -838,10 +1019,23 @@ impl RawStep {
             ended_at: row.get(8)?,
             outcome: row.get(9)?,
             talked_to: row.get(10)?,
+            gate_command: row.get(11)?,
+            gate_head: row.get(12)?,
+            gate_seconds: row.get(13)?,
+            gate_exit_code: row.get(14)?,
         })
     }
 
     fn into_record(self) -> anyhow::Result<StepRecord> {
+        let gate = match self.gate_command.zip(self.gate_head) {
+            Some((command, head)) => Some(GateRun {
+                command,
+                head,
+                took: self.gate_seconds.map(from_sql_u64).transpose()?,
+                exit_code: self.gate_exit_code,
+            }),
+            None => None,
+        };
         Ok(StepRecord {
             id: self.id,
             issue: from_sql_u64(self.issue)?,
@@ -854,6 +1048,7 @@ impl RawStep {
             ended_at: self.ended_at.map(from_sql_u64).transpose()?,
             outcome: self.outcome.as_deref().map(parse_outcome).transpose()?,
             talked_to: self.talked_to,
+            gate,
         })
     }
 }
@@ -877,6 +1072,23 @@ fn from_sql_u64(value: i64) -> anyhow::Result<u64> {
 fn path_text(path: &Path) -> anyhow::Result<&str> {
     path.to_str()
         .with_context(|| format!("path {} is not valid Unicode", path.display()))
+}
+
+fn change_name(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Changed => "changed",
+        ChangeKind::Deleted => "deleted",
+    }
+}
+
+fn parse_change(text: &str) -> anyhow::Result<ChangeKind> {
+    Ok(match text {
+        "added" => ChangeKind::Added,
+        "changed" => ChangeKind::Changed,
+        "deleted" => ChangeKind::Deleted,
+        other => bail!("unknown kind of change {other:?} in the run log"),
+    })
 }
 
 fn run_state_name(state: RunState) -> &'static str {
@@ -931,6 +1143,7 @@ fn step_name(step: Step) -> &'static str {
         Step::Review => "review",
         Step::Ci => "ci",
         Step::Finish => "finish",
+        Step::Gate => "gate",
     }
 }
 
@@ -940,6 +1153,7 @@ fn parse_step(text: &str) -> anyhow::Result<Step> {
         "review" => Step::Review,
         "ci" => Step::Ci,
         "finish" => Step::Finish,
+        "gate" => Step::Gate,
         other => bail!("unknown step {other:?} in the run log"),
     })
 }
@@ -1049,6 +1263,56 @@ mod tests {
         assert_eq!(kept.items.len(), 1, "a comment no longer waits by itself");
         assert_eq!((kept.items[0].issue, kept.items[0].since), (3, 20));
         assert_eq!(store.running().unwrap(), [(4, milestone("v0.1"))]);
+    }
+
+    #[test]
+    fn what_a_commit_changed_is_kept_by_branch_while_the_commit_is_on_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        let commit = |sha: &str, files: Vec<FileChange>| Commit {
+            sha: sha.to_owned(),
+            parent: format!("{sha}^"),
+            files,
+        };
+        let file = |path: &str, kind, lines| FileChange {
+            path: path.to_owned(),
+            kind,
+            lines,
+        };
+        let first = commit(
+            "a",
+            vec![
+                file("z.png", ChangeKind::Changed, None),
+                file("b.rs", ChangeKind::Deleted, Some((0, 9))),
+                file("a.rs", ChangeKind::Added, Some((3, 0))),
+            ],
+        );
+        let (merge, last) = (commit("b", Vec::new()), commit("c", Vec::new()));
+        let line = |commits: &[&str], new: &[&Commit]| Line {
+            commits: commits.iter().map(|sha| (*sha).to_owned()).collect(),
+            new: new.iter().map(|&commit| commit.clone()).collect(),
+        };
+        let both = BTreeSet::from(["m/1".to_owned(), "m/2".to_owned()]);
+        assert_eq!(store.commits(&both).unwrap(), Commits::new());
+
+        store
+            .keep_commits("m/1", &line(&["a", "b"], &[&first, &merge]))
+            .unwrap();
+        store.keep_commits("m/2", &line(&["a"], &[&first])).unwrap();
+        // What is known is not read again, and what is said twice is kept once.
+        store
+            .keep_commits("m/1", &line(&["a", "b", "c"], &[&merge, &last]))
+            .unwrap();
+        let known = store.commits(&both).unwrap();
+        assert_eq!(known["m/1"], [first.clone(), merge, last.clone()]);
+        assert_eq!(known["m/2"], [first]);
+        let one = BTreeSet::from(["m/2".to_owned()]);
+        assert_eq!(store.commits(&one).unwrap().len(), 1);
+
+        store.keep_commits("m/1", &line(&["c"], &[])).unwrap();
+        store.keep_commits("m/2", &line(&[], &[])).unwrap();
+        let known = store.commits(&both).unwrap();
+        assert_eq!(known["m/1"], [last], "its history was written anew");
+        assert_eq!(known["m/2"].len(), 1, "it merged");
     }
 
     #[test]
@@ -1162,6 +1426,8 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let tables = [
             "approvals",
+            "changes",
+            "commits",
             "entries",
             "messages",
             "milestones",
@@ -1208,6 +1474,7 @@ mod tests {
         let second = Round {
             pr: Some(12),
             changes_asked: true,
+            without_words: true,
             updated: true,
             accepted: true,
             ..Round::new("M1", "milestone/m1-2", 40)
@@ -1442,6 +1709,7 @@ mod tests {
                     ended_at: Some(1_500),
                     outcome: Some(Outcome::Done),
                     talked_to: None,
+                    gate: None,
                 },
                 StepRecord {
                     id: second,
@@ -1455,9 +1723,59 @@ mod tests {
                     ended_at: None,
                     outcome: None,
                     talked_to: None,
+                    gate: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_run_of_the_gate_round_trips_before_and_after_its_end() {
+        let mut store = Store::open_in_memory().unwrap();
+        let step = NewStep {
+            step: Step::Gate,
+            ..step_of(50)
+        };
+        let id = store.start_step(&step).unwrap();
+        let read = |store: &Store| store.steps_for_issue(50).unwrap().remove(0);
+        assert_eq!((read(&store).step, read(&store).gate), (Step::Gate, None));
+        let mut run = GateRun {
+            command: "ctest".to_owned(),
+            head: "r1".to_owned(),
+            took: None,
+            exit_code: None,
+        };
+        store.set_gate(id, &run).unwrap();
+        assert_eq!(read(&store).gate, Some(run.clone()));
+        run.took = Some(90);
+        run.exit_code = Some(-1);
+        store.set_gate(id, &run).unwrap();
+        assert_eq!(read(&store).gate, Some(run));
+    }
+
+    #[test]
+    fn the_newest_result_of_the_gate_on_a_commit_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut ran = |head: &str, took, exit_code| {
+            let id = store.start_step(&step_of(50)).unwrap();
+            let run = GateRun {
+                command: "ctest".to_owned(),
+                head: head.to_owned(),
+                took,
+                exit_code,
+            };
+            store.set_gate(id, &run).unwrap();
+            store.steps_for_issue(50).unwrap()
+        };
+        let steps = ran("r1", Some(1), Some(0));
+        assert_eq!(gate_passed(&steps, "r1"), Some(true));
+        assert_eq!(gate_passed(&steps, "r2"), None);
+        let steps = ran("r2", None, None);
+        assert_eq!(gate_passed(&steps, "r2"), None, "it still runs");
+        assert_eq!(last_gate(&steps).unwrap().head, "r1");
+        let steps = ran("r1", Some(9), None);
+        assert_eq!(gate_passed(&steps, "r1"), Some(false), "out of time");
+        assert_eq!(last_gate(&steps).unwrap().took, Some(9));
     }
 
     #[test]
@@ -1509,8 +1827,10 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let one = store.start_step(&step_of(4)).unwrap();
         let two = store.start_step(&step_of(4)).unwrap();
+        assert!(!store.has_message(4).unwrap());
         assert!(store.add_message(4, "use A").unwrap().is_some());
         assert_eq!(store.add_message(4, "use A").unwrap(), None, "sent again");
+        assert!(store.has_message(4).unwrap() && !store.has_message(5).unwrap());
         store.add_message(4, "and B").unwrap();
         let refused = store.add_message(4, "or C").unwrap().unwrap();
         store.drop_message(refused).unwrap();
@@ -1520,7 +1840,9 @@ mod tests {
         assert_eq!(store.take_messages(4, one).unwrap(), both);
         assert_eq!(store.take_messages(4, one).unwrap(), both, "the same step");
         assert!(store.take_messages(4, two).unwrap().is_empty(), "once");
+        assert!(!store.has_message(4).unwrap());
         store.return_messages(one).unwrap();
+        assert!(store.has_message(4).unwrap(), "no session read them");
         assert_eq!(store.take_messages(4, two).unwrap(), both);
         assert!(
             store.add_message(4, "use A").unwrap().is_some(),

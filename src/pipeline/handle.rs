@@ -312,7 +312,7 @@ impl Handle {
 
     async fn carry_out(&self, act: Act) -> Done {
         match act {
-            Act::Run { milestone } => self.run(&milestone).await,
+            Act::Run { milestone, anyway } => self.run(&milestone, anyway).await,
             Act::Pause { milestone } => {
                 let entry = Entry::Milestone(milestone);
                 self.send(Order::SwitchOff { entry }).await
@@ -368,8 +368,8 @@ impl Handle {
     // --- What is on ---
 
     /// Switches a milestone on. The first time, and after its last PR merged, it gets a new
-    /// branch.
-    async fn run(&self, title: &str) -> Done {
+    /// branch, and without `anyway` a question when something speaks against that.
+    async fn run(&self, title: &str, anyway: bool) -> Done {
         // Two clicks must not make two branches.
         let _turn = self.shared.merging.lock().await;
         let state = self.remote.look().await?;
@@ -394,6 +394,22 @@ impl Handle {
             return rejected(format!(
                 "#{pr} is already open for this milestone, merge or close it first."
             ));
+        }
+        if !anyway {
+            let scene = Scene {
+                snapshot,
+                kept: &state.kept,
+                owner: &self.config.owner,
+                log: &last_steps(&state),
+                busy: &[],
+            };
+            let against = picker::against_running(milestone, &scene);
+            if !against.is_empty() {
+                return Err(ActError {
+                    kind: ActErrorKind::Confirm,
+                    text: picker::before_running(title, &against),
+                });
+            }
         }
         self.remote.ready_label().await?;
         let names = round_names(title, milestone.number, &state.kept.rounds);
@@ -537,7 +553,9 @@ impl Handle {
             }
             None => None,
         };
-        let given = self.give_back(issue).await;
+        // Also what the owner said before and no session read.
+        let words = self.stored(move |store| store.has_message(issue)).await?;
+        let given = self.give_back(issue, words).await;
         if let (Err(error), Some(id)) = (&given, id)
             && error.kind == ActErrorKind::Github
         {
@@ -611,7 +629,7 @@ impl Handle {
         Ok(())
     }
 
-    async fn give_back(&self, issue: u64) -> Done {
+    async fn give_back(&self, issue: u64, words: bool) -> Done {
         let state = self.state();
         let own = state
             .kept
@@ -626,7 +644,7 @@ impl Handle {
             Some(milestone) => Some(Entry::Milestone(milestone)),
             None => entry_to_go_on(&state, issue),
         };
-        self.send(Order::GivenBack { issue, on }).await
+        self.send(Order::GivenBack { issue, on, words }).await
     }
 
     /// Takes an issue that is assigned to the owner for the driver.
@@ -779,8 +797,12 @@ impl Handle {
                 self.send(Order::Updated { branch }).await?;
             }
             self.shared.outdated();
+            let what = match state.gated && round.is_some() {
+                true => "the gate and its checks",
+                false => "its checks",
+            };
             return rejected(format!(
-                "It was behind {default} and is updated now. Merge it once its checks pass."
+                "It was behind {default} and is updated now. Merge it once {what} pass."
             ));
         }
         let mut known = match gate {
@@ -1087,6 +1109,9 @@ fn in_the_way(running: &Running, pr: &crate::github::PullRequest) -> bool {
 /// Why the owner's words cannot go to a running issue now.
 fn no_listener(running: &Running) -> String {
     let issue = running.issue;
+    if running.runs_gate() {
+        return format!("The gate of #{issue} runs: no session of it does now.");
+    }
     match running.waits_for_ci() {
         true => format!("#{issue} waits for its checks: no session of it runs now."),
         false => format!("The session of #{issue} takes no message now: try again in a moment."),

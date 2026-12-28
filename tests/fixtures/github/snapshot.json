@@ -18,6 +18,7 @@
             "number": 54,
             "title": "M54: UI for tools",
             "url": "https://github.com/o/r/milestone/54",
+            "description": null,
             "dueOn": null,
             "open": { "totalCount": 1 },
             "closed": { "totalCount": 10 }
@@ -26,6 +27,7 @@
             "number": 56,
             "title": "M56: Movement",
             "url": "https://github.com/o/r/milestone/56",
+            "description": "",
             "dueOn": null,
             "open": { "totalCount": 8 },
             "closed": { "totalCount": 0 }
@@ -34,6 +36,7 @@
             "number": 57,
             "title": "M57: Sound",
             "url": "https://github.com/o/r/milestone/57",
+            "description": "**Waits for:** M56",
             "dueOn": "2027-01-03T00:00:00Z",
             "open": { "totalCount": 9 },
             "closed": { "totalCount": 0 }
@@ -238,6 +241,7 @@
             "headRefOid": "1f2e3d4c5b6a79880716253443526170fedcba98",
             "baseRefName": "milestone/m2-tools",
             "mergedAt": "2026-12-05T17:03:59Z",
+            "mergeCommit": { "oid": "5e6f7a8b9c0d1e2f3a4b5c6d7e8f90123456789a" },
             "additions": 640,
             "deletions": 71,
             "changedFiles": 14,
@@ -293,6 +297,7 @@
             "headRefOid": "1f2e3d4c5b6a79880716253443526170fedcba98",
             "baseRefName": "milestone/m2-tools",
             "mergedAt": "2026-12-05T17:03:59Z",
+            "mergeCommit": { "oid": "5e6f7a8b9c0d1e2f3a4b5c6d7e8f90123456789a" },
             "additions": 640,
             "deletions": 71,
             "changedFiles": 14,

@@ -2,6 +2,7 @@
   import { app } from './app.svelte';
   import Before from './Before.svelte';
   import BigStrip from './BigStrip.svelte';
+  import Changed from './Changed.svelte';
   import Decided from './Decided.svelte';
   import Dock from './Dock.svelte';
   import Findings from './Findings.svelte';
@@ -66,6 +67,11 @@
       label: 'Discard it',
       does: () => act({ act: 'discard', milestone: title }, { say: `${name} is discarded. Its issues are open.`, settles: true }),
     });
+  }
+
+  function run(anyway: boolean) {
+    const confirm = { label: 'Run anyway', does: () => run(true) };
+    act({ act: 'run', milestone: title, anyway }, { say: milestoneRuns(milestone, project), confirm });
   }
 
   /** In a paused project Run has all of it go on, this milestone too. */
@@ -161,9 +167,9 @@
         {#if has('run')}
           <button
             class="b"
-            class:p={!has('merge')}
+            class:p={!has('merge') && !app.isAsked}
             disabled={app.pending !== null}
-            onclick={() => act({ act: 'run', milestone: title }, { say: milestoneRuns(milestone, project) })}>{resumes ? 'Resume' : 'Run'}</button
+            onclick={() => run(false)}>{resumes ? 'Resume' : 'Run'}</button
           >
         {/if}
         {#if has('land_anyway') && own}
@@ -204,6 +210,7 @@
     </section>
   {/if}
   <Decided {decided} project={project.id} note={pr ? '' : `${count(decided.length)} so far`} />
+  {#if pr}<Changed changed={pr.changed_checks} project={project.id} />{/if}
   {#if pr?.try_it}
     <section class="try">
       <h2>Try it</h2>

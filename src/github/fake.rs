@@ -63,6 +63,8 @@ struct State {
     repo: Repo,
     /// The open milestones, by title, with their numbers.
     milestones: BTreeMap<String, u64>,
+    /// The descriptions of those that have one, by title.
+    descriptions: BTreeMap<String, String>,
     /// All issues, closed ones too, without their PRs.
     issues: BTreeMap<u64, Issue>,
     /// All PRs, closed ones too. Their texts say whose they are.
@@ -80,6 +82,7 @@ impl Default for State {
         Self {
             repo: repo(),
             milestones: BTreeMap::new(),
+            descriptions: BTreeMap::new(),
             issues: BTreeMap::new(),
             prs: BTreeMap::new(),
             branches: [("main".to_owned(), level("m0"))].into(),
@@ -216,6 +219,7 @@ impl State {
         }
         if let Some(base) = self.branches.get(&merged.base_branch) {
             let head = format!("{}+#{pr}", base.head);
+            self.prs.get_mut(&pr).unwrap().merge_commit = Some(head.clone());
             self.push(&merged.base_branch, &head);
         }
         self.grew(&merged.base_branch);
@@ -302,6 +306,13 @@ impl FakeGithub {
         for issue in issues {
             state.put(issue);
         }
+    }
+
+    /// Gives the milestone this description.
+    pub fn describe(&self, milestone: &str, text: &str) {
+        let mut state = self.state();
+        let descriptions = &mut state.descriptions;
+        descriptions.insert(milestone.to_owned(), text.to_owned());
     }
 
     /// Gives milestone `old` another title.
@@ -613,6 +624,7 @@ impl Github for FakeGithub {
                 number: *number,
                 title: title.clone(),
                 url: format!("https://github.com/o/r/milestone/{number}"),
+                description: state.descriptions.get(title).cloned().unwrap_or_default(),
                 open_issues: count(title, true),
                 closed_issues: count(title, false),
                 due: None,
@@ -1081,6 +1093,7 @@ pub fn green_pr(number: u64) -> PullRequest {
         deletions: 2,
         changed_files: 3,
         merged_at: None,
+        merge_commit: None,
         labels: Vec::new(),
         ci: CiStatus::Success,
         resolved_threads: 0,
