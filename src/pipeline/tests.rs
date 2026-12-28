@@ -16,7 +16,7 @@ use crate::github::{CiStatus, Issue, NewPr, PrState, PullRequest, Relation};
 use crate::model::{Act, ProblemKind, Subject, TurnKind};
 use crate::picker::NEEDS_DESIGN;
 use crate::runner::fake::{Call, FakeRunner, Script};
-use crate::runner::{self, ClaudeError, End};
+use crate::runner::{self, ClaudeError, Contract, End};
 use crate::state::{Round, RunState, Switch};
 use crate::worktree::fake::FakeWorkspace;
 

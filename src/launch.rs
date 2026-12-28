@@ -14,6 +14,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::runner::{CONTRACT_BRANCH, CONTRACT_ISSUE};
+
 /// What `--help` prints.
 pub const HELP: &str = "\
 Runs Claude Code over the issues of GitHub milestones.
@@ -222,7 +224,10 @@ fn claude_session_variables(names: impl Iterator<Item = OsString>) -> Vec<OsStri
         "AI_AGENT"
         | "ANTHROPIC_BASE_URL"
         | "MCP_CONNECTION_NONBLOCKING"
-        | "MCP_SERVER_CONNECTION_BATCH_SIZE" => true,
+        | "MCP_SERVER_CONNECTION_BATCH_SIZE"
+        // Its own contract, when afterhours started it: no other session may be held to that.
+        | CONTRACT_ISSUE
+        | CONTRACT_BRANCH => true,
         name => name.starts_with("CLAUDE"),
     };
     names.into_iter().filter(of_the_session).collect()
@@ -663,6 +668,7 @@ mod tests {
             "CLAUDE_CONFIG_DIR",
             "ANTHROPIC_API_KEY",
             "MCP_TIMEOUT",
+            "AFTERHOURS_HOME",
         ];
         let sessions = [
             "CLAUDECODE",
@@ -672,6 +678,8 @@ mod tests {
             "ANTHROPIC_BASE_URL",
             "MCP_CONNECTION_NONBLOCKING",
             "MCP_SERVER_CONNECTION_BATCH_SIZE",
+            "AFTERHOURS_ISSUE",
+            "AFTERHOURS_BRANCH",
         ];
         assert_eq!(forgotten(&[&owners[..], &sessions[..]].concat()), sessions);
         // Without a session around it the owner set all of them.

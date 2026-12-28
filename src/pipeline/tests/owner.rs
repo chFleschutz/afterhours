@@ -525,6 +525,7 @@ async fn a_talk_answers_only_then_continue_goes_on_in_that_session() {
     assert_eq!(call.prompt, format!("{TALK_INTRO}\n\nWhat does B break?"));
     assert_eq!(call.cwd, PathBuf::from("C:/w/issue-1-issue-1"));
     assert_eq!(call.transcript, transcript(1, "implement-1.jsonl"));
+    assert_eq!(call.contract, None, "a talk may end at any time");
     let talk = world.state().talks[0].clone();
     assert_eq!(talk.transcript, "implement-1.jsonl");
 
@@ -543,6 +544,7 @@ async fn a_talk_answers_only_then_continue_goes_on_in_that_session() {
     let on = world.last_call(1, "implement");
     assert_eq!(on.resume.as_deref(), Some("implement-1"));
     assert_eq!(on.prompt, TALKED_PROMPT);
+    assert!(on.contract.is_some(), "that is its work again");
     assert_eq!(world.last_call(1, "review").resume, None, "that is fresh");
 }
 

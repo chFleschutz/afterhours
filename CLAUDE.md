@@ -75,7 +75,7 @@ The driver of one project:
 | `src/store.rs` | The run log in SQLite, one per repository. Migrations are never edited, only added |
 | `src/transcript.rs` | A session's stream-json file as entries for the page |
 | `src/model.rs` | Types shared with the page, exported to TypeScript by ts-rs |
-| `src/plugin.rs`, `plugin/` | The plugin every session loads: the `implement`, `review`, `fix-ci` and `finish` skills and `ISSUE-FORMAT.md`. Release builds embed it, debug builds use the folder |
+| `src/plugin.rs`, `plugin/` | The plugin every session loads: the `implement`, `review`, `fix-ci` and `finish` skills, `ISSUE-FORMAT.md`, and the `Stop` hook in `plugin/hooks/` that holds an implement session until its PR is open or its question asked. Release builds embed it, debug builds use the folder |
 | `.claude/skills/` | Skills for working on afterhours itself, not shipped: `/implement <issue>` takes an issue to a PR for the owner to review |
 
 ## Conventions

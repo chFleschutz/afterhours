@@ -1,5 +1,6 @@
 //! The Claude Code plugin in `plugin/`: the `implement`, `review`, `fix-ci` and `finish` skills every
-//! session loads with `--plugin-dir`, and the issue format they expect.
+//! session loads with `--plugin-dir`, the issue format they expect, and the hook that holds an
+//! implement session until its PR is open or its question asked.
 //!
 //! Release builds embed the folder and write it to `<data_dir>/plugin/<version>/` at startup,
 //! so the one executable carries the skills. Debug builds use the source folder, so an edited
@@ -212,6 +213,163 @@ mod tests {
                 "{} is not named {skill}",
                 path.display()
             );
+        }
+    }
+
+    #[cfg(windows)]
+    mod exit_contract {
+        use std::process::Output;
+
+        use super::*;
+        use crate::{quiet, worktree::DEFAULT_GIT_BASH};
+
+        /// What the stub `gh` answers; `None` fails.
+        #[derive(Clone, Copy)]
+        struct Gh {
+            issue: Option<&'static str>,
+            prs: Option<&'static str>,
+        }
+
+        /// Writes down each call, answers from two files, and knows the repository only in the
+        /// session's folder.
+        const GH: &str = r#"#!/usr/bin/env bash
+here="$(dirname "$0")"
+printf '%s\n' "$*" >> "$here/calls"
+[ -f the-worktree ] || exit 1
+cat "$here/$1" 2>/dev/null
+"#;
+
+        /// Runs the hook as Claude Code does, from the files as a release build writes them.
+        /// Returns how it ended and the calls of `gh`. `None` without Git Bash.
+        async fn end_turn(contract: bool, gh: Gh) -> Option<(Output, Vec<String>)> {
+            if !Path::new(DEFAULT_GIT_BASH).is_file() {
+                eprintln!("Git Bash is not installed; skipped");
+                return None;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let folder = |name: &str| {
+                let folder = root.path().join(name);
+                fs::create_dir_all(&folder).unwrap();
+                folder
+            };
+            let (plugin, stub) = (folder("the plugin"), folder("stub"));
+            let (worktree, elsewhere) = (folder("a worktree"), folder("elsewhere"));
+            write_embedded(&plugin).unwrap();
+            fs::write(worktree.join("the-worktree"), "").unwrap();
+            fs::write(stub.join("gh"), GH).unwrap();
+            for (name, answer) in [("issue", gh.issue), ("pr", gh.prs)] {
+                if let Some(answer) = answer {
+                    fs::write(stub.join(name), format!("{answer}\n")).unwrap();
+                }
+            }
+
+            let hooks = fs::read(plugin.join("hooks").join("hooks.json")).unwrap();
+            let hooks: serde_json::Value = serde_json::from_slice(&hooks).unwrap();
+            let line = hooks["hooks"]["Stop"][0]["hooks"][0]["command"].as_str();
+            let mut paths = vec![stub.clone()];
+            paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            let mut bash = quiet::command(DEFAULT_GIT_BASH);
+            bash.args(["-c", line.unwrap()])
+                .current_dir(&elsewhere)
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .env("CLAUDE_PLUGIN_ROOT", &plugin)
+                .env("CLAUDE_PROJECT_DIR", &worktree)
+                // A session of afterhours may run this test.
+                .env_remove("AFTERHOURS_ISSUE")
+                .env_remove("AFTERHOURS_BRANCH");
+            if contract {
+                bash.env("AFTERHOURS_ISSUE", "31")
+                    .env("AFTERHOURS_BRANCH", "feat/x");
+            }
+            let output = bash.output().await.unwrap();
+            let calls = fs::read_to_string(stub.join("calls")).unwrap_or_default();
+            Some((output, calls.lines().map(str::to_owned).collect()))
+        }
+
+        async fn ends_freely(contract: bool, gh: Gh, asks: usize) {
+            let Some((output, calls)) = end_turn(contract, gh).await else {
+                return;
+            };
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert_eq!(calls.len(), asks, "{calls:?}");
+        }
+
+        /// The hook holds a session with this.
+        const NOTHING: Gh = Gh {
+            issue: Some("OPEN 1 false"),
+            prs: Some("0"),
+        };
+
+        #[tokio::test]
+        async fn a_session_without_a_contract_ends_and_asks_github_nothing() {
+            ends_freely(false, NOTHING, 0).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_when_github_does_not_answer() {
+            let issue = None;
+            ends_freely(true, Gh { issue, ..NOTHING }, 1).await;
+            let prs = None;
+            ends_freely(true, Gh { prs, ..NOTHING }, 2).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_when_its_issue_is_closed() {
+            let issue = Some("CLOSED 1 false");
+            ends_freely(true, Gh { issue, ..NOTHING }, 1).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_once_its_pr_is_open() {
+            let prs = Some("1");
+            ends_freely(true, Gh { prs, ..NOTHING }, 2).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_ends_once_it_asked_its_question() {
+            let issue = Some("OPEN 0 true");
+            ends_freely(true, Gh { issue, ..NOTHING }, 1).await;
+        }
+
+        #[tokio::test]
+        async fn a_session_with_neither_is_held_and_told_both_ways_to_end() {
+            let Some((output, calls)) = end_turn(true, NOTHING).await else {
+                return;
+            };
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let says = String::from_utf8(output.stderr).unwrap();
+            for part in [
+                "#31",
+                "feat/x",
+                "open the PR",
+                "unassign",
+                "comment",
+                "needs-design",
+            ] {
+                assert!(says.contains(part), "{part}: {says}");
+            }
+            // With one of these Claude Code takes the script for missing and ends the session.
+            for missing in ["no such file", "can't open"] {
+                assert!(!says.to_lowercase().contains(missing), "{says}");
+            }
+            let calls = calls.join("\n");
+            assert!(calls.contains("needs-design"), "{calls}");
+            assert!(calls.contains("issue view 31 "), "{calls}");
+            assert!(calls.contains("pr list --head feat/x "), "{calls}");
+        }
+
+        /// The driver takes the issue again, or takes it for work that goes on.
+        #[tokio::test]
+        async fn half_a_question_does_not_end_a_session() {
+            for issue in ["OPEN 1 true", "OPEN 0 false"] {
+                let issue = Some(issue);
+                let Some((output, _)) = end_turn(true, Gh { issue, ..NOTHING }).await else {
+                    return;
+                };
+                assert_eq!(output.status.code(), Some(2), "{issue:?}: {output:?}");
+            }
         }
     }
 }

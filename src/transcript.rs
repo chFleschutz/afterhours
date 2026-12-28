@@ -377,6 +377,20 @@ mod tests {
         assert_eq!(tail(&file, 200).await.unwrap().len(), 40_000);
     }
 
+    /// The page passes over what hooks say.
+    #[test]
+    fn a_held_session_reads_as_if_it_went_on_by_itself() {
+        let held = include_str!("../tests/fixtures/stream-json/held.jsonl");
+        assert_eq!(
+            render(&entries(held)),
+            "-- session started (claude-opus-5-6)\n\
+             turn 1: I will go on later\n\
+             turn 2: I will go on later\n\
+             -- session finished\n\
+             turn 2: I will go on later\n"
+        );
+    }
+
     #[test]
     fn a_transcript_reads_as_text() {
         let jsonl = [

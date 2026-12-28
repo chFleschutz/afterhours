@@ -992,6 +992,8 @@ impl Handle {
                 News::Spoke => machine.try_anew(),
                 News::Now(_) => {}
             }),
+            // The owner decides when a talk is over.
+            contract: None,
         };
         let outcome = self.sessions.resume(session_id, spec).await;
         drop(line);

@@ -820,6 +820,41 @@ async fn a_usage_limit_waits_for_the_reset_and_goes_on_in_the_same_session() {
     assert_eq!(world.state().kept.failures, 0, "a limit is no failure");
 }
 
+/// The plugin's hook holds a session with a contract until its PR or its question is there.
+#[tokio::test]
+async fn an_implement_session_has_a_contract_in_every_turn_and_no_other_session_has_one() {
+    let mut world = World::new("issue-contract", vec![issue(1)]);
+    world.say(1, "implement", limit("s1", 1));
+    let lost = failed(Some("s1"), "API Error: 500 Internal server error.");
+    world.say(1, "implement", Script::Outcome(lost));
+    world.leaves(1);
+    world.github.run_checks(Some(CiStatus::Failure));
+    world.does(1, "ci", |github| {
+        github.run_checks(Some(CiStatus::Success));
+        fix(github, 1);
+    });
+    world.run().await;
+    world.until_ready().await;
+    // The round's PR, with the number the fake gives it.
+    const PR: u64 = 102;
+    let contract = Contract {
+        issue: 1,
+        branch: branch_of(1),
+    };
+    let calls = world.calls_of(1, "implement");
+    let prompts: Vec<_> = calls.iter().map(|call| call.prompt.as_str()).collect();
+    assert_eq!(prompts[1..3], [LIMIT_RESET_PROMPT, CONNECTED_PROMPT]);
+    assert_eq!(calls.len(), 4, "the last one goes on without a PR");
+    for call in world.calls() {
+        let (_, step) = whose(&call);
+        let expected = (step == "implement").then(|| contract.clone());
+        assert_eq!(call.contract, expected, "{step}: {}", call.prompt);
+    }
+    for (number, step) in [(1, "review"), (1, "ci"), (PR, "finish")] {
+        assert_eq!(world.count(number, step), 1, "{step}");
+    }
+}
+
 #[tokio::test]
 async fn a_usage_limit_holds_every_project_on_the_pc() {
     let mut first = World::new("limit-first", vec![issue(1), issue(2)]).at_once(2);
