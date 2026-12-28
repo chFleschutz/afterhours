@@ -161,7 +161,7 @@ export function project(id: string, name: string, over: Partial<Project> = {}): 
     read_at: null,
     milestones: [],
     loose: [],
-    settings: { prepare: null, implement: null, gate: null },
+    settings: { prepare: null, implement: null, gate: null, checks: ['.github/**', '.claude/**'], tests: [] },
     ...over,
   };
 }

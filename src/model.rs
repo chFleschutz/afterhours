@@ -223,7 +223,7 @@ pub struct Project {
 }
 
 /// What the owner can set for a project. Each has a default that fits most.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
 pub struct ProjectSettings {
@@ -234,6 +234,24 @@ pub struct ProjectSettings {
     /// A command that Git Bash runs on a milestone's branch. Only its exit code 0 lets the
     /// milestone's PR become ready.
     pub gate: Option<String>,
+    /// The files that say whether work is good, such as workflows and check scripts. A milestone's
+    /// PR lists every change of them. In a pattern `*` stays inside one folder and `**` crosses
+    /// folders.
+    pub checks: Vec<String>,
+    /// The files of which it lists only a loss: a deleted one, or removed lines.
+    pub tests: Vec<String>,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            prepare: None,
+            implement: None,
+            gate: None,
+            checks: vec![".github/**".to_owned(), ".claude/**".to_owned()],
+            tests: Vec::new(),
+        }
+    }
 }
 
 /// A milestone: its issues land in one branch, which ends as one PR.

@@ -19,15 +19,30 @@ export function settingsKey(project: string): string {
   return `settings:${project}`;
 }
 
+interface Typed {
+  prepare: string;
+  implement: string;
+  gate: string;
+  /** Not in a draft from before there were such lists. */
+  checks?: string;
+  tests?: string;
+}
+
 /** Those settings; all fields are one text, or a field they emptied would be filled again. */
-export function typed(draft: string): { prepare: string; implement: string; gate: string } | null {
+export function typed(draft: string): Typed | null {
   try {
     // A draft from before there was a gate has none.
-    const { prepare, implement, gate = '' } = JSON.parse(draft);
-    return [prepare, implement, gate].every((text) => typeof text === 'string') ? { prepare, implement, gate } : null;
+    const { prepare, implement, gate = '', checks, tests } = JSON.parse(draft);
+    const all = [prepare, implement, gate, checks ?? '', tests ?? ''];
+    return all.every((text) => typeof text === 'string') ? { prepare, implement, gate, checks, tests } : null;
   } catch {
     return null;
   }
+}
+
+/** One pattern per line, without empty lines. */
+export function patterns(text: string): string[] {
+  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
 }
 
 /** What the owner has typed and not sent, by {@link draftKey} or {@link settingsKey}. It survives a reload and a restart. */

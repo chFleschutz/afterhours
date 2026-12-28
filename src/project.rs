@@ -793,10 +793,13 @@ pub fn check_settings(settings: ProjectSettings) -> Result<ProjectSettings, ActE
         let text = text.map(|text| text.trim().to_owned());
         text.filter(|text| !text.is_empty())
     };
+    let patterns = |all: Vec<String>| all.into_iter().filter_map(|one| set(Some(one))).collect();
     let settings = ProjectSettings {
         prepare: set(settings.prepare),
         implement: set(settings.implement),
         gate: set(settings.gate),
+        checks: patterns(settings.checks),
+        tests: patterns(settings.tests),
     };
     match &settings.implement {
         Some(prompt) if !prompt.contains("{issue}") => {
