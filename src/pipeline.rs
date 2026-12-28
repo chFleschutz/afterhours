@@ -75,6 +75,9 @@ pub struct DriverConfig {
     /// How long a PR may show no checks at all before the driver takes it that the project
     /// runs none on such PRs, and how long an update-branch may take to show a new head.
     pub no_checks_grace: Duration,
+    /// How long git may take to say what the commits of a round changed. Landings and starts wait
+    /// meanwhile; after it the round's PR is written with what is known.
+    pub changes_within: Duration,
     /// How long a session waits before it starts again after `claude` could not work. While
     /// that lasts, the waits get longer.
     pub claude_again: Duration,

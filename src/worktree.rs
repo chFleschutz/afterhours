@@ -38,9 +38,9 @@ const ADD_SILENCE: Duration = Duration::from_secs(30 * 60);
 /// It shows its progress, so a large one is not taken for one that hangs. Tidying up the
 /// repository would say nothing for a while: the sessions' own git does that.
 const FETCH: [&str; 4] = ["fetch", "--progress", "--no-auto-maintenance", "origin"];
-/// How long something waits until another issue's worktree is made. The driver does nothing else
+/// How long a removal waits until another issue's worktree is made. The driver does nothing else
 /// meanwhile, and tries again at the next read.
-const WAITS: Duration = Duration::from_secs(10);
+const REMOVAL_WAITS: Duration = Duration::from_secs(10);
 /// How long the driver waits for git to remove a worktree. It goes on by itself after that.
 const REMOVED_WITHIN: Duration = Duration::from_secs(10 * 60);
 
@@ -975,7 +975,7 @@ impl GitWorkspace {
             return Ok(Removal::Absent);
         }
         let turn = Arc::clone(&self.changing).lock_owned();
-        let turn = tokio::time::timeout(WAITS, turn)
+        let turn = tokio::time::timeout(REMOVAL_WAITS, turn)
             .await
             .context("git still works on another worktree")?;
         if !path.join(".git").exists() {
@@ -1292,9 +1292,7 @@ impl Workspace for GitWorkspace {
         kill: KillSignal,
     ) -> anyhow::Result<Line> {
         {
-            let turn = tokio::time::timeout(WAITS, self.turn(&kill)).await;
-            let turn = turn.context("git still works on another worktree")?;
-            let _turn = turn.context("it was stopped")?;
+            let _turn = self.turn(&kill).await.context("it was stopped")?;
             git_within(&self.checkout, &FETCH, SILENCE, kill.clone()).await?;
         }
         let git =
@@ -1413,6 +1411,8 @@ pub mod fake {
         commits: Mutex<Vec<Commit>>,
         /// What git says instead of them.
         no_commits: Mutex<Option<String>>,
+        /// It says nothing and does not end.
+        endless_commits: Mutex<bool>,
         error: Option<String>,
         /// The drive is full.
         full: Mutex<bool>,
@@ -1518,6 +1518,11 @@ pub mod fake {
         /// Git cannot name them and says this, until it gets `None`.
         pub fn hide_commits(&self, why: Option<&str>) {
             *self.no_commits.lock().unwrap() = why.map(str::to_owned);
+        }
+
+        /// Git hangs while it looks for them.
+        pub fn hang_commits(&self) {
+            *self.endless_commits.lock().unwrap() = true;
         }
 
         pub fn gates(&self) -> Vec<Gate> {
@@ -1659,6 +1664,10 @@ pub mod fake {
             _: KillSignal,
         ) -> anyhow::Result<Line> {
             assert_ne!(branch, default);
+            let endless = *self.endless_commits.lock().unwrap();
+            if endless {
+                std::future::pending::<()>().await;
+            }
             if let Some(why) = &*self.no_commits.lock().unwrap() {
                 bail!("{why}");
             }

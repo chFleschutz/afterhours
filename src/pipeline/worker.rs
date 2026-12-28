@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
@@ -1100,7 +1101,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 
     /// Has the run log know what the commits on a round's `branch` changed, and says whether
-    /// there was a new one. Nothing waits for it: what git does not say now, it says before the
+    /// there was a new one. Nothing waits long for it: what git does not say now, it says before the
     /// next text. To be called before GitHub is read, which says whose a commit is.
     pub(super) async fn note_commits(&self, branch: &str, kill: KillSignal) -> bool {
         let noted = async {
@@ -1110,7 +1111,8 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             let known = known.into_values().flatten().map(|commit| commit.sha);
             let known = known.collect();
             let line = self.workspace.commits(branch, &default, &known, kill);
-            let line = line.await?;
+            let line = tokio::time::timeout(self.config.changes_within, line).await;
+            let line = line.context("git takes too long")??;
             let (on, any) = (branch.to_owned(), !line.new.is_empty());
             let keep = move |store: &mut Store| store.keep_commits(&on, &line);
             with_store(&self.store, keep).await?;

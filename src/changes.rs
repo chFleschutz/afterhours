@@ -255,18 +255,20 @@ fn encoded(path: &str) -> String {
 
 /// `*` stays inside one folder and `**` crosses folders. Everything else stands for itself.
 fn globs(patterns: &[String]) -> GlobSet {
+    /// `**` beside other characters: alone, globset takes it there for a `*`.
+    const ACROSS: &str = "{*,*/**/*}";
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
-        let mut plain = String::new();
-        for c in pattern.chars() {
-            match c {
-                '?' | '[' | ']' | '{' | '}' => {
-                    let _ = write!(plain, "[{c}]");
-                }
-                _ => plain.push(c),
-            }
-        }
-        match GlobBuilder::new(&plain).literal_separator(true).build() {
+        let folders = pattern.split('/').map(|folder| match folder {
+            "**" => folder.to_owned(),
+            _ => folder
+                .split("**")
+                .map(plain)
+                .collect::<Vec<_>>()
+                .join(ACROSS),
+        });
+        let glob = folders.collect::<Vec<_>>().join("/");
+        match GlobBuilder::new(&glob).literal_separator(true).build() {
             Ok(glob) => {
                 set.add(glob);
             }
@@ -277,6 +279,20 @@ fn globs(patterns: &[String]) -> GlobSet {
         tracing::warn!("cannot look for these patterns: {error}");
         GlobSet::empty()
     })
+}
+
+/// A part of a pattern in which only `*` means something.
+fn plain(part: &str) -> String {
+    let mut out = String::new();
+    for c in part.chars() {
+        match c {
+            '?' | '[' | ']' | '{' | '}' => {
+                let _ = write!(out, "[{c}]");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -348,6 +364,17 @@ mod tests {
         assert!(matches("**/*.png", "a.png") && matches("**/*.png", "a/b/c.png"));
         assert!(!matches("*.png", "a/b.png"));
         assert!(!matches("tests/**", "Tests/a") && !matches("tests/**", "mytests/a"));
+        // Also beside other characters.
+        for path in ["tests/render.cpp", "tests/render/a", "tests/render_b/c/d"] {
+            assert!(matches("tests/render**", path), "{path}");
+        }
+        assert!(
+            matches("tests/**.png", "tests/a.png") && matches("tests/**.png", "tests/a/b/c.png")
+        );
+        assert!(
+            !matches("tests/**.png", "tests/a/b.txt")
+                && !matches("tests/render**", "tests/a/render")
+        );
         // Nothing else means anything.
         assert!(matches("a/[x]{y,z}?.ts", "a/[x]{y,z}?.ts"));
         assert!(!matches("a/[x]{y,z}?.ts", "a/xyq.ts"));

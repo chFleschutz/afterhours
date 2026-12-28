@@ -601,6 +601,12 @@ async fn a_round_goes_on_when_git_does_not_say_what_changed() {
     world.until_ready().await;
     let body = world.github.pr(PR).body;
     assert!(!body.contains("Changed checks"), "{body}");
+
+    let mut world = World::new("own-changes-hang", vec![issue(1)]);
+    world.config.changes_within = Duration::from_millis(20);
+    world.workspace.hang_commits();
+    world.run().await;
+    world.until_ready().await;
 }
 
 #[tokio::test]
