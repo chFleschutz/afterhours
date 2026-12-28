@@ -483,7 +483,8 @@ pub fn ci_waits(steps: &[StepRecord], id: i64) -> u32 {
 }
 
 /// How many sessions of one own work tried to fix the gate before its step `id`, counted from the
-/// run log as [`ci_waits`] does. It began with a finish session, or after CI passed.
+/// run log as [`ci_waits`] does. It began with a finish session, after CI passed, or with a step
+/// that had failed: the owner's Continue gives that one new sessions.
 pub fn gate_tries(steps: &[StepRecord], id: i64) -> u32 {
     let before = steps.iter().rev().skip_while(|step| step.id != id).skip(1);
     let own = before.take_while(|step| {

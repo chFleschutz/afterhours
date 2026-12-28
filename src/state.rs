@@ -90,6 +90,9 @@ pub struct Round {
     pub finished_head: Option<String>,
     /// The owner asked for changes, or answered: the own work begins again.
     pub changes_asked: bool,
+    /// With `changes_asked`: the owner only let it go on and wrote nothing. After a failed gate or
+    /// CI step only that step runs again, see [`crate::picker::own_work_due`].
+    pub without_words: bool,
     /// The driver only brought the finished branch up to date: CI has to pass again, but no
     /// session is needed.
     pub updated: bool,
@@ -112,6 +115,7 @@ impl Round {
             pr: None,
             finished_head: None,
             changes_asked: false,
+            without_words: false,
             updated: false,
             accepted: false,
             created_at: at,
@@ -547,6 +551,8 @@ pub enum Order {
     GivenBack {
         issue: u64,
         on: Option<Entry>,
+        /// Words of theirs wait for its next session.
+        words: bool,
     },
     /// The owner lets this PR land as it is.
     Approve {
@@ -642,10 +648,11 @@ pub fn apply(state: &mut DriverState, order: Order, now: u64) -> Result<(), ActE
             Ok(())
         }
         Order::Dismiss { issue, kind } => dismiss(state, issue, kind),
-        Order::GivenBack { issue, on } => {
+        Order::GivenBack { issue, on, words } => {
             settle(&mut state.kept, issue);
             if let Some(round) = open_round_of_pr(&mut state.kept, issue) {
                 round.changes_asked = true;
+                round.without_words = !words;
             }
             if let Some(entry) = on {
                 go_on(&mut state.kept, entry);
@@ -1026,6 +1033,7 @@ pub fn apply_event(state: &mut DriverState, event: Event, now: u64) {
             {
                 // The run log goes on with this run from here on.
                 round.changes_asked = false;
+                round.without_words = false;
             }
             state.to_resume.retain(|issue| *issue != running.issue);
             state.running.push(running);
@@ -1418,6 +1426,7 @@ fn settle_round(
                 round.pr = None;
                 round.finished_head = None;
                 round.changes_asked = false;
+                round.without_words = false;
                 round.updated = false;
             }
         }
@@ -1909,7 +1918,8 @@ mod tests {
             fails(&mut state, issue);
         }
         for issue in [1, 2] {
-            take(&mut state, Order::GivenBack { issue, on: None });
+            let (on, words) = (None, false);
+            take(&mut state, Order::GivenBack { issue, on, words });
         }
         assert_eq!(state.kept.run_state, RunState::Paused);
         assert_eq!(items(&state), [(2, ItemKind::Paused)], "it still rests");
@@ -2052,6 +2062,7 @@ mod tests {
         let order = Order::GivenBack {
             issue: 7,
             on: Some(Entry::Issue(7)),
+            words: false,
         };
         take(&mut state, order.clone());
         assert_eq!(items(&state), []);
@@ -2061,6 +2072,31 @@ mod tests {
         take(&mut paused, Order::Pause);
         take(&mut paused, order);
         assert_eq!(paused.kept.run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn a_round_given_back_knows_whether_the_owner_wrote_something() {
+        let mut state = running();
+        state.kept.rounds = vec![Round {
+            pr: Some(50),
+            ..Round::new("M1", ROUND, 1)
+        }];
+        let flags = |state: &DriverState| {
+            let round = &state.kept.rounds[0];
+            (round.changes_asked, round.without_words)
+        };
+        // The last word counts, as long as nothing has begun.
+        for words in [false, true, false] {
+            let (issue, on) = (50, None);
+            take(&mut state, Order::GivenBack { issue, on, words });
+            assert_eq!(flags(&state), (true, !words));
+        }
+        let own = Running {
+            own: true,
+            ..run_of(50)
+        };
+        start(&mut state, own);
+        assert_eq!(flags(&state), (false, false));
     }
 
     #[test]

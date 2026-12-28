@@ -170,6 +170,8 @@ const MIGRATIONS: &[&str] = &[
          removed   INTEGER
      );
      CREATE INDEX changes_commit ON changes (commit_id);",
+    // 10: the owner let a round's own work go on and wrote nothing.
+    "ALTER TABLE rounds ADD COLUMN without_words INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version a fully migrated database has.
@@ -369,7 +371,7 @@ impl Store {
     pub fn rounds(&self) -> anyhow::Result<Vec<Round>> {
         let mut statement = self.conn.prepare(
             "SELECT milestone, branch, pr, finished_head, changes_asked, updated, created_at,
-                 merged_at, discarded_at, tidied, accepted FROM rounds ORDER BY id",
+                 merged_at, discarded_at, tidied, accepted, without_words FROM rounds ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             let times: [Option<i64>; 4] = [row.get(2)?, row.get(6)?, row.get(7)?, row.get(8)?];
@@ -379,6 +381,7 @@ impl Store {
                 updated: row.get(5)?,
                 tidied: row.get(9)?,
                 accepted: row.get(10)?,
+                without_words: row.get(11)?,
                 ..Round::new(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?, 0)
             };
             Ok((round, times))
@@ -500,6 +503,16 @@ impl Store {
         self.conn
             .execute("DELETE FROM messages WHERE id = ?1 AND step IS NULL", [id])?;
         Ok(())
+    }
+
+    /// Whether words of the owner wait for the issue's next session.
+    pub fn has_message(&self, issue: u64) -> anyhow::Result<bool> {
+        let waits = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE issue = ?1 AND step IS NULL)",
+            [to_sql_u64(issue)?],
+            |row| row.get(0),
+        )?;
+        Ok(waits)
     }
 
     /// The messages for an issue's session in step row `step`, oldest first: those no session
@@ -841,11 +854,11 @@ fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
     let number = |value: Option<u64>| value.map(to_sql_u64).transpose();
     tx.execute(
         "INSERT INTO rounds (milestone, branch, pr, finished_head, changes_asked, updated,
-             created_at, merged_at, discarded_at, tidied, accepted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             created_at, merged_at, discarded_at, tidied, accepted, without_words)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT (branch) DO UPDATE SET milestone = ?1, pr = ?3, finished_head = ?4,
              changes_asked = ?5, updated = ?6, merged_at = ?8, discarded_at = ?9, tidied = ?10,
-             accepted = ?11",
+             accepted = ?11, without_words = ?12",
         params![
             round.milestone,
             round.branch,
@@ -858,6 +871,7 @@ fn save_round(tx: &Transaction, round: &Round) -> anyhow::Result<()> {
             number(round.discarded_at)?,
             round.tidied,
             round.accepted,
+            round.without_words,
         ],
     )?;
     Ok(())
@@ -1460,6 +1474,7 @@ mod tests {
         let second = Round {
             pr: Some(12),
             changes_asked: true,
+            without_words: true,
             updated: true,
             accepted: true,
             ..Round::new("M1", "milestone/m1-2", 40)
@@ -1812,8 +1827,10 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let one = store.start_step(&step_of(4)).unwrap();
         let two = store.start_step(&step_of(4)).unwrap();
+        assert!(!store.has_message(4).unwrap());
         assert!(store.add_message(4, "use A").unwrap().is_some());
         assert_eq!(store.add_message(4, "use A").unwrap(), None, "sent again");
+        assert!(store.has_message(4).unwrap() && !store.has_message(5).unwrap());
         store.add_message(4, "and B").unwrap();
         let refused = store.add_message(4, "or C").unwrap().unwrap();
         store.drop_message(refused).unwrap();
@@ -1823,7 +1840,9 @@ mod tests {
         assert_eq!(store.take_messages(4, one).unwrap(), both);
         assert_eq!(store.take_messages(4, one).unwrap(), both, "the same step");
         assert!(store.take_messages(4, two).unwrap().is_empty(), "once");
+        assert!(!store.has_message(4).unwrap());
         store.return_messages(one).unwrap();
+        assert!(store.has_message(4).unwrap(), "no session read them");
         assert_eq!(store.take_messages(4, two).unwrap(), both);
         assert!(
             store.add_message(4, "use A").unwrap().is_some(),

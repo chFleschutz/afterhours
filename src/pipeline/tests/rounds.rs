@@ -1398,6 +1398,100 @@ async fn a_branch_that_was_only_brought_up_to_date_has_to_pass_the_gate() {
     assert_eq!(world.gate_heads().len(), 5);
 }
 
+/// M1's gate failed until it was the owner's turn, because its command was wrong, and they
+/// corrected it.
+async fn with_a_corrected_gate(log: &str) -> World {
+    let mut world = World::new(log, vec![issue(1)]).gated();
+    let (settings, seen) = watch::channel(world.config.settings.borrow().clone());
+    world.config.settings = seen;
+    for _ in 0..4 {
+        world.workspace.gate_ends(Ok(GateEnd::Exited(1)));
+    }
+    world.run().await;
+    world.until_ended(PR, Outcome::Failed).await;
+    assert_eq!((world.count(PR, "finish"), world.count(PR, "gate")), (1, 3));
+    settings.send_modify(|now| now.gate = Some("ctest --preset ci".to_owned()));
+    world
+}
+
+#[tokio::test]
+async fn continue_without_words_after_a_failed_gate_runs_only_the_gate() {
+    let world = with_a_corrected_gate("gate-corrected").await;
+    let before = world.calls_for(PR).len();
+    world.act(go_on(PR)).await;
+    world.until_ready().await;
+    assert_eq!(world.calls_for(PR).len(), before, "no session was needed");
+    let last = &world.steps(PR)[5..];
+    assert_eq!(last, [(Step::Gate, 5, DONE), (Step::Ci, 1, DONE)]);
+    let gates = world.workspace.gates();
+    assert_eq!(gates.last().unwrap().command, "ctest --preset ci");
+    assert!(!world.github.pr(PR).draft);
+}
+
+#[tokio::test]
+async fn continue_with_words_after_a_failed_gate_begins_with_a_session() {
+    let world = with_a_corrected_gate("gate-words").await;
+    world.act(go_on_with(PR, "Also rename it")).await;
+    world.until_ready().await;
+    let call = &world.calls_of(PR, "finish")[1];
+    assert!(call.prompt.ends_with("Also rename it"), "{}", call.prompt);
+    let last = &world.steps(PR)[5..];
+    let steps = [
+        (Step::Finish, 2, DONE),
+        (Step::Gate, 5, DONE),
+        (Step::Ci, 1, DONE),
+    ];
+    assert_eq!(last, steps);
+}
+
+#[tokio::test]
+async fn words_no_session_read_come_before_the_failed_gate() {
+    let world = with_a_corrected_gate("gate-unread").await;
+    world.log().add_message(PR, "Mind the docs").unwrap();
+    world.act(go_on(PR)).await;
+    world.until_ready().await;
+    let call = &world.calls_of(PR, "finish")[1];
+    assert!(call.prompt.ends_with("Mind the docs"), "{}", call.prompt);
+}
+
+#[tokio::test]
+async fn a_gate_that_still_fails_after_continue_gets_new_sessions() {
+    let world = with_a_corrected_gate("gate-new-tries").await;
+    for _ in 0..4 {
+        world.workspace.gate_ends(Ok(GateEnd::Exited(1)));
+    }
+    world.act(go_on(PR)).await;
+    world.until_sessions(PR, "gate", 6).await;
+    world.until_ended(PR, Outcome::Failed).await;
+    world.nothing_more().await;
+    assert_eq!((world.count(PR, "finish"), world.count(PR, "gate")), (1, 6));
+}
+
+#[tokio::test]
+async fn continue_without_words_after_failed_checks_only_waits_for_them_again() {
+    for (log, gated) in [("ci-again", false), ("ci-again-gated", true)] {
+        let mut world = World::new(log, vec![issue(1)]);
+        if gated {
+            world = world.gated();
+        }
+        world.does(PR, "finish", |github| {
+            github.run_checks(Some(CiStatus::Failure));
+            github.push(ROUND, "finished");
+        });
+        world.does(PR, "ci", |_| {});
+        world.run().await;
+        world.until_ended(PR, Outcome::Failed).await;
+        // Something outside the branch was wrong, and the owner ran them again.
+        world.github.edit_pr(PR, |pr| pr.ci = CiStatus::Success);
+        world.act(go_on(PR)).await;
+        world.until_ready().await;
+        assert_eq!((world.count(PR, "finish"), world.count(PR, "ci")), (1, 1));
+        assert_eq!(world.steps(PR).last(), Some(&(Step::Ci, 2, DONE)), "{log}");
+        // It had passed on this head.
+        assert_eq!(world.gate_heads().len(), usize::from(gated), "{log}");
+    }
+}
+
 #[tokio::test]
 async fn the_gate_runs_before_the_owner_looks_at_a_partial_milestone() {
     let mut world = World::new("gate-partial", vec![issue(1), issue(3)]).gated();
@@ -1429,6 +1523,10 @@ async fn a_worktree_with_something_of_its_own_keeps_the_gate_from_running() {
     assert_eq!(world.reasons(), [reason]);
     assert!(world.github.pr(PR).draft);
     assert_eq!(world.count(PR, "gate"), 0);
+    // It would be refused again: a session has to see to the worktree first.
+    world.act(go_on(PR)).await;
+    world.until_ready().await;
+    assert_eq!(world.count(PR, "finish"), 2);
 }
 
 #[tokio::test]

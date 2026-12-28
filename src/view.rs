@@ -3115,7 +3115,9 @@ mod tests {
         let mut back = failed.change(|world| {
             for issue in [1, 2] {
                 let on = Some(the_milestone());
-                apply(&mut world.state, Order::GivenBack { issue, on }, NOW).unwrap();
+                let words = false;
+                let back = Order::GivenBack { issue, on, words };
+                apply(&mut world.state, back, NOW).unwrap();
             }
             for issue in &mut world.read.issues {
                 issue.assignees.clear();
