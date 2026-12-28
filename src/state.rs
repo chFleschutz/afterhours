@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::changes::{self, Changed, Commits, Watched};
 use crate::github::{CiStatus, Issue, Known, PrState, PullRequest, Snapshot, link_prs};
 use crate::model::{ActError, ActErrorKind, Step};
-use crate::picker::{IDEA, LastSteps, NEEDS_DESIGN};
+use crate::picker::{self, IDEA, LastSteps, NEEDS_DESIGN};
 use crate::store::{StepRecord, gate_passed};
 use crate::{landing, transcript, worktree};
 
@@ -1509,18 +1509,19 @@ pub fn free_name(names: Vec<String>, snapshot: &Snapshot) -> Option<String> {
     })
 }
 
-/// The open PR that somebody else made for this milestone, from a branch with its code: two
-/// branches would do the same work.
+/// The open PR that somebody else made for this milestone, from a branch with its name, or with
+/// its code when the title begins with one: two branches would do the same work.
 pub fn taken_elsewhere(title: &str, snapshot: &Snapshot, rounds: &[Round]) -> Option<u64> {
     let number = snapshot.milestone(title).map_or(0, |found| found.number);
-    let slug = round_slug(title, number);
-    let code = slug.split('-').next().unwrap_or(&slug);
-    let (whole, start) = (format!("milestone/{slug}"), format!("milestone/{code}-"));
+    let whole = format!("milestone/{}", round_slug(title, number));
+    // The first word of another title says nothing: "Release 1" is not "Release 2".
+    let code = picker::code_of(title.trim());
+    let start = code.map(|(code, _)| format!("milestone/{}-", code.to_ascii_lowercase()));
     let mut prs = snapshot.prs.iter();
     prs.find(|pr| {
         let head = &pr.head_branch;
         pr.state == PrState::Open
-            && (*head == whole || head.starts_with(&start))
+            && (*head == whole || start.as_ref().is_some_and(|start| head.starts_with(start)))
             && !rounds.iter().any(|round| round.branch == *head)
     })
     .map(|pr| pr.number)
@@ -2500,36 +2501,48 @@ mod tests {
         assert_eq!(free_name(names, &read).as_deref(), Some("milestone/m1-4"));
     }
 
-    #[test]
-    fn a_milestone_somebody_already_works_on_in_one_branch_is_found() {
+    /// What is on GitHub when milestone `title` is open and so is #3, a PR from branch `head`.
+    fn with_pr_from(title: &str, head: &str) -> Snapshot {
         let mut found = read(Vec::new(), Vec::new());
         found.milestones.push(Milestone {
             number: 7,
-            title: "M54 Physics".to_owned(),
+            title: title.to_owned(),
             url: String::new(),
             description: String::new(),
             open_issues: 1,
             closed_issues: 0,
             due: None,
         });
-        let pr = |head: &str| PullRequest {
+        found.prs.push(PullRequest {
             head_branch: head.to_owned(),
             ..green_pr(3)
-        };
-        let other = |head: &str| {
-            let read = Snapshot {
-                prs: vec![pr(head)],
-                ..found.clone()
-            };
-            taken_elsewhere("M54 Physics", &read, &[])
-        };
+        });
+        found
+    }
+
+    #[test]
+    fn a_milestone_somebody_already_works_on_in_one_branch_is_found() {
+        let title = "M54 Physics";
+        let other = |head: &str| taken_elsewhere(title, &with_pr_from(title, head), &[]);
         assert_eq!(other("milestone/m54-physics"), Some(3));
         assert_eq!(other("milestone/m54-forces"), Some(3), "the same code");
         assert_eq!(other("milestone/m5-physics"), None);
         assert_eq!(other("issue/54-physics"), None);
-        let own = [Round::new("M54 Physics", "milestone/m54-physics", 10)];
-        found.prs = vec![pr("milestone/m54-physics")];
-        assert_eq!(taken_elsewhere("M54 Physics", &found, &own), None);
+        let own = [Round::new(title, "milestone/m54-physics", 10)];
+        let found = with_pr_from(title, "milestone/m54-physics");
+        assert_eq!(taken_elsewhere(title, &found, &own), None);
+    }
+
+    #[test]
+    fn a_first_word_that_is_no_code_does_not_make_two_milestones_one() {
+        let taken = |title: &str, head: &str| {
+            let found = with_pr_from(title, head);
+            taken_elsewhere(title, &found, &[])
+        };
+        assert_eq!(taken("Release 2", "milestone/release-1"), None);
+        assert_eq!(taken("Release 1", "milestone/release-1"), Some(3));
+        assert_eq!(taken("Release 1", "milestone/release-10"), None);
+        assert_eq!(taken("???", "milestone/7"), Some(3), "by its number");
     }
 
     #[test]

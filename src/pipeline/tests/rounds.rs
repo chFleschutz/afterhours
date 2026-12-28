@@ -139,6 +139,30 @@ async fn a_milestone_that_cannot_run_says_why() {
 }
 
 #[tokio::test]
+async fn a_leftover_pr_of_another_milestone_with_the_same_first_word_is_no_obstacle() {
+    let mut world = World::new("round-first-word", Vec::new());
+    world
+        .github
+        .set("Release 1", vec![issue_of(1, "Release 1")]);
+    world
+        .github
+        .set("Release 2", vec![issue_of(2, "Release 2")]);
+    world.github.put_pr(PullRequest {
+        head_branch: "milestone/release-1".to_owned(),
+        ..green_pr(1042)
+    });
+    world.until_killed_at(2, "implement");
+    world.start().await;
+    assert_eq!(
+        world.refuses(run("Release 1")).await,
+        "#1042 is already open for this milestone, merge or close it first."
+    );
+    world.act(run("Release 2")).await;
+    world.until_session(2, "implement").await;
+    assert_eq!(world.round().branch, "milestone/release-2");
+}
+
+#[tokio::test]
 async fn a_milestone_with_something_against_it_asks_before_its_first_round() {
     let mut world = World::new("round-asks", vec![blocked(1, 7), issue(2)]);
     world.github.set("M2", vec![issue_of(7, "M2")]);
