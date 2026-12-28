@@ -395,8 +395,9 @@ fn lands_by_itself(issue: &Issue, scene: &Scene) -> bool {
 pub enum Due {
     /// With a session.
     Finish,
-    /// Only CI has to pass again: the driver brought the branch up to date, or the checks turned
-    /// red after the work was through.
+    /// Only the gate and CI have to pass again: the driver brought the branch up to date, the
+    /// checks turned red after the work was through, or the owner let a failed one of the two go
+    /// on.
     Ci,
 }
 
@@ -497,8 +498,14 @@ pub fn own_work_due(round: &Round, scene: &Scene, conflict: bool) -> Option<Due>
         return None;
     }
     let conflicts = conflict || pr.is_some_and(|pr| pr.merge_state == MergeState::Dirty);
-    if round.changes_asked || conflicts {
+    if conflicts {
         return Some(Due::Finish);
+    }
+    if round.changes_asked {
+        return Some(match repeats_its_step(round, scene) {
+            true => Due::Ci,
+            false => Due::Finish,
+        });
     }
     let head = &branch.head;
     if round.finished_head.as_ref() == Some(head) {
@@ -518,6 +525,29 @@ pub fn own_work_due(round: &Round, scene: &Scene, conflict: bool) -> Option<Due>
         return Some(Due::Ci);
     }
     can_run(scene, &entry).is_empty().then_some(Due::Finish)
+}
+
+/// Whether only the last step of a round's own work has to run again, now that the owner let it go
+/// on: its gate or its CI failed, and they wrote nothing. What was wrong may lie outside the branch,
+/// and a session would find nothing to do. One comes first all the same when the gate could not
+/// even run, as over changes that nobody committed, when they talked to it since, or when an issue
+/// landed since, whose work no finish session has seen.
+fn repeats_its_step(round: &Round, scene: &Scene) -> bool {
+    let snapshot = scene.snapshot;
+    let last = round.pr_in(snapshot);
+    let Some(last) = last.and_then(|pr| scene.log.get(&pr.number)) else {
+        return false;
+    };
+    let ran = match last.step {
+        Step::Gate => last.gate.as_ref().is_some_and(|run| run.took.is_some()),
+        step => step == Step::Ci,
+    };
+    let failed = ran && last.outcome == Some(Outcome::Failed);
+    let landed_since = snapshot.prs.iter().any(|pr| {
+        let merged = pr.state == PrState::Merged && pr.base_branch == round.branch;
+        merged && pr.merged_at.is_some_and(|at| at > last.started_at)
+    });
+    round.without_words && failed && last.talked_to.is_none() && !landed_since
 }
 
 /// What speaks against starting a round of the milestone, each a short sentence for the
@@ -804,6 +834,7 @@ mod tests {
     use crate::github::Relation;
     use crate::github::fake::{green_pr, issue, level, snapshot};
     use crate::state::Item;
+    use crate::store::GateRun;
 
     const OWNER: &str = "owner";
     const ROUND: &str = "milestone/m1";
@@ -1497,6 +1528,60 @@ mod tests {
             assert_eq!(world.due(), None, "{outcome:?}");
             world.kept.rounds[0].changes_asked = true;
             assert_eq!(world.due(), Some(Due::Finish), "the owner said so");
+        }
+    }
+
+    #[test]
+    fn a_failed_gate_or_ci_step_runs_again_alone_when_the_owner_wrote_nothing() {
+        let world = |step, outcome, change: &dyn Fn(&mut World)| {
+            let mut world = round_with(vec![issue(2, OWNER)]).ran(50, step, Some(outcome));
+            world.snapshot.prs.push(round_pr(|_| {}));
+            world.kept.rounds[0].changes_asked = true;
+            world.kept.rounds[0].without_words = true;
+            world.log.get_mut(&50).unwrap().gate = (step == Step::Gate).then(|| GateRun {
+                command: "ctest".to_owned(),
+                head: "r0".to_owned(),
+                took: Some(1),
+                exit_code: Some(1),
+            });
+            change(&mut world);
+            world.due()
+        };
+        let failed = |step, change: &dyn Fn(&mut World)| world(step, Outcome::Failed, change);
+        for step in [Step::Gate, Step::Ci] {
+            assert_eq!(failed(step, &|_| {}), Some(Due::Ci), "{step:?}");
+            let stopped = world(step, Outcome::Killed, &|_| {});
+            assert_eq!(stopped, Some(Due::Finish), "{step:?}");
+        }
+        assert_eq!(failed(Step::Finish, &|_| {}), Some(Due::Finish));
+
+        // What a session has to hear or see first.
+        let gate = |change: &dyn Fn(&mut World)| failed(Step::Gate, change);
+        let words = gate(&|world| world.kept.rounds[0].without_words = false);
+        assert_eq!(words, Some(Due::Finish));
+        let refused = gate(&|world| {
+            let last = world.log.get_mut(&50).unwrap();
+            last.gate.as_mut().unwrap().took = None;
+        });
+        assert_eq!(refused, Some(Due::Finish), "the gate did not run");
+        let talked = gate(&|world| {
+            let last = world.log.get_mut(&50).unwrap();
+            last.talked_to = Some("s-gate".to_owned());
+        });
+        assert_eq!(talked, Some(Due::Finish));
+        let conflict = gate(&|world| {
+            let pr = world.snapshot.prs.last_mut().unwrap();
+            pr.merge_state = MergeState::Dirty;
+        });
+        assert_eq!(conflict, Some(Due::Finish));
+        // The step began at 20.
+        for (at, due) in [(19, Due::Ci), (21, Due::Finish)] {
+            let landed = gate(&|world| {
+                let mut prs = world.snapshot.prs.iter_mut();
+                let pr = prs.find(|pr| pr.base_branch == ROUND).unwrap();
+                pr.merged_at = Some(at);
+            });
+            assert_eq!(landed, Some(due), "landed at {at}");
         }
     }
 

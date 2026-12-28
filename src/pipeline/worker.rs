@@ -713,7 +713,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                         &pr,
                         begin,
                         steps.map_or(&[], Vec::as_slice),
-                        round.changes_asked,
+                        round.changes_asked && begin == Stage::Finish,
                         |step| self.session_of(step),
                     )
                 });

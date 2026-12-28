@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::changes::{self, Changed, Commits, Watched};
 use crate::github::{CiStatus, Issue, Known, PrState, PullRequest, Snapshot, link_prs};
 use crate::model::{ActError, ActErrorKind, Step};
-use crate::picker::{IDEA, LastSteps, NEEDS_DESIGN};
+use crate::picker::{self, IDEA, LastSteps, NEEDS_DESIGN};
 use crate::store::{StepRecord, gate_passed};
 use crate::{landing, transcript, worktree};
 
@@ -90,6 +90,9 @@ pub struct Round {
     pub finished_head: Option<String>,
     /// The owner asked for changes, or answered: the own work begins again.
     pub changes_asked: bool,
+    /// With `changes_asked`: the owner only let it go on and wrote nothing. After a failed gate or
+    /// CI step only that step runs again, see [`crate::picker::own_work_due`].
+    pub without_words: bool,
     /// The driver only brought the finished branch up to date: CI has to pass again, but no
     /// session is needed.
     pub updated: bool,
@@ -112,6 +115,7 @@ impl Round {
             pr: None,
             finished_head: None,
             changes_asked: false,
+            without_words: false,
             updated: false,
             accepted: false,
             created_at: at,
@@ -547,6 +551,8 @@ pub enum Order {
     GivenBack {
         issue: u64,
         on: Option<Entry>,
+        /// Words of theirs wait for its next session.
+        words: bool,
     },
     /// The owner lets this PR land as it is.
     Approve {
@@ -642,10 +648,11 @@ pub fn apply(state: &mut DriverState, order: Order, now: u64) -> Result<(), ActE
             Ok(())
         }
         Order::Dismiss { issue, kind } => dismiss(state, issue, kind),
-        Order::GivenBack { issue, on } => {
+        Order::GivenBack { issue, on, words } => {
             settle(&mut state.kept, issue);
             if let Some(round) = open_round_of_pr(&mut state.kept, issue) {
                 round.changes_asked = true;
+                round.without_words = !words;
             }
             if let Some(entry) = on {
                 go_on(&mut state.kept, entry);
@@ -1026,6 +1033,7 @@ pub fn apply_event(state: &mut DriverState, event: Event, now: u64) {
             {
                 // The run log goes on with this run from here on.
                 round.changes_asked = false;
+                round.without_words = false;
             }
             state.to_resume.retain(|issue| *issue != running.issue);
             state.running.push(running);
@@ -1418,6 +1426,7 @@ fn settle_round(
                 round.pr = None;
                 round.finished_head = None;
                 round.changes_asked = false;
+                round.without_words = false;
                 round.updated = false;
             }
         }
@@ -1509,18 +1518,19 @@ pub fn free_name(names: Vec<String>, snapshot: &Snapshot) -> Option<String> {
     })
 }
 
-/// The open PR that somebody else made for this milestone, from a branch with its code: two
-/// branches would do the same work.
+/// The open PR that somebody else made for this milestone, from a branch with its name, or with
+/// its code when the title begins with one: two branches would do the same work.
 pub fn taken_elsewhere(title: &str, snapshot: &Snapshot, rounds: &[Round]) -> Option<u64> {
     let number = snapshot.milestone(title).map_or(0, |found| found.number);
-    let slug = round_slug(title, number);
-    let code = slug.split('-').next().unwrap_or(&slug);
-    let (whole, start) = (format!("milestone/{slug}"), format!("milestone/{code}-"));
+    let whole = format!("milestone/{}", round_slug(title, number));
+    // The first word of another title says nothing: "Release 1" is not "Release 2".
+    let code = picker::code_of(title.trim());
+    let start = code.map(|(code, _)| format!("milestone/{}-", code.to_ascii_lowercase()));
     let mut prs = snapshot.prs.iter();
     prs.find(|pr| {
         let head = &pr.head_branch;
         pr.state == PrState::Open
-            && (*head == whole || head.starts_with(&start))
+            && (*head == whole || start.as_ref().is_some_and(|start| head.starts_with(start)))
             && !rounds.iter().any(|round| round.branch == *head)
     })
     .map(|pr| pr.number)
@@ -1909,7 +1919,8 @@ mod tests {
             fails(&mut state, issue);
         }
         for issue in [1, 2] {
-            take(&mut state, Order::GivenBack { issue, on: None });
+            let (on, words) = (None, false);
+            take(&mut state, Order::GivenBack { issue, on, words });
         }
         assert_eq!(state.kept.run_state, RunState::Paused);
         assert_eq!(items(&state), [(2, ItemKind::Paused)], "it still rests");
@@ -2052,6 +2063,7 @@ mod tests {
         let order = Order::GivenBack {
             issue: 7,
             on: Some(Entry::Issue(7)),
+            words: false,
         };
         take(&mut state, order.clone());
         assert_eq!(items(&state), []);
@@ -2061,6 +2073,31 @@ mod tests {
         take(&mut paused, Order::Pause);
         take(&mut paused, order);
         assert_eq!(paused.kept.run_state, RunState::Paused);
+    }
+
+    #[test]
+    fn a_round_given_back_knows_whether_the_owner_wrote_something() {
+        let mut state = running();
+        state.kept.rounds = vec![Round {
+            pr: Some(50),
+            ..Round::new("M1", ROUND, 1)
+        }];
+        let flags = |state: &DriverState| {
+            let round = &state.kept.rounds[0];
+            (round.changes_asked, round.without_words)
+        };
+        // The last word counts, as long as nothing has begun.
+        for words in [false, true, false] {
+            let (issue, on) = (50, None);
+            take(&mut state, Order::GivenBack { issue, on, words });
+            assert_eq!(flags(&state), (true, !words));
+        }
+        let own = Running {
+            own: true,
+            ..run_of(50)
+        };
+        start(&mut state, own);
+        assert_eq!(flags(&state), (false, false));
     }
 
     #[test]
@@ -2500,36 +2537,48 @@ mod tests {
         assert_eq!(free_name(names, &read).as_deref(), Some("milestone/m1-4"));
     }
 
-    #[test]
-    fn a_milestone_somebody_already_works_on_in_one_branch_is_found() {
+    /// What is on GitHub when milestone `title` is open and so is #3, a PR from branch `head`.
+    fn with_pr_from(title: &str, head: &str) -> Snapshot {
         let mut found = read(Vec::new(), Vec::new());
         found.milestones.push(Milestone {
             number: 7,
-            title: "M54 Physics".to_owned(),
+            title: title.to_owned(),
             url: String::new(),
             description: String::new(),
             open_issues: 1,
             closed_issues: 0,
             due: None,
         });
-        let pr = |head: &str| PullRequest {
+        found.prs.push(PullRequest {
             head_branch: head.to_owned(),
             ..green_pr(3)
-        };
-        let other = |head: &str| {
-            let read = Snapshot {
-                prs: vec![pr(head)],
-                ..found.clone()
-            };
-            taken_elsewhere("M54 Physics", &read, &[])
-        };
+        });
+        found
+    }
+
+    #[test]
+    fn a_milestone_somebody_already_works_on_in_one_branch_is_found() {
+        let title = "M54 Physics";
+        let other = |head: &str| taken_elsewhere(title, &with_pr_from(title, head), &[]);
         assert_eq!(other("milestone/m54-physics"), Some(3));
         assert_eq!(other("milestone/m54-forces"), Some(3), "the same code");
         assert_eq!(other("milestone/m5-physics"), None);
         assert_eq!(other("issue/54-physics"), None);
-        let own = [Round::new("M54 Physics", "milestone/m54-physics", 10)];
-        found.prs = vec![pr("milestone/m54-physics")];
-        assert_eq!(taken_elsewhere("M54 Physics", &found, &own), None);
+        let own = [Round::new(title, "milestone/m54-physics", 10)];
+        let found = with_pr_from(title, "milestone/m54-physics");
+        assert_eq!(taken_elsewhere(title, &found, &own), None);
+    }
+
+    #[test]
+    fn a_first_word_that_is_no_code_does_not_make_two_milestones_one() {
+        let taken = |title: &str, head: &str| {
+            let found = with_pr_from(title, head);
+            taken_elsewhere(title, &found, &[])
+        };
+        assert_eq!(taken("Release 2", "milestone/release-1"), None);
+        assert_eq!(taken("Release 1", "milestone/release-1"), Some(3));
+        assert_eq!(taken("Release 1", "milestone/release-10"), None);
+        assert_eq!(taken("???", "milestone/7"), Some(3), "by its number");
     }
 
     #[test]

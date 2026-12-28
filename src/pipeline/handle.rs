@@ -553,7 +553,9 @@ impl Handle {
             }
             None => None,
         };
-        let given = self.give_back(issue).await;
+        // Also what the owner said before and no session read.
+        let words = self.stored(move |store| store.has_message(issue)).await?;
+        let given = self.give_back(issue, words).await;
         if let (Err(error), Some(id)) = (&given, id)
             && error.kind == ActErrorKind::Github
         {
@@ -627,7 +629,7 @@ impl Handle {
         Ok(())
     }
 
-    async fn give_back(&self, issue: u64) -> Done {
+    async fn give_back(&self, issue: u64, words: bool) -> Done {
         let state = self.state();
         let own = state
             .kept
@@ -642,7 +644,7 @@ impl Handle {
             Some(milestone) => Some(Entry::Milestone(milestone)),
             None => entry_to_go_on(&state, issue),
         };
-        self.send(Order::GivenBack { issue, on }).await
+        self.send(Order::GivenBack { issue, on, words }).await
     }
 
     /// Takes an issue that is assigned to the owner for the driver.
