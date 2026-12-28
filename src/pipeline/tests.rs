@@ -7,7 +7,7 @@ mod owner;
 mod restarts;
 mod rounds;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use super::prompts::*;
 use super::*;
@@ -231,6 +231,26 @@ fn fix(github: &FakeGithub, number: u64) {
     github.push(&head_branch, &format!("{head_commit}+fix"));
 }
 
+/// The names of the run logs that the worlds of this test run have had.
+static LOGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Two worlds with one name share a run log while both are there, and each finds the other's
+/// steps in it. So a name is good for one world, also after that one is gone.
+fn claim_log(log: &str) {
+    let is_new = LOGS.lock().unwrap().insert(log.to_owned());
+    assert!(
+        is_new,
+        "the run log `{log}` belongs to another world of this test run: give this one its own name"
+    );
+}
+
+#[test]
+#[should_panic(expected = "the run log `claimed-twice` belongs to another world")]
+fn a_second_world_with_the_same_run_log_is_refused() {
+    let _first = World::new("claimed-twice", Vec::new());
+    World::new("claimed-twice", Vec::new());
+}
+
 /// A project with its GitHub, its PC and its run log, and the driver on them.
 struct World {
     github: Arc<FakeGithub>,
@@ -247,8 +267,10 @@ struct World {
 
 impl World {
     /// These issues are in M1, nothing is on, and every PR's checks pass. `log` names the run
-    /// log: each test has its own.
+    /// log: each world has its own, and a second one with the same name panics. What a restart
+    /// finds is a matter of one world: [`World::start`] and [`World::restart`] open its log again.
     fn new(log: &str, issues: Vec<Issue>) -> Self {
+        claim_log(log);
         let github = Arc::new(FakeGithub::with("M1", issues));
         github.run_checks(Some(CiStatus::Success));
         let sessions = Arc::new(Sessions {

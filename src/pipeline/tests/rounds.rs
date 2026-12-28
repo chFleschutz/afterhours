@@ -580,7 +580,7 @@ fn watch_tests(world: &mut World) {
 
 #[tokio::test]
 async fn the_rounds_pr_names_the_tests_that_an_issue_and_the_own_work_changed() {
-    let mut world = World::new("own-changes", vec![issue(1)]);
+    let mut world = World::new("own-changes-tests", vec![issue(1)]);
     watch_tests(&mut world);
     let landed = weakens("m0+#101", "tests/a.rs");
     world.workspace.set_commits(vec![landed.clone()]);
