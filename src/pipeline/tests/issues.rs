@@ -369,7 +369,10 @@ async fn an_issue_that_closes_before_the_driver_opens_its_pr_gets_none() {
     world.leaves(1);
     world.run().await;
     world.until_ended(1, Outcome::Done).await;
-    assert!(world.opened().is_empty() && world.reasons().is_empty());
+    assert!(world.opened().is_empty());
+    // Its worktree is kept, which the driver says a little later.
+    let mut reasons = world.reasons().into_iter();
+    assert!(reasons.all(|reason| reason == "Its branch has commits"));
 }
 
 #[tokio::test]
@@ -1008,7 +1011,7 @@ async fn a_session_that_never_says_a_word_fails_in_the_end() {
 
 #[tokio::test]
 async fn a_session_that_worked_and_broke_has_failed() {
-    let mut world = World::new("issue-broke", vec![issue(1)]);
+    let mut world = World::new("issue-worked-and-broke", vec![issue(1)]);
     let broke = failed(Some("s1"), "exit code 1");
     world.say(1, "implement", Script::Outcome(broke));
     world.run().await;
