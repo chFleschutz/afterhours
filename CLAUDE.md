@@ -67,11 +67,12 @@ The driver of one project:
 | `src/state.rs` | What the driver knows, and the pure rules that change it: `apply`, `apply_event`, `apply_read` |
 | `src/picker.rs` | What may start and why not (`held`), when own work is due, and what speaks against starting a round (`against_running`) |
 | `src/landing.rs` | When a PR may land or merge (`land_gate`, `owner_gate`), and the text of a round's PR |
+| `src/changes.rs` | Which tests and checks a round's commits changed, and for which issue |
 | `src/view.rs` | From the driver's state to what the page shows: every status, reason and action |
 | `src/machine.rs` | What all projects share: places for sessions, the usage limit, the Claude sign-in |
 | `src/github.rs`, `src/github/` | One read per repository and the driver's writes behind the `Github` trait; which PR belongs to which issue; what a PR's checks and remarks say; the fake |
 | `src/runner.rs` | `claude` sessions behind the `Runner` trait: transcripts, Job Objects, resume, the rules they may not break; recorded streams in `tests/fixtures/stream-json/` |
-| `src/worktree.rs` | Branch names, `<checkout>.worktrees/`, the owner's prepare and gate commands, what a session left on its branch and the push of it, removal after the merge, behind the `Workspace` trait |
+| `src/worktree.rs` | Branch names, `<checkout>.worktrees/`, the owner's prepare and gate commands, what a session left on its branch and the push of it, what a round's commits changed, removal after the merge, behind the `Workspace` trait |
 | `src/store.rs` | The run log in SQLite, one per repository. Migrations are never edited, only added |
 | `src/transcript.rs` | A session's stream-json file as entries for the page |
 | `src/model.rs` | Types shared with the page, exported to TypeScript by ts-rs |

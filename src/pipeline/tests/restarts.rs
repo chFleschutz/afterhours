@@ -808,6 +808,7 @@ async fn the_session_that_fixes_the_gate_goes_on_after_a_restart() {
     world.until_ready().await;
     let call = &world.calls_of(50, "gate")[0];
     assert_eq!(call.resume.as_deref(), Some("s-gate"));
+    assert_eq!(call.contract, None, "it may end at any time");
     assert_eq!(world.gate_heads(), ["r1+fix"], "only what it pushed");
     assert!(!world.github.pr(50).draft);
 }

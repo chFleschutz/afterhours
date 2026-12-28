@@ -335,6 +335,8 @@ mod tests {
                         prepare: Some("scripts/setup.sh".to_owned()),
                         implement: None,
                         gate: Some("scripts/gate.sh".to_owned()),
+                        checks: vec!["tools/check-*".to_owned()],
+                        tests: vec!["tests/**".to_owned()],
                     },
                     activity: Activity::Paused,
                     paused_together: true,
@@ -351,9 +353,10 @@ mod tests {
             closed: BTreeMap::from([(
                 "me/old".to_owned(),
                 ProjectSettings {
-                    prepare: None,
                     implement: Some("/mine {issue}".to_owned()),
-                    gate: None,
+                    // Nothing is listed: the defaults must not come back.
+                    checks: Vec::new(),
+                    ..ProjectSettings::default()
                 },
             )]),
         }

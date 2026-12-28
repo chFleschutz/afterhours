@@ -1157,8 +1157,7 @@ mod tests {
         let host = world.both().await;
         let settings = ProjectSettings {
             prepare: Some("npm ci".to_owned()),
-            implement: None,
-            gate: None,
+            ..ProjectSettings::default()
         };
         let act = Act::Settings {
             settings: settings.clone(),
@@ -1584,6 +1583,8 @@ mod tests {
                 prepare: Some("  ".into()),
                 implement: Some(implement.into()),
                 gate: Some(" npm test ".into()),
+                checks: vec![" .github/** ".into(), " ".into()],
+                tests: vec!["tests/**".into(), String::new()],
             },
         };
         let refused = host.act("me/tool", set("/implement")).await;
@@ -1595,6 +1596,8 @@ mod tests {
             prepare: None,
             implement: Some("/implement {issue}".into()),
             gate: Some("npm test".into()),
+            checks: vec![".github/**".into()],
+            tests: vec!["tests/**".into()],
         };
         assert_eq!(*driver.setup.settings.borrow(), wanted);
         assert!(!driver.is_closed(), "what runs goes on");
@@ -1614,8 +1617,7 @@ mod tests {
         std::fs::create_dir(world.home.root().join("app.json.new")).unwrap();
         let settings = ProjectSettings {
             prepare: Some("npm ci".into()),
-            implement: None,
-            gate: None,
+            ..ProjectSettings::default()
         };
         let refused = host.act("me/tool", Act::Settings { settings }).await;
         assert_eq!(refused.unwrap_err().kind, ActErrorKind::Storage);

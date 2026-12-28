@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { draftKey, Drafts, settingsKey, typed } from './drafts.svelte';
+import { draftKey, Drafts, patterns, settingsKey, typed } from './drafts.svelte';
 import type { Place } from './place';
 
 const HOME: Place = { project: 'owner/engine', kind: 'issue', id: 7 };
@@ -29,13 +29,19 @@ test('an answer does not show up under the next question, nor in another project
 test('settings that were not saved come back, also a field that was emptied', () => {
   const store = storage();
   const key = settingsKey('owner/engine');
-  const text = { prepare: '', implement: '/mine {issue}', gate: 'npm test' };
+  const text = { prepare: '', implement: '/mine {issue}', gate: 'npm test', checks: '', tests: 'tests/**\n' };
   new Drafts(store).set(key, JSON.stringify(text));
   const after = new Drafts(store);
   expect(typed(after.get(key))).toEqual(text);
   expect(typed(after.get(settingsKey('owner/site')))).toBeNull();
   expect(typed('{"prepare":1}')).toBeNull();
   expect(typed('{"prepare":"npm ci","implement":""}')).toEqual({ prepare: 'npm ci', implement: '', gate: '' });
+  expect(typed('{"prepare":"","implement":"","checks":[]}')).toBeNull();
+});
+
+test('a list of patterns has one per line', () => {
+  expect(patterns(' .github/** \r\n\n tests/a b/*')).toEqual(['.github/**', 'tests/a b/*']);
+  expect(patterns('\n ')).toEqual([]);
 });
 
 test('a sent text is gone after a reload, too', () => {

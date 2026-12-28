@@ -223,7 +223,7 @@ pub struct Project {
 }
 
 /// What the owner can set for a project. Each has a default that fits most.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
 pub struct ProjectSettings {
@@ -234,6 +234,24 @@ pub struct ProjectSettings {
     /// A command that Git Bash runs on a milestone's branch. Only its exit code 0 lets the
     /// milestone's PR become ready.
     pub gate: Option<String>,
+    /// The files that say whether work is good, such as workflows and check scripts. A milestone's
+    /// PR lists every change of them. In a pattern `*` stays inside one folder and `**` crosses
+    /// folders.
+    pub checks: Vec<String>,
+    /// The files of which it lists only a loss: a deleted one, or removed lines.
+    pub tests: Vec<String>,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            prepare: None,
+            implement: None,
+            gate: None,
+            checks: vec![".github/**".to_owned(), ".claude/**".to_owned()],
+            tests: Vec::new(),
+        }
+    }
 }
 
 /// A milestone: its issues land in one branch, which ends as one PR.
@@ -441,6 +459,8 @@ pub struct Pr {
     pub summary: Option<String>,
     /// What sessions decided that the issues left open.
     pub decided: Vec<Decision>,
+    /// The tests and checks that its commits changed, as git has it. On a milestone's PR only.
+    pub changed_checks: Vec<ChangedChecks>,
     /// How to try it, from its text (Markdown).
     pub try_it: Option<String>,
 }
@@ -465,6 +485,28 @@ pub struct Decision {
     pub issue: Option<u64>,
     pub text: String,
     pub undo: Option<String>,
+}
+
+/// The tests and checks that one issue changed, or the milestone's own work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ChangedChecks {
+    /// `None` for the own work.
+    #[ts(type = "number | null")]
+    pub issue: Option<u64>,
+    /// The own work's commits that changed them, shortened.
+    pub commits: Vec<String>,
+    pub files: Vec<ChangedFile>,
+    /// How many files there are beside those.
+    pub more: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ChangedFile {
+    pub path: String,
+    /// In a word or in lines: "deleted", "+4 −1".
+    pub what: String,
 }
 
 /// Something on a pull request that is still open.

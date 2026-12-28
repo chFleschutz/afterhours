@@ -2,6 +2,7 @@
   import { app } from './app.svelte';
   import Before from './Before.svelte';
   import BigStrip from './BigStrip.svelte';
+  import Changed from './Changed.svelte';
   import Decided from './Decided.svelte';
   import Dock from './Dock.svelte';
   import Findings from './Findings.svelte';
@@ -209,6 +210,7 @@
     </section>
   {/if}
   <Decided {decided} project={project.id} note={pr ? '' : `${count(decided.length)} so far`} />
+  {#if pr}<Changed changed={pr.changed_checks} project={project.id} />{/if}
   {#if pr?.try_it}
     <section class="try">
       <h2>Try it</h2>

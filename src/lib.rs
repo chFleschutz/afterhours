@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod awake;
+pub mod changes;
 pub mod clock;
 pub mod engine;
 pub mod folder;

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
@@ -36,7 +37,7 @@ use crate::state::{
     Approval, DriverState, Ending, Entry, Event, ItemKind, Kept, Round, RunState, Running, Switch,
     is_forgotten, last_steps,
 };
-use crate::store::{Outcome, StepRecord, last_gate};
+use crate::store::{Outcome, StepRecord, Store, last_gate};
 use crate::transcript;
 use crate::worktree::{Removal, Workspace};
 
@@ -534,11 +535,11 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 true
             }
             Next::OpenPr(round) => {
-                self.open_round_pr(&round, &state, desk).await;
+                self.open_round_pr(&round, &state, desk, kill).await;
                 true
             }
             Next::List(round) => {
-                self.list_landed(&round, &state, desk).await;
+                self.list_landed(&round, &state, desk, kill).await;
                 true
             }
             Next::Settled(round) => {
@@ -1012,7 +1013,17 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     }
 
     /// Opens the round's PR as a draft. Its text begins with what is in the round.
-    async fn open_round_pr(&self, round: &Round, state: &DriverState, desk: &mut Desk) {
+    async fn open_round_pr(
+        &self,
+        round: &Round,
+        state: &DriverState,
+        desk: &mut Desk,
+        kill: &KillSignal,
+    ) {
+        let state = &self.with_commits(round, state, kill).await;
+        if kill.is_requested() {
+            return;
+        }
         let Some(snapshot) = &state.snapshot else {
             return;
         };
@@ -1046,7 +1057,17 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
 
     /// Writes what landed into the round's PR. The owner may merge it on GitHub at any time, and
     /// that closes only what its text names.
-    async fn list_landed(&self, round: &Round, state: &DriverState, desk: &mut Desk) {
+    async fn list_landed(
+        &self,
+        round: &Round,
+        state: &DriverState,
+        desk: &mut Desk,
+        kill: &KillSignal,
+    ) {
+        let state = &self.with_commits(round, state, kill).await;
+        if kill.is_requested() {
+            return;
+        }
         // Also when it worked: a text that hides what is in it would come up again and again.
         desk.failed.insert(Task::List(round.branch.clone()));
         let snapshot = state.snapshot.as_deref();
@@ -1063,6 +1084,44 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
             tracing::warn!(pr = pr.number, "cannot write what landed: {error:#}");
         }
         self.shared.outdated();
+    }
+
+    /// The state, with what the commits on the round's branch changed in it.
+    async fn with_commits(
+        &self,
+        round: &Round,
+        state: &DriverState,
+        kill: &KillSignal,
+    ) -> DriverState {
+        let fresh = match self.note_commits(&round.branch, kill.clone()).await {
+            true => self.sight.look().await.ok(),
+            false => None,
+        };
+        fresh.unwrap_or_else(|| state.clone())
+    }
+
+    /// Has the run log know what the commits on a round's `branch` changed, and says whether
+    /// there was a new one. Nothing waits long for it: what git does not say now, it says before the
+    /// next text. To be called before GitHub is read, which says whose a commit is.
+    pub(super) async fn note_commits(&self, branch: &str, kill: KillSignal) -> bool {
+        let noted = async {
+            let (on, default) = (branch.to_owned(), self.sight.default_branch());
+            let known = move |store: &mut Store| store.commits(&BTreeSet::from([on]));
+            let known = with_store(&self.store, known).await?;
+            let known = known.into_values().flatten().map(|commit| commit.sha);
+            let known = known.collect();
+            let line = self.workspace.commits(branch, &default, &known, kill);
+            let line = tokio::time::timeout(self.config.changes_within, line).await;
+            let line = line.context("git takes too long")??;
+            let (on, any) = (branch.to_owned(), !line.new.is_empty());
+            let keep = move |store: &mut Store| store.keep_commits(&on, &line);
+            with_store(&self.store, keep).await?;
+            anyhow::Ok(any)
+        };
+        noted.await.unwrap_or_else(|error| {
+            tracing::warn!(%branch, "cannot see what its commits changed: {error:#}");
+            false
+        })
     }
 
     /// Writes what differs into the round's PR.
@@ -1357,7 +1416,15 @@ pub(super) fn round_text(
     let gate = steps.and_then(|steps| last_gate(steps));
     Some(RoundText {
         title: landing::round_title(&round.milestone, partial),
-        body: landing::round_body(existing, &contents.landed, &open, no_checks, partial, gate),
+        body: landing::round_body(
+            existing,
+            &contents.landed,
+            &open,
+            no_checks,
+            partial,
+            gate,
+            &state.changed_checks(branch),
+        ),
         // One that was only brought up to date for the owner's merge was ready before.
         waits: partial.filter(|_| !round.accepted && !round.updated),
         goes_on: state.kept.is_on(&entry) && !picker::can_run(&scene, &entry).is_empty(),

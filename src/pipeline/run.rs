@@ -977,6 +977,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
 
     /// Writes what is in the round into its PR.
     async fn write_round(&self, run: &Run, pr: u64) -> Result<(PullRequest, RoundText), Ending> {
+        self.note_commits(&run.branch, run.kill.clone()).await;
         let state = self.read(run).await?;
         let Some(found) = open_in(&state, pr) else {
             return Err(closed_meanwhile(run));

@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::changes::{self, Changed, Commits, Watched};
 use crate::github::{CiStatus, Issue, Known, PrState, PullRequest, Snapshot, link_prs};
 use crate::model::{ActError, ActErrorKind, Step};
 use crate::picker::{IDEA, LastSteps, NEEDS_DESIGN};
 use crate::store::{StepRecord, gate_passed};
-use crate::{transcript, worktree};
+use crate::{landing, transcript, worktree};
 
 /// Failures in a row that pause the project.
 pub const MAX_FAILURES_IN_A_ROW: u32 = 2;
@@ -420,6 +421,11 @@ pub struct DriverState {
     pub steps: Arc<Steps>,
     /// The project has a gate command.
     pub gated: bool,
+    /// What the commits of the rounds changed, as far as the run log knows. It learns of new ones
+    /// when the driver writes a round's PR.
+    pub commits: Arc<Commits>,
+    /// The tests and checks the owner wants to hear of.
+    pub watched: Watched,
 }
 
 impl DriverState {
@@ -436,6 +442,15 @@ impl DriverState {
     pub fn is_past_gate(&self, pr: u64, head: &str) -> bool {
         let steps = self.steps.get(&pr).map_or(&[][..], Vec::as_slice);
         !self.gated || gate_passed(steps, head) == Some(true)
+    }
+
+    /// The tests and checks that what is in the round on `branch` changed.
+    pub fn changed_checks(&self, branch: &str) -> Vec<Changed> {
+        let (Some(read), Some(commits)) = (&self.snapshot, self.commits.get(branch)) else {
+            return Vec::new();
+        };
+        let landed = landing::landings(read, branch);
+        changes::changed(&read.repo.name, commits, &landed, &self.watched)
     }
 
     pub fn runs(&self, issue: u64) -> bool {
@@ -1221,6 +1236,8 @@ pub struct Found {
     /// The branches it was asked for: one that is not in the snapshot does not exist.
     pub asked: BTreeSet<String>,
     pub steps: Arc<Steps>,
+    /// Of the branches it was asked for.
+    pub commits: Arc<Commits>,
 }
 
 /// Takes over a read at `now` (Unix seconds), and settles what GitHub decided meanwhile: a
@@ -1268,6 +1285,7 @@ pub fn apply_read(state: &mut DriverState, read: Read, now: u64) {
     kept.items = items;
     state.snapshot = Some(Arc::new(found.snapshot));
     state.steps = found.steps;
+    state.commits = found.commits;
     state.read_error = None;
     rest(state);
 }
@@ -1603,11 +1621,13 @@ mod tests {
 
     fn sees(state: &mut DriverState, snapshot: Snapshot) {
         let steps = Arc::clone(&state.steps);
+        let commits = Arc::clone(&state.commits);
         let asked = state.kept.rounds.iter().map(|on| on.branch.clone());
         let found = Found {
             snapshot,
             asked: asked.collect(),
             steps,
+            commits,
         };
         let read = Read {
             result: Ok(found),

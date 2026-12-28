@@ -272,6 +272,7 @@ impl World {
                 plugin_dir: PathBuf::from("plugin"),
                 data_dir: PathBuf::from("data"),
                 no_checks_grace: Duration::from_millis(200),
+                changes_within: Duration::from_secs(60),
                 claude_again: Duration::from_millis(20),
                 settings: watch::channel(ProjectSettings::default()).1,
             },

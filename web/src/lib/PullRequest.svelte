@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Changed from './Changed.svelte';
   import Decided from './Decided.svelte';
   import { plural, size } from './format';
   import Markdown from './Markdown.svelte';
@@ -33,6 +34,7 @@
 </div>
 {#if pr.summary}<Markdown text={pr.summary} />{/if}
 <Decided decided={pr.decided} {project} />
+<Changed changed={pr.changed_checks} {project} />
 {#if pr.try_it}
   <section>
     <h2>Try it</h2>

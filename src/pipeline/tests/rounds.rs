@@ -1,6 +1,7 @@
 //! A milestone's way: its branch, what lands there, its own work and its PR.
 
 use super::*;
+use crate::changes::{ChangeKind, Commit, FileChange};
 use crate::github::{MergeMethod, MergeState, NewPr, closing_numbers};
 use crate::state::STOPPED_WITH_QUESTION;
 use crate::worktree::{Gate, GateEnd};
@@ -554,6 +555,86 @@ async fn the_rounds_pr_says_which_issues_landed_without_checks() {
     world.until_session(PR, "finish").await;
     let body = looks.recv().unwrap();
     assert!(body.contains("No checks ran on GitHub for #1."), "{body}");
+}
+
+/// A commit that took lines out of a test.
+fn weakens(sha: &str, path: &str) -> Commit {
+    Commit {
+        sha: sha.to_owned(),
+        parent: "p".to_owned(),
+        files: vec![FileChange {
+            path: path.to_owned(),
+            kind: ChangeKind::Changed,
+            lines: Some((1, 4)),
+        }],
+    }
+}
+
+fn watch_tests(world: &mut World) {
+    let settings = ProjectSettings {
+        tests: vec!["tests/**".to_owned()],
+        ..ProjectSettings::default()
+    };
+    world.config.settings = watch::channel(settings).1;
+}
+
+#[tokio::test]
+async fn the_rounds_pr_names_the_tests_that_an_issue_and_the_own_work_changed() {
+    let mut world = World::new("own-changes", vec![issue(1)]);
+    watch_tests(&mut world);
+    let landed = weakens("m0+#101", "tests/a.rs");
+    world.workspace.set_commits(vec![landed.clone()]);
+    let (github, workspace) = (Arc::clone(&world.github), Arc::clone(&world.workspace));
+    let (seen, looks) = std::sync::mpsc::channel();
+    world.does(PR, "finish", move |_| {
+        seen.send(github.pr(PR).body).unwrap();
+        // What the session commits is in the text once it is ready.
+        let own = weakens("0123456789", "tests/b.rs");
+        workspace.set_commits(vec![landed, own]);
+    });
+    world.run().await;
+    world.until_ready().await;
+    let first = looks.recv().unwrap();
+    let of_issue = "**Changed checks**\n- #1: tests/a.rs (−4)\n";
+    assert!(first.contains(of_issue), "{first}");
+    assert!(!first.contains("Own work"), "{first}");
+    let body = world.github.pr(PR).body;
+    let both = format!("{of_issue}- Own work (0123456): tests/b.rs (−4)\n");
+    assert!(body.contains(&both), "{body}");
+    // The window has the same.
+    let shown = world.state().changed_checks(ROUND);
+    assert_eq!(shown.len(), 2);
+}
+
+/// Nothing waits for git, and what it said before stays.
+#[tokio::test]
+async fn a_round_goes_on_when_git_does_not_say_what_changed() {
+    let mut world = World::new("own-changes-away", vec![issue(1)]);
+    watch_tests(&mut world);
+    world
+        .workspace
+        .set_commits(vec![weakens("m0+#101", "tests/a.rs")]);
+    let workspace = Arc::clone(&world.workspace);
+    world.does(PR, "finish", move |_| {
+        workspace.hide_commits(Some("no network"));
+    });
+    world.run().await;
+    world.until_ready().await;
+    let body = world.github.pr(PR).body;
+    assert!(body.contains("- #1: tests/a.rs (−4)"), "{body}");
+
+    let mut world = World::new("own-changes-never", vec![issue(1)]);
+    world.workspace.hide_commits(Some("no network"));
+    world.run().await;
+    world.until_ready().await;
+    let body = world.github.pr(PR).body;
+    assert!(!body.contains("Changed checks"), "{body}");
+
+    let mut world = World::new("own-changes-hang", vec![issue(1)]);
+    world.config.changes_within = Duration::from_millis(20);
+    world.workspace.hang_commits();
+    world.run().await;
+    world.until_ready().await;
 }
 
 #[tokio::test]
@@ -1194,6 +1275,8 @@ async fn a_gate_that_fails_gets_a_session_and_runs_again() {
     let begin = format!("/afterhours:fix-ci {PR}\n");
     assert!(call.prompt.starts_with(&begin), "{}", call.prompt);
     assert!(call.prompt.contains("exit code 3"), "{}", call.prompt);
+    // The plugin's hook holds only a session that has to open a PR or ask.
+    assert_eq!(call.contract, None);
     let steps = [
         (Step::Finish, 1, DONE),
         (Step::Gate, 1, DONE),

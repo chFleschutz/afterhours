@@ -76,6 +76,7 @@ async fn open(setup: Setup) -> anyhow::Result<OpenProject> {
         plugin_dir: setup.plugin,
         data_dir: setup.data.clone(),
         no_checks_grace: Duration::from_secs(10 * 60),
+        changes_within: Duration::from_secs(30),
         claude_again: Duration::from_secs(60),
         settings: setup.settings,
     };
@@ -244,6 +245,7 @@ mod tests {
             plugin_dir: PathBuf::from("plugin"),
             data_dir: data.to_owned(),
             no_checks_grace: moment,
+            changes_within: PATIENCE,
             claude_again: moment,
             settings: watch::Sender::new(ProjectSettings::default()).subscribe(),
         };

@@ -192,6 +192,9 @@ pub struct PullRequest {
     pub changed_files: u32,
     /// When it merged, in Unix seconds.
     pub merged_at: Option<u64>,
+    /// The commit its merge left on the base branch: a merge commit, a squash, or the last one of
+    /// a rebase.
+    pub merge_commit: Option<String>,
     pub labels: Vec<String>,
     /// CI on the head commit.
     pub ci: CiStatus,
@@ -1115,6 +1118,7 @@ const PR_FRAGMENT: &str = "
 fragment pr on PullRequest {
   number title url body state isDraft isCrossRepository
   headRefName headRefOid baseRefName mergedAt additions deletions changedFiles
+  mergeCommit { oid }
   author { login }
   reviewThreads(first: 100) { nodes { id isResolved path } }
   statusCheckRollup { state }
@@ -1675,6 +1679,7 @@ struct PullRequestNode {
     head_ref_oid: String,
     base_ref_name: String,
     merged_at: Option<String>,
+    merge_commit: Option<Oid>,
     additions: u32,
     deletions: u32,
     changed_files: u32,
@@ -1826,6 +1831,7 @@ impl PullRequestNode {
             deletions: self.deletions,
             changed_files: self.changed_files,
             merged_at: self.merged_at.as_deref().and_then(unix),
+            merge_commit: self.merge_commit.map(|commit| commit.oid),
             labels: names(self.labels),
             ci: self
                 .status_check_rollup
@@ -2271,6 +2277,8 @@ mod tests {
         let merged = read.pr(1064).unwrap();
         assert_eq!(merged.state, PrState::Merged);
         assert_eq!(merged.merged_at, Some(1_796_490_239));
+        let commit = merged.merge_commit.as_deref();
+        assert_eq!(commit, Some("5e6f7a8b9c0d1e2f3a4b5c6d7e8f90123456789a"));
         // GitHub links no PR that merges into another branch; its text does.
         assert_eq!(merged.base_branch, "milestone/m2-tools");
         assert!(merged.closes.is_empty());

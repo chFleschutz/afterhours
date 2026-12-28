@@ -219,6 +219,7 @@ impl State {
         }
         if let Some(base) = self.branches.get(&merged.base_branch) {
             let head = format!("{}+#{pr}", base.head);
+            self.prs.get_mut(&pr).unwrap().merge_commit = Some(head.clone());
             self.push(&merged.base_branch, &head);
         }
         self.grew(&merged.base_branch);
@@ -1092,6 +1093,7 @@ pub fn green_pr(number: u64) -> PullRequest {
         deletions: 2,
         changed_files: 3,
         merged_at: None,
+        merge_commit: None,
         labels: Vec::new(),
         ci: CiStatus::Success,
         resolved_threads: 0,

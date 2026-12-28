@@ -16,4 +16,14 @@ implement: string | null,
  * A command that Git Bash runs on a milestone's branch. Only its exit code 0 lets the
  * milestone's PR become ready.
  */
-gate: string | null, };
+gate: string | null, 
+/**
+ * The files that say whether work is good, such as workflows and check scripts. A milestone's
+ * PR lists every change of them. In a pattern `*` stays inside one folder and `**` crosses
+ * folders.
+ */
+checks: Array<string>, 
+/**
+ * The files of which it lists only a loss: a deleted one, or removed lines.
+ */
+tests: Array<string>, };

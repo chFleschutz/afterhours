@@ -11,12 +11,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use crate::changes::Changed;
 use crate::github::{CiStatus, Issue, MergeState, PrState, PullRequest, Remark, Snapshot};
 use crate::landing::{self, Landing};
 use crate::model::{
-    Action, Activity, Checks, Finding, Fix, IssueRow, Milestone, Moment, MomentKind, Phase, Pr,
-    Problem, ProblemKind, Project, ProjectSettings, Status, Step, StepOutcome, StepView, Subject,
-    TalkView, Turn, TurnKind, Work,
+    Action, Activity, ChangedChecks, ChangedFile, Checks, Finding, Fix, IssueRow, Milestone,
+    Moment, MomentKind, Phase, Pr, Problem, ProblemKind, Project, ProjectSettings, Status, Step,
+    StepOutcome, StepView, Subject, TalkView, Turn, TurnKind, Work,
 };
 use crate::picker::{self, Busy, Held, IDEA, NEEDS_DESIGN, Scene, open_pr};
 use crate::state::{
@@ -1162,6 +1163,8 @@ impl<'a> Eye<'a> {
         decided.append(&mut view.decided);
         view.decided = decided;
         view.before_merging = landing::before_merging(pr, &self.landings(round));
+        let changed = self.state.changed_checks(&round.branch).into_iter();
+        view.changed_checks = changed.map(changed_view).collect();
         view
     }
 
@@ -1362,6 +1365,19 @@ fn said_on(issue: &Issue, owner: &str) -> impl Iterator<Item = Finding> {
     })
 }
 
+fn changed_view(changed: Changed) -> ChangedChecks {
+    let files = changed.files.into_iter().map(|file| ChangedFile {
+        path: file.path,
+        what: file.what,
+    });
+    ChangedChecks {
+        issue: changed.issue,
+        commits: changed.commits,
+        files: files.collect(),
+        more: number(changed.more),
+    }
+}
+
 fn pr_view(pr: &PullRequest, owner: &str) -> Pr {
     let facts = landing::pr_facts(&pr.body);
     Pr {
@@ -1386,6 +1402,7 @@ fn pr_view(pr: &PullRequest, owner: &str) -> Pr {
         before_merging: landing::before_merging(pr, &[]),
         summary: facts.summary,
         decided: facts.decided,
+        changed_checks: Vec::new(),
         try_it: facts.try_it,
     }
 }
@@ -1473,6 +1490,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::changes::{ChangeKind, Commit, FileChange};
     use crate::github::fake::{green_pr, issue, level, snapshot};
     use crate::github::{self, Relation};
     use crate::model::{Before, Decision};
@@ -1729,6 +1747,7 @@ mod tests {
                 snapshot: self.read.clone(),
                 asked: rounds.map(|round| round.branch.clone()).collect(),
                 steps: Arc::new(self.steps.clone()),
+                commits: Arc::clone(&self.state.commits),
             };
             let read = Read {
                 result: Ok(found),
@@ -2725,6 +2744,7 @@ mod tests {
                 text: "Meters.".to_owned(),
                 undo: Some("`units.rs`".to_owned()),
             }],
+            changed_checks: Vec::new(),
             try_it: Some("Run it.".to_owned()),
         };
         assert_eq!(row.pr, Some(expected));
@@ -2757,6 +2777,42 @@ mod tests {
                 (None, "the finish session's")
             ]
         );
+    }
+
+    #[test]
+    fn a_milestones_pr_has_the_checks_that_its_commits_changed() {
+        let commit = |sha: &str, removed| Commit {
+            sha: sha.to_owned(),
+            parent: "p".to_owned(),
+            files: vec![FileChange {
+                path: "tests/a.rs".to_owned(),
+                kind: ChangeKind::Changed,
+                lines: Some((0, removed)),
+            }],
+        };
+        let world = world(vec![mine(1)])
+            .landed(1, 700)
+            .change(|world| {
+                world.read.prs[0].merge_commit = Some("m1".to_owned());
+                let commits = vec![commit("m1", 7), commit("0123456789", 2)];
+                world.state.commits = Arc::new([(ROUND.to_owned(), commits)].into());
+                world.state.watched.tests = vec!["tests/**".to_owned()];
+            })
+            .round_pr(|_| {});
+        let line = |issue, commits: &[&str], what: &str| ChangedChecks {
+            issue,
+            commits: commits.iter().map(|sha| (*sha).to_owned()).collect(),
+            files: vec![ChangedFile {
+                path: "tests/a.rs".to_owned(),
+                what: what.to_owned(),
+            }],
+            more: 0,
+        };
+        let expected = [line(Some(1), &[], "−7"), line(None, &["0123456"], "−2")];
+        assert_eq!(world.milestone().pr.unwrap().changed_checks, expected);
+        assert_eq!(world.row(1).pr.unwrap().changed_checks, []);
+        let off = world.change(|world| world.state.watched.tests.clear());
+        assert_eq!(off.milestone().pr.unwrap().changed_checks, []);
     }
 
     #[test]
