@@ -312,7 +312,7 @@ impl Handle {
 
     async fn carry_out(&self, act: Act) -> Done {
         match act {
-            Act::Run { milestone } => self.run(&milestone).await,
+            Act::Run { milestone, anyway } => self.run(&milestone, anyway).await,
             Act::Pause { milestone } => {
                 let entry = Entry::Milestone(milestone);
                 self.send(Order::SwitchOff { entry }).await
@@ -368,8 +368,8 @@ impl Handle {
     // --- What is on ---
 
     /// Switches a milestone on. The first time, and after its last PR merged, it gets a new
-    /// branch.
-    async fn run(&self, title: &str) -> Done {
+    /// branch, and without `anyway` a question when something speaks against that.
+    async fn run(&self, title: &str, anyway: bool) -> Done {
         // Two clicks must not make two branches.
         let _turn = self.shared.merging.lock().await;
         let state = self.remote.look().await?;
@@ -394,6 +394,22 @@ impl Handle {
             return rejected(format!(
                 "#{pr} is already open for this milestone, merge or close it first."
             ));
+        }
+        if !anyway {
+            let scene = Scene {
+                snapshot,
+                kept: &state.kept,
+                owner: &self.config.owner,
+                log: &last_steps(&state),
+                busy: &[],
+            };
+            let against = picker::against_running(milestone, &scene);
+            if !against.is_empty() {
+                return Err(ActError {
+                    kind: ActErrorKind::Confirm,
+                    text: picker::before_running(title, &against),
+                });
+            }
         }
         self.remote.ready_label().await?;
         let names = round_names(title, milestone.number, &state.kept.rounds);

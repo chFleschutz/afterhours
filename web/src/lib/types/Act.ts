@@ -8,7 +8,7 @@ import type { TurnKind } from "./TurnKind";
  * What the owner tells a project to do. `issue` is an issue's number, or a milestone PR's for
  * the milestone's own work.
  */
-export type Act = { "act": "run", milestone: string, } | { "act": "pause", milestone: string, } | { "act": "run_issue", issue: number, } | { "act": "pause_project" } | { "act": "resume_project" } | { "act": "stop_now" } | { "act": "continue", issue: number, text: string | null, } | { "act": "ask", issue: number, text: string, } | { "act": "stop", issue: number, } | { "act": "merge", pr: number, head: string, anyway: boolean, } | { "act": "land_anyway", issue: number, } | { "act": "take", issue: number, } | { "act": "dismiss", subject: Subject, kind: TurnKind, } | { "act": "open_terminal", issue: number, } | { "act": "open_worktree", issue: number, 
+export type Act = { "act": "run", milestone: string, anyway: boolean, } | { "act": "pause", milestone: string, } | { "act": "run_issue", issue: number, } | { "act": "pause_project" } | { "act": "resume_project" } | { "act": "stop_now" } | { "act": "continue", issue: number, text: string | null, } | { "act": "ask", issue: number, text: string, } | { "act": "stop", issue: number, } | { "act": "merge", pr: number, head: string, anyway: boolean, } | { "act": "land_anyway", issue: number, } | { "act": "take", issue: number, } | { "act": "dismiss", subject: Subject, kind: TurnKind, } | { "act": "open_terminal", issue: number, } | { "act": "open_worktree", issue: number, 
 /**
  * In VS Code instead of Explorer.
  */

@@ -279,6 +279,7 @@ mod tests {
     fn run() -> Act {
         Act::Run {
             milestone: "M1".to_owned(),
+            anyway: false,
         }
     }
 

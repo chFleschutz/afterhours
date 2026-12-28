@@ -587,9 +587,11 @@ pub enum MomentKind {
 #[serde(tag = "act", rename_all = "snake_case")]
 #[ts(export)]
 pub enum Act {
-    /// Switch a milestone on.
+    /// Switch a milestone on. Without `anyway` one that would get a new branch answers
+    /// [`ActErrorKind::Confirm`] when its relations or its description speak against that.
     Run {
         milestone: String,
+        anyway: bool,
     },
     /// Switch it off. Its running issues finish.
     Pause {
@@ -674,7 +676,7 @@ pub enum Act {
 #[ts(export)]
 pub struct ActError {
     pub kind: ActErrorKind,
-    /// One sentence for the owner.
+    /// For the owner: a sentence, or several with a line for each.
     pub text: String,
 }
 

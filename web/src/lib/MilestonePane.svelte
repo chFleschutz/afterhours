@@ -68,6 +68,11 @@
     });
   }
 
+  function run(anyway: boolean) {
+    const confirm = { label: 'Run anyway', does: () => run(true) };
+    act({ act: 'run', milestone: title, anyway }, { say: milestoneRuns(milestone, project), confirm });
+  }
+
   /** In a paused project Run has all of it go on, this milestone too. */
   const resumes = $derived(has('run') && isOn(milestone) && rests(project.activity));
 
@@ -161,9 +166,9 @@
         {#if has('run')}
           <button
             class="b"
-            class:p={!has('merge')}
+            class:p={!has('merge') && !app.isAsked}
             disabled={app.pending !== null}
-            onclick={() => act({ act: 'run', milestone: title }, { say: milestoneRuns(milestone, project) })}>{resumes ? 'Resume' : 'Run'}</button
+            onclick={() => run(false)}>{resumes ? 'Resume' : 'Run'}</button
           >
         {/if}
         {#if has('land_anyway') && own}

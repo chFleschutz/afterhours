@@ -118,7 +118,7 @@ test('what the app does not do is said in the pane, and the pane stays', async (
 test('a merge that needs a second look asks with the reason and merges on the second click', async () => {
   const { app, acts } = begin(morning(), (act) => (act.act === 'merge' && !act.anyway ? { kind: 'confirm', text: 'No checks ran.' } : null));
   const merge = (anyway: boolean): Promise<boolean> =>
-    app.act(ENGINE, { act: 'merge', pr: 5, head: 'c0ffee', anyway }, { confirm: () => merge(true) });
+    app.act(ENGINE, { act: 'merge', pr: 5, head: 'c0ffee', anyway }, { confirm: { label: 'Merge anyway', does: () => merge(true) } });
   expect(await merge(false)).toBe(false);
   expect(app.notice).toMatchObject({ kind: 'confirm', text: 'No checks ran.', again: { label: 'Merge anyway' } });
   app.notice?.again?.does();
@@ -128,6 +128,20 @@ test('a merge that needs a second look asks with the reason and merges on the se
     { act: 'merge', pr: 5, head: 'c0ffee', anyway: true },
   ]);
   expect(app.notice).toBeNull();
+});
+
+test('a milestone that asks before it runs has the label of its own button', async () => {
+  const { app, acts } = begin(morning(), (act) => (act.act === 'run' && !act.anyway ? { kind: 'confirm', text: 'Before M59 runs:' } : null));
+  const run = (anyway: boolean): Promise<boolean> =>
+    app.act(ENGINE, { act: 'run', milestone: 'M59', anyway }, { confirm: { label: 'Run anyway', does: () => run(true) } });
+  expect(app.isAsked).toBe(false);
+  expect(await run(false)).toBe(false);
+  expect(app.isAsked).toBe(true);
+  expect(app.notice).toMatchObject({ again: { label: 'Run anyway' } });
+  app.notice?.again?.does();
+  await vi.runOnlyPendingTimersAsync();
+  expect(acts.at(-1)).toEqual({ act: 'run', milestone: 'M59', anyway: true });
+  expect(app.isAsked).toBe(false);
 });
 
 test('a second click while the first is on its way does nothing', async () => {

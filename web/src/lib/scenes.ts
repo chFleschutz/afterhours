@@ -63,6 +63,7 @@ const TITLES: Record<number, string> = {
   391: 'Let a submit wait on other queues',
   1036: 'Stage uploads from the jobs that prepare them',
   1037: 'Upload assets on the transfer queue',
+  1038: 'Warm the pipeline cache while assets load',
   1009: "Carry the wheel, typed text and the clipboard in the UI's input",
   1010: 'Feed the wheel, typed text and the clipboard to canvases',
   1011: 'Add a `ScrollContainer`',
@@ -451,7 +452,7 @@ export function scene(name: string, now: number): Scene {
   const { state } = world;
   const M56 = 'M56: Characters move like a player';
   const later = () => [
-    milestone('M55: Loading spares the frame loop', [row(1035), decision(999), decision(391), decision(1036), decision(1037)]),
+    milestone('M55: Loading spares the frame loop', [row(1035), decision(999), decision(391), decision(1036), decision(1037), waiting(1038, 'Waits for #1037')]),
     milestone('M57: A game runs its own flow', [1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060].map((number) => row(number))),
   ];
   const loose = (count: number) =>

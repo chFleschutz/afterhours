@@ -722,8 +722,13 @@ fn ask(github: &FakeGithub, number: u64) {
 }
 
 fn run_m1() -> Act {
+    run("M1")
+}
+
+fn run(milestone: &str) -> Act {
     Act::Run {
-        milestone: "M1".to_owned(),
+        milestone: milestone.to_owned(),
+        anyway: false,
     }
 }
 

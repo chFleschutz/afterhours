@@ -122,9 +122,6 @@ async fn a_milestone_that_cannot_run_says_why() {
         ..green_pr(1042)
     });
     world.start().await;
-    let run = |title: &str| Act::Run {
-        milestone: title.to_owned(),
-    };
     assert_eq!(
         world.refuses(run("M54 Physics")).await,
         "#1042 is already open for this milestone, merge or close it first."
@@ -138,6 +135,44 @@ async fn a_milestone_that_cannot_run_says_why() {
     assert_eq!(world.refuses(alone).await, "You cannot write to o/r.");
     assert!(world.github.writes().is_empty());
     assert!(world.state().kept.entries.is_empty());
+}
+
+#[tokio::test]
+async fn a_milestone_with_something_against_it_asks_before_its_first_round() {
+    let mut world = World::new("round-asks", vec![blocked(1, 7), issue(2)]);
+    world.github.set("M2", vec![issue_of(7, "M2")]);
+    world
+        .github
+        .describe("M1", "**Waits for:** M2\n\n**Order:** #2");
+    world.until_killed_at(2, "implement");
+    world.start().await;
+    let asked = world.driver().act(run_m1()).await.unwrap_err();
+    assert_eq!(asked.kind, ActErrorKind::Confirm);
+    assert_eq!(
+        asked.text,
+        "Before M1 runs:\n\
+         #1 waits for #7, which is not switched on.\n\
+         Its description waits for M2, which has 1 open issue."
+    );
+    assert!(world.github.writes().is_empty());
+    assert!(world.github.labels_created().is_empty());
+    assert!(world.state().kept.entries.is_empty());
+    assert!(world.state().kept.rounds.is_empty());
+
+    let anyway = Act::Run {
+        milestone: "M1".to_owned(),
+        anyway: true,
+    };
+    world.act(anyway).await;
+    assert_eq!(world.round().branch, ROUND);
+    world.until_session(2, "implement").await;
+    // It has its round: on again after a Pause it asks nothing.
+    let pause = Act::Pause {
+        milestone: "M1".to_owned(),
+    };
+    world.act(pause).await;
+    world.act(run_m1()).await;
+    assert_eq!(world.state().kept.rounds.len(), 1);
 }
 
 // Which issue is next.
@@ -160,8 +195,7 @@ async fn a_blocker_that_landed_for_another_milestone_still_blocks() {
     world.github.set("M2", vec![issue_of(1, "M2")]);
     world.start().await;
     for milestone in ["M2", "M1"] {
-        let milestone = milestone.to_owned();
-        world.act(Act::Run { milestone }).await;
+        world.act(run(milestone)).await;
     }
     world.until_landed(1).await;
     world.nothing_more().await;
@@ -217,10 +251,7 @@ async fn milestones_run_side_by_side() {
     world.machine.set_at_once(1);
     world.run().await;
     world.until_session(1, "implement").await;
-    let second = Act::Run {
-        milestone: "M2".to_owned(),
-    };
-    world.act(second).await;
+    world.act(run("M2")).await;
     world.machine.set_at_once(2);
     world.until_session(2, "implement").await;
     world.nothing_more().await;
@@ -402,10 +433,7 @@ async fn a_milestone_that_cannot_go_on_does_not_hold_the_others() {
         .github
         .refuse_branch_merges(Some("the branch is protected"));
     world.start().await;
-    let second = Act::Run {
-        milestone: "M2".to_owned(),
-    };
-    world.act(second).await;
+    world.act(run("M2")).await;
     world.until_landed(3).await;
     assert_eq!(world.count(2, "implement"), 0);
 }
@@ -602,10 +630,7 @@ async fn a_renamed_milestone_keeps_its_branch_and_its_pr() {
     world.act(go_on(3)).await;
     world.until_landed(3).await;
     assert_eq!(world.state().issue(1).map(|issue| issue.landed), Some(true));
-    let run = Act::Run {
-        milestone: "M1 better".to_owned(),
-    };
-    world.act(run).await;
+    world.act(run("M1 better")).await;
     world
         .until("the round to be ready", |state| {
             let round = state.kept.round("M1 better");

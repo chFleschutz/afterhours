@@ -22,6 +22,14 @@
   const running = $derived(all.working.filter((work) => work.project === project.id).length);
   const canRun = $derived(project.milestones.some((milestone) => milestone.actions.includes('run')));
 
+  async function run(milestone: Milestone, anyway: boolean) {
+    const { title } = milestone;
+    const confirm = { label: 'Run anyway', does: () => run(milestone, true) };
+    if (await app.act(project.id, { act: 'run', milestone: title, anyway }, { say: milestoneRuns(milestone, project), confirm })) {
+      app.go({ project: project.id, kind: 'milestone', id: title });
+    }
+  }
+
   const more = $derived.by(() => {
     const entries: Entry[] = [{ label: 'Read GitHub again', does: () => app.act(project.id, { act: 'refresh' }) }];
     if (running > 0) {
@@ -130,15 +138,10 @@
           {#if milestone.actions.includes('run') && !(isOn(milestone) && rests(project.activity))}
             <button
               class="b"
-              class:p={milestone === first}
+              class:p={milestone === first && !app.isAsked}
               disabled={app.pending !== null}
               aria-label="Run {milestone.title}"
-              onclick={async () => {
-                const { title } = milestone;
-                if (await app.act(project.id, { act: 'run', milestone: title }, { say: milestoneRuns(milestone, project) })) {
-                  app.go({ project: project.id, kind: 'milestone', id: title });
-                }
-              }}>Run</button
+              onclick={() => run(milestone, false)}>Run</button
             >
           {:else}
             <button class="b" onclick={() => app.go({ project: project.id, kind: 'milestone', id: milestone.title })}>Show</button>

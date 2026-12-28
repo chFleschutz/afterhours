@@ -272,7 +272,7 @@ impl Play {
     fn carry_out(&self, project: &mut Project, act: Act) -> Result<(), ActError> {
         let gone = || rejected("It is not there any more.");
         match act {
-            Act::Run { milestone } => {
+            Act::Run { milestone, .. } => {
                 find(project, &milestone).ok_or_else(gone)?.phase = Phase::Working;
                 project.activity = Activity::Working;
             }

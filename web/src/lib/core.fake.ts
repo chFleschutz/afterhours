@@ -173,6 +173,14 @@ export function fake(): Core {
         if (!milestone) return rejected('This milestone is not on GitHub any more.');
         if (milestone.refused) return rejected(milestone.refused);
         if (milestone.phase === 'off') {
+          const about = milestone.issues.flatMap(({ number, status }) => {
+            const waits = milestone.issues.filter((other) => other.reason === `Waits for #${number}`).map((other) => `#${other.number}`);
+            if (status !== 'decision' || waits.length === 0) return [];
+            return `#${number} needs a decision from you, and ${waits.join(', ')} ${waits.length === 1 ? 'waits' : 'wait'} for it.`;
+          });
+          if (!act.anyway && about.length > 0) {
+            return { kind: 'confirm', text: [`Before ${milestone.code ?? milestone.name} runs:`, ...about].join('\n') };
+          }
           milestone.phase = 'working';
           milestone.history.push({ at: seconds(), kind: 'started', issue: null, size: null });
         }
