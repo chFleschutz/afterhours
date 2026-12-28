@@ -25,7 +25,7 @@ use crate::landing::{self, Landing};
 use crate::machine::{Coming, Place, Wait};
 use crate::model::{Problem, Step};
 use crate::picker::{NEEDS_DESIGN, open_pr};
-use crate::runner::{self, End, Feed, Inbox, KillSignal, News, RunSpec, Runner};
+use crate::runner::{self, Contract, End, Feed, Inbox, KillSignal, News, RunSpec, Runner};
 use crate::state::{DriverState, Ending, Event, last_steps};
 use crate::store::{NewStep, Outcome, Store};
 use crate::tools;
@@ -1245,7 +1245,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                 return Ok(killed(turn.resume));
             };
             let spoke = Arc::new(AtomicBool::new(false));
-            let result = self.turn(run, row, &name, &turn, &spoke).await;
+            let result = self.turn(run, step, row, &name, &turn, &spoke).await;
             self.show(run.number, None);
             // The session may have pushed or commented.
             self.shared.outdated();
@@ -1366,6 +1366,7 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
     async fn turn(
         &self,
         run: &Run,
+        step: Step,
         row: i64,
         name: &str,
         turn: &Turn,
@@ -1399,6 +1400,11 @@ impl<G: Github, R: Runner, W: Workspace> Worker<G, R, W> {
                     spoke.store(true, Ordering::SeqCst);
                     machine.works();
                 }
+            }),
+            // Only of an implement session does GitHub show whether it ended too early.
+            contract: (step == Step::Implement).then(|| Contract {
+                issue: run.number,
+                branch: run.branch.clone(),
             }),
         };
         let _line = self.shared.listen(run.number, listener);

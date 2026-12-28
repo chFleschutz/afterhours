@@ -1,0 +1,16 @@
+{
+  "description": "Holds an implement session of afterhours until it has opened its PR or asked its question.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/exit-contract.sh\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
